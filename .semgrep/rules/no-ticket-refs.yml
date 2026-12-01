@@ -1,0 +1,38 @@
+# Code and config must not reference tracker tickets (WRKM-123 / CHIK-123 style keys).
+# A ticket key in a comment or docstring is meaningless without tracker access
+# and goes stale once the ticket closes, so explain the *why* inline instead.
+# Ticket keys belong in branch names, commit messages and PR descriptions.
+# See AGENTS.md#comments.
+rules:
+  - id: no-ticket-refs-in-code
+    message: >-
+      Don't reference tickets (`$KEY`) in code, comments or docstrings. Explain
+      the reason inline instead; put the ticket key in the commit message or
+      PR description.
+    severity: ERROR
+    languages: [regex]
+    metadata:
+      category: maintainability
+      references:
+        - AGENTS.md#comments
+    paths:
+      include:
+        - "*.ts"
+        - "*.tsx"
+        - "*.js"
+        - "*.jsx"
+        - "*.cjs"
+        - "*.mjs"
+        - "*.py"
+        - "*.sh"
+        - "*.css"
+        - "*.sql"
+        - "*.yml"
+        - "*.yaml"
+        - "*.toml"
+        - "Dockerfile*"
+      exclude:
+        # Rule test fixtures intentionally contain ticket keys.
+        - ".semgrep/rules/no-ticket-refs.*"
+    patterns:
+      - pattern-regex: (?i)(?<![a-z0-9])(?P<KEY>(?:chik|wrkm)-\d+)(?![a-z0-9])

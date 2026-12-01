@@ -1,0 +1,84 @@
+# Architecture rules for the HTTP layer of Korgi server (FastAPI).
+#
+# Routers hold only route handlers, services hold only their class. Helpers go
+# in their own module (`src/api/*.py`, `src/core/*`). See AGENTS.md#semgrep.
+rules:
+  - id: api-router-module-only-handlers
+    message: >-
+      Router modules (`src/api/routers/*.py`) contain one router with its
+      route handlers. Move `$F` into a helper module (`src/api/*.py` or
+      `src/core/*`) and import it.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: architecture
+      references:
+        - AGENTS.md#semgrep
+    paths:
+      include:
+        - "src/api/routers/*.py"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              def $F(...):
+                  ...
+          - pattern: |
+              async def $F(...):
+                  ...
+      - pattern-not: |
+          @$R.$METHOD(...)
+          def $F(...):
+              ...
+      - pattern-not: |
+          @$R.$METHOD(...)
+          async def $F(...):
+              ...
+      - pattern-not-inside: |
+          class $C:
+              ...
+      - pattern-not-inside: |
+          def $OUTER(...):
+              ...
+              def $F(...):
+                  ...
+              ...
+      - pattern-not-inside: |
+          async def $OUTER(...):
+              ...
+              def $F(...):
+                  ...
+              ...
+      - focus-metavariable: $F
+
+  - id: api-service-module-only-class
+    message: >-
+      Service modules (`src/api/services/*.py`) contain only the service
+      class. Make `$F` a (static/private) method, or move it into a helper
+      module (`src/api/*.py` or `src/core/*`).
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: architecture
+      references:
+        - AGENTS.md#semgrep
+    paths:
+      include:
+        - "src/api/services/*.py"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              def $F(...):
+                  ...
+          - pattern: |
+              async def $F(...):
+                  ...
+      - pattern-not-inside: |
+          class $C:
+              ...
+      - pattern-not-inside: |
+          def $OUTER(...):
+              ...
+              def $F(...):
+                  ...
+              ...
+      - focus-metavariable: $F

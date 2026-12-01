@@ -1,0 +1,17 @@
+id: streaming.abort-stops-stream
+version: 1
+description: Stopping a run before its next model call ends the stream with no text from the unanswered step.
+tags: [streaming]
+prompt: Add 5 and 5, then explain it at length.
+abort_after_calls: 2
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - text: "This text must never stream."
+expect:
+  status: aborted
+  stop_reason: user_abort
+  model_calls: 2
+  tools_executed: [calculate]
+  stream_types: [tool-input-available, tool-output-available]

@@ -1,0 +1,33 @@
+codecov:
+  require_ci_to_pass: false
+
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        informational: true
+    patch:
+      default:
+        target: 70%
+        informational: true
+
+comment:
+  layout: "header, diff, flags, files"
+  behavior: default
+  require_changes: false
+
+flag_management:
+  default_rules:
+    carryforward: true
+
+flags:
+  server:
+    paths:
+      - src/
+    carryforward: true
+
+ignore:
+  - "**/migrations/**"
+  - "tests/**"
+  - "evals/**"

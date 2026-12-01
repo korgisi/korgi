@@ -1,0 +1,22 @@
+id: recovery.outage-resume-finishes-without-rerunning-tools
+version: 1
+description: After a provider outage, resuming the interrupted run asks the model again without re-running the completed tool call.
+tags: [critical, recovery]
+prompt: Add 5 and 5, then tell me the result.
+resume: true
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - fault: "upstream 503 from provider"
+  - text: "The result is 10."
+expect:
+  interrupted_error_contains: "upstream 503"
+  persisted_kinds: [request, response, request]
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [calculate]
+  tools_executed: [calculate]
+  final_text_contains: "10"
+  stream_types: [tool-input-available, tool-output-available, text-start, text-delta, text-end]

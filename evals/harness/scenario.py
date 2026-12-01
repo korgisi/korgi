@@ -1,0 +1,1398 @@
+"""Agent scenario harness: loads YAML scenarios, runs the production step loop
+with a scripted model and the real pure tools, and checks observable outcomes.
+
+Only the model is scripted. Tools are the production implementations, and the
+step loop, step decisions and tool-error repair are the real ones. Tools that
+call external services are not registered here; the scenarios that need them
+belong with fake services in a later change.
+
+Scenario keys beyond `turns` and `expect`:
+- `turns[i].fault`: the model request for that turn raises (provider outage).
+- `tool_faults`: `[{tool, call, error}]` makes the Nth call of a tool raise.
+- `abort_after_calls`: sets the abort signal when the Nth model call starts.
+- `history`: pre-existing stored messages loaded before the run starts (each item
+  has `role: user|assistant|tool`, optional `text`, `tool_calls`, `tool_returns`).
+- `resume_messages`: optional stored messages belonging to the resumed run itself
+  when `resume: true` and `history` holds earlier turns before that run.
+- `resume: true`: when neither `history` nor `resume_messages` is given and the
+  first pass ends interrupted (error or abort), run a second pass the way the
+  runner resumes: stored steps come back as history, completed tool calls are
+  not re-run, and the turns the model never answered are asked again without
+  their faults. When `history` or `resume_messages` is provided, resume directly
+  using `prepare_chat_history` (on prior history, or on the compacted tail) and
+  `plan_resume` (on the resumed run's unrepaired messages).
+- `answers`: optional list of user answers to feed via `DeferredToolResults`
+  when the first pass pauses in `waiting_input` (one entry per pending request).
+- `run_compacted: true`: used with `resume: true` and `history` to mirror a
+  compacted run whose loaded history already ends with the resumed run's
+  uncompacted tail.
+- `tool_metadata`: optional `{tool_name: metadata}` passed to `plan_resume`.
+- `initial_todos`: optional list of `{content, status?, priority?}` seeded into
+  the in-memory chat todo store before the run starts.
+- `todo_store_faults`: `[{op: "write"|"read", call: int, error: str}]` makes
+  the Nth call of the fake todo repository raise inside the repository boundary
+  so production tool error handling (`todo_save_failed` / `todo_read_failed`) is
+  exercised.
+
+Outcome keys in `expect`: `status`, `stop_reason`, `model_calls`, `tool_calls`,
+`tools_executed` (tool bodies entered, including ones that raised),
+`retry_tools`, `message_kinds`, `final_text_contains`, `error_contains`,
+`stream_types` (the SSE chunk types the run emitted, in order),
+`persisted_kinds` (kinds of the rows stored when the first pass ended),
+`interrupted_status`, `interrupted_stop_reason`, `interrupted_error_contains`,
+`interrupted_tool_returns` (tool names of synthetic interrupted `ToolReturnPart`s
+delivered to the model), `tool_returns_contain` (substrings that must appear in
+`ToolReturnPart` contents delivered to the model), `tool_call_returns_contain`
+(list of `{tool, call?, contains}` scoped to a specific tool or 1-based call of
+that tool), `pending_request_kinds`, `pending_request_tools`, `final_todos`
+(list of `{content, status, priority}`), `todo_events_count`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import functools
+import inspect
+import json
+import traceback
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import yaml
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
+from pydantic_core import SchemaValidator
+
+from evals.harness.scripted import ScriptedModel, ScriptedTurn
+from src.core.run_limits import RunLimits
+from src.deps import RunDeps
+from src.domain.chat_run.models import (
+    RUN_ABORTED,
+    RUN_WAITING_INPUT,
+    STOP_END_TURN,
+    STOP_USER_ABORT,
+)
+from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
+from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
+from src.domain.user_memory.models import AddMemoryResult
+from src.mcp.helpers import namespaced_tool_name
+from src.mcp.toolset import ResilientMcpToolset
+from src.tools.calculator import calculate
+from src.tools.clock import get_current_datetime
+from src.tools.memory import memory
+from src.tools.question import question
+from src.tools.search_chats import search_chats
+from src.tools.task import SubagentType, TaskResult, task
+from src.tools.todo import todo_read, todo_write
+from src.workflow.agents import _context_instructions, hide_incognito_tools
+from src.workflow.context import build_chat_instructions
+from src.workflow.history import prepare_chat_history
+from src.workflow.loop import run_step_loop
+from src.workflow.resume import plan_resume, tool_calls_from_messages
+from src.workflow.run_requests import (
+    format_question_tool_result,
+    normalize_question_answer,
+)
+from src.workflow.state import WorkflowDeps
+from src.workflow.step_decision import StepLoopResult
+from src.workflow.subagents import (
+    SUBAGENT_SPECS,
+    ChildRunReport,
+    run_subagent,
+)
+from src.workflow.tool_errors import ToolErrorRepair
+
+SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
+
+DEFAULT_LIMITS: dict[str, Any] = {
+    "max_steps": 10,
+    "max_tokens": 100_000,
+    "max_cost_usd": "10",
+    "timeout_seconds": 60.0,
+}
+
+REQUIRED_KEYS = ("id", "version", "prompt", "turns", "expect")
+COMPLETED = "completed"
+
+
+@dataclass
+class Scenario:
+    id: str
+    version: int
+    description: str
+    tags: list[str]
+    prompt: str
+    limits: dict[str, Any]
+    turns: list[dict[str, Any]]
+    expect: dict[str, Any]
+    path: Path
+    tool_faults: list[dict[str, Any]] = field(default_factory=list)
+    abort_after_calls: int | None = None
+    resume: bool = False
+    answers: list[Any] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    resume_messages: list[dict[str, Any]] = field(default_factory=list)
+    run_compacted: bool = False
+    tool_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mcp_servers: list[dict[str, Any]] = field(default_factory=list)
+    child_limits: dict[str, Any] = field(default_factory=dict)
+    child_turns: list[list[dict[str, Any]]] = field(default_factory=list)
+    incognito: bool = False
+    persona: str | None = None
+    memories: list[dict[str, Any]] = field(default_factory=list)
+    memory_limit: int | None = None
+    searchable_chats: list[dict[str, Any]] = field(default_factory=list)
+    initial_todos: list[dict[str, Any]] = field(default_factory=list)
+    todo_store_faults: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        return f"{self.id}.v{self.version}"
+
+
+@dataclass
+class ScenarioRun:
+    run_id: str
+    status: str | None = None
+    stop_reason: str | None = None
+    model_calls: int = 0
+    tool_calls: list[str] = field(default_factory=list)
+    tools_executed: list[str] = field(default_factory=list)
+    retry_tools: list[str] = field(default_factory=list)
+    message_kinds: list[str] = field(default_factory=list)
+    final_text: str = ""
+    error: str | None = None
+    stream_types: list[str] = field(default_factory=list)
+    persisted_kinds: list[str] = field(default_factory=list)
+    resumed: bool = False
+    interrupted_status: str | None = None
+    interrupted_stop_reason: str | None = None
+    interrupted_error: str | None = None
+    interrupted_tool_returns: list[str] = field(default_factory=list)
+    tool_returns: list[str] = field(default_factory=list)
+    tool_return_entries: list[dict[str, str]] = field(default_factory=list)
+    pending_request_kinds: list[str] = field(default_factory=list)
+    pending_request_tools: list[str] = field(default_factory=list)
+    child_runs_count: int = 0
+    child_parent_run_ids_match: bool = True
+    child_agent_types: list[str] = field(default_factory=list)
+    child_statuses: list[str] = field(default_factory=list)
+    child_stop_reasons: list[str | None] = field(default_factory=list)
+    child_tools_executed: list[str] = field(default_factory=list)
+    child_retry_tools: list[str] = field(default_factory=list)
+    child_questions_count: int = 0
+    memories: list[str] = field(default_factory=list)
+    instructions_seen: list[str] = field(default_factory=list)
+    final_todos: list[dict[str, Any]] = field(default_factory=list)
+    todo_events: list[dict[str, Any]] = field(default_factory=list)
+
+
+def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
+    scenarios: list[Scenario] = []
+    for path in sorted(root.rglob("*.yaml")):
+        raw = yaml.safe_load(path.read_text())
+        missing = [key for key in REQUIRED_KEYS if key not in raw]
+        if missing:
+            raise ValueError(f"{path}: missing keys {missing}")
+        abort_after = raw.get("abort_after_calls")
+        scenarios.append(
+            Scenario(
+                id=str(raw["id"]),
+                version=int(raw["version"]),
+                description=str(raw.get("description", "")),
+                tags=list(raw.get("tags", [])),
+                prompt=str(raw["prompt"]),
+                limits={**DEFAULT_LIMITS, **raw.get("limits", {})},
+                turns=list(raw["turns"]),
+                expect=dict(raw["expect"]),
+                path=path,
+                tool_faults=[dict(item) for item in raw.get("tool_faults", [])],
+                abort_after_calls=int(abort_after) if abort_after is not None else None,
+                resume=bool(raw.get("resume", False)),
+                answers=list(raw.get("answers", [])),
+                history=[dict(item) for item in raw.get("history", [])],
+                resume_messages=[dict(item) for item in raw.get("resume_messages", [])],
+                run_compacted=bool(raw.get("run_compacted", False)),
+                tool_metadata={
+                    str(k): dict(v) for k, v in raw.get("tool_metadata", {}).items()
+                },
+                mcp_servers=[dict(item) for item in raw.get("mcp_servers", [])],
+                child_limits=dict(raw.get("child_limits", {})),
+                child_turns=[
+                    [dict(turn) for turn in child]
+                    for child in raw.get("child_turns", [])
+                ],
+                incognito=bool(raw.get("incognito", False)),
+                persona=str(raw["persona"]) if raw.get("persona") is not None else None,
+                memories=[dict(item) for item in raw.get("memories", [])],
+                memory_limit=(
+                    int(raw["memory_limit"])
+                    if raw.get("memory_limit") is not None
+                    else None
+                ),
+                searchable_chats=[
+                    dict(item) for item in raw.get("searchable_chats", [])
+                ],
+                initial_todos=[dict(item) for item in raw.get("initial_todos", [])],
+                todo_store_faults=[
+                    dict(item) for item in raw.get("todo_store_faults", [])
+                ],
+            )
+        )
+    ids = [scenario.id for scenario in scenarios]
+    duplicates = sorted({sid for sid in ids if ids.count(sid) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate scenario ids: {duplicates}")
+    return scenarios
+
+
+def _build_turns(raw_turns: list[dict[str, Any]]) -> list[ScriptedTurn]:
+    turns: list[ScriptedTurn] = []
+    for step, raw in enumerate(raw_turns, start=1):
+        calls = [
+            ToolCallPart(
+                tool_name=call["name"],
+                args=call.get("args", {}),
+                tool_call_id=f"tc-{step}-{index}",
+            )
+            for index, call in enumerate(raw.get("tool_calls", []), start=1)
+        ]
+        turns.append(
+            ScriptedTurn(
+                text=str(raw.get("text", "")),
+                tool_calls=calls,
+                input_tokens=int(raw.get("input_tokens", 10)),
+                output_tokens=int(raw.get("output_tokens", 5)),
+                cost_usd=float(raw.get("cost_usd", 0.0)),
+                delay=float(raw.get("delay", 0.0)),
+                fault=str(raw["fault"]) if raw.get("fault") else None,
+            )
+        )
+    return turns
+
+
+def _build_history(raw_history: list[dict[str, Any]]) -> list[ModelMessage]:
+    messages: list[ModelMessage] = []
+    for index, raw in enumerate(raw_history, start=1):
+        role = str(raw.get("role", "user"))
+        if role == "assistant":
+            parts: list[Any] = []
+            if raw.get("text"):
+                parts.append(TextPart(content=str(raw["text"])))
+            for call_idx, call in enumerate(raw.get("tool_calls", []), start=1):
+                parts.append(
+                    ToolCallPart(
+                        tool_name=str(call["name"]),
+                        args=call.get("args", {}),
+                        tool_call_id=str(call.get("id", f"hist-{index}-{call_idx}")),
+                    )
+                )
+            messages.append(ModelResponse(parts=parts))
+        else:
+            req_parts: list[Any] = []
+            for ret in raw.get("tool_returns", []):
+                req_parts.append(
+                    ToolReturnPart(
+                        tool_name=str(ret["name"]),
+                        tool_call_id=str(ret["id"]),
+                        content=ret.get("content", ""),
+                    )
+                )
+            if raw.get("text"):
+                req_parts.append(UserPromptPart(content=str(raw["text"])))
+            messages.append(ModelRequest(parts=req_parts))
+    return messages
+
+
+def _interrupted_return_entries(
+    messages: list[ModelMessage],
+) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if (
+                isinstance(part, ToolReturnPart)
+                and isinstance(part.content, dict)
+                and part.content.get("interrupted") is True
+            ):
+                entries.append((part.tool_call_id, part.tool_name))
+    return entries
+
+
+def _limits(raw: dict[str, Any]) -> RunLimits:
+    return RunLimits(
+        max_steps=int(raw["max_steps"]),
+        max_tokens=int(raw["max_tokens"]),
+        max_cost_usd=Decimal(str(raw["max_cost_usd"])),
+        timeout_seconds=float(raw["timeout_seconds"]),
+    )
+
+
+def _recording(
+    tool: Callable[..., Any],
+    executed: list[str],
+    faults: list[dict[str, Any]],
+    counts: dict[str, int],
+) -> Callable[..., Any]:
+    """Wrap a production tool so the harness can tell which calls ran and inject
+    the configured faults. Call numbers count across both passes of a run."""
+
+    name = tool.__name__
+
+    def _record_and_check_fault() -> None:
+        executed.append(name)
+        counts[name] = counts.get(name, 0) + 1
+        for fault in faults:
+            if fault["tool"] == name and int(fault["call"]) == counts[name]:
+                raise RuntimeError(str(fault["error"]))
+
+    if inspect.iscoroutinefunction(tool):
+
+        @functools.wraps(tool)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _record_and_check_fault()
+            return await tool(*args, **kwargs)
+
+        return async_wrapper
+
+    @functools.wraps(tool)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        _record_and_check_fault()
+        return tool(*args, **kwargs)
+
+    return wrapper
+
+
+@dataclass
+class _ScenarioMemoryRow:
+    id: str
+    user_id: str
+    content: str
+    source_chat_id: str | None = None
+
+
+class _ScenarioMemoryStore:
+    """In-memory stand-in for `UserMemoryRepository` during deterministic scenarios."""
+
+    def __init__(self, items: list[dict[str, Any]], user_id: str = "scenario-user") -> None:
+        self.rows: list[_ScenarioMemoryRow] = [
+            _ScenarioMemoryRow(
+                id=str(item.get("id") or f"mem-{idx}"),
+                user_id=user_id,
+                content=str(item["content"]),
+                source_chat_id=item.get("source_chat_id"),
+            )
+            for idx, item in enumerate(items, start=1)
+        ]
+
+    async def list_for_user(
+        self, user_id: str, *, newest_first: bool = False
+    ) -> list[_ScenarioMemoryRow]:
+        matching = [row for row in self.rows if row.user_id == user_id]
+        return list(reversed(matching)) if newest_first else matching
+
+    async def count_for_user(self, user_id: str) -> int:
+        return sum(1 for row in self.rows if row.user_id == user_id)
+
+    async def find_by_normalized_content(
+        self, user_id: str, content: str
+    ) -> _ScenarioMemoryRow | None:
+        needle = content.strip().lower()
+        for row in self.rows:
+            if row.user_id == user_id and row.content.strip().lower() == needle:
+                return row
+        return None
+
+    async def create(
+        self,
+        *,
+        user_id: str,
+        content: str,
+        source_chat_id: str | None = None,
+        memory_id: str | None = None,
+    ) -> _ScenarioMemoryRow:
+        row_id = memory_id or f"mem-{len(self.rows) + 1}"
+        for row in self.rows:
+            if row.id == row_id:
+                return row
+        row = _ScenarioMemoryRow(
+            id=row_id,
+            user_id=user_id,
+            content=content,
+            source_chat_id=source_chat_id,
+        )
+        self.rows.append(row)
+        return row
+
+    async def add_if_absent(
+        self,
+        *,
+        user_id: str,
+        content: str,
+        max_memories: int,
+        source_chat_id: str | None = None,
+        memory_id: str | None = None,
+    ) -> AddMemoryResult:
+        cleaned = content.strip()
+        existing = await self.find_by_normalized_content(user_id, cleaned)
+        if existing is not None:
+            return AddMemoryResult(memory=existing, created=False)  # type: ignore[arg-type]
+        if memory_id is not None:
+            for row in self.rows:
+                if row.id == memory_id and row.user_id == user_id:
+                    return AddMemoryResult(memory=row, created=False)  # type: ignore[arg-type]
+        if await self.count_for_user(user_id) >= max_memories:
+            return AddMemoryResult(memory=None, limit_reached=True)
+        created = await self.create(
+            user_id=user_id,
+            content=cleaned,
+            source_chat_id=source_chat_id,
+            memory_id=memory_id,
+        )
+        return AddMemoryResult(memory=created, created=True)  # type: ignore[arg-type]
+
+    async def update_owned(
+        self, *, memory_id: str, user_id: str, content: str
+    ) -> _ScenarioMemoryRow | None:
+        for row in self.rows:
+            if row.id == memory_id and row.user_id == user_id:
+                row.content = content
+                return row
+        return None
+
+    async def delete_owned(self, memory_id: str, user_id: str) -> bool:
+        for idx, row in enumerate(self.rows):
+            if row.id == memory_id and row.user_id == user_id:
+                self.rows.pop(idx)
+                return True
+        return False
+
+
+def _scenario_search_chats(
+    chats: list[dict[str, Any]],
+) -> Callable[..., Any]:
+    async def search(
+        user_id: str,
+        query: str,
+        *,
+        exclude_chat_id: str | None = None,
+        limit: int = 5,
+        snippets_per_chat: int = 2,
+    ) -> list[ChatSearchResult]:
+        tokens = [tok.lower() for tok in query.split() if tok.strip()]
+        if not tokens:
+            return []
+        default_ts = datetime(2026, 11, 20, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+        results: list[ChatSearchResult] = []
+        for raw_chat in chats:
+            if raw_chat.get("incognito"):
+                continue
+            chat_id = str(raw_chat["chat_id"])
+            if exclude_chat_id and chat_id == exclude_chat_id:
+                continue
+            title = str(raw_chat.get("title", "Untitled"))
+            title_lower = title.lower()
+            matches: list[ChatSearchSnippet] = []
+            for idx, msg in enumerate(raw_chat.get("messages", []), start=1):
+                text = str(msg.get("text", ""))
+                haystack = f"{title_lower} {text.lower()}"
+                if all(tok in haystack for tok in tokens):
+                    matches.append(
+                        ChatSearchSnippet(
+                            message_id=str(msg.get("id", f"{chat_id}-m{idx}")),
+                            role=str(msg.get("role", "user")),
+                            snippet=text,
+                            created_at=default_ts,
+                        )
+                    )
+                if len(matches) >= snippets_per_chat:
+                    break
+            if matches:
+                results.append(
+                    ChatSearchResult(
+                        chat_id=chat_id,
+                        title=title,
+                        updated_at=default_ts,
+                        matches=tuple(matches),
+                    )
+                )
+            if len(results) >= limit:
+                break
+        return results
+
+    return search
+
+
+class _ScenarioTodoStore:
+    """In-memory per-chat todo repository backing real `todo_write` / `todo_read`."""
+
+    def __init__(
+        self,
+        chat_id: str,
+        initial: Sequence[dict[str, Any]] = (),
+        faults: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        self._by_chat: dict[str, list[Any]] = {}
+        self._faults = [dict(item) for item in faults]
+        self._op_counts: dict[str, int] = {}
+        if initial:
+            self._by_chat[chat_id] = [
+                SimpleNamespace(
+                    id=str(item.get("id") or uuid.uuid4()),
+                    chat_id=chat_id,
+                    content=str(item["content"]),
+                    status=str(item.get("status", "pending")),
+                    priority=str(item.get("priority", "medium")),
+                    position=pos,
+                )
+                for pos, item in enumerate(initial)
+            ]
+
+    def _check_fault(self, op: str) -> None:
+        self._op_counts[op] = self._op_counts.get(op, 0) + 1
+        for fault in self._faults:
+            if fault.get("op") == op and int(fault["call"]) == self._op_counts[op]:
+                raise RuntimeError(str(fault["error"]))
+
+    async def list_for_chat(self, chat_id: str) -> list[Any]:
+        self._check_fault("read")
+        return list(self._by_chat.get(chat_id, ()))
+
+    async def replace_for_chat(
+        self, chat_id: str, items: Sequence[TodoItemRecord]
+    ) -> list[Any]:
+        self._check_fault("write")
+        existing = self._by_chat.get(chat_id, [])
+        assigned_ids = assign_todo_ids(existing, items)
+        rows = [
+            SimpleNamespace(
+                id=row_id,
+                chat_id=chat_id,
+                content=item.content,
+                status=item.status,
+                priority=item.priority,
+                position=pos,
+            )
+            for pos, (row_id, item) in enumerate(zip(assigned_ids, items, strict=True))
+        ]
+        self._by_chat[chat_id] = rows
+        return list(rows)
+
+    def snapshot(self, chat_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": row.id,
+                "content": row.content,
+                "status": row.status,
+                "priority": row.priority,
+                "position": row.position,
+            }
+            for row in self._by_chat.get(chat_id, ())
+        ]
+
+
+def _event(kind: str) -> str:
+    return json.dumps({"type": kind})
+
+
+_ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
+
+
+@dataclass
+class _ScenarioMcpToolset(AbstractToolset[Any]):
+    """In-memory fake MCP toolset wrapped by production `ResilientMcpToolset`."""
+
+    slug: str
+    tools_spec: list[dict[str, Any]]
+    fail_enter: str | None
+    executed: list[str]
+    faults: list[dict[str, Any]]
+    counts: dict[str, int]
+
+    @property
+    def id(self) -> str | None:
+        return f"scenario-mcp-{self.slug}"
+
+    async def __aenter__(self) -> _ScenarioMcpToolset:
+        if self.fail_enter:
+            raise RuntimeError(self.fail_enter)
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        return None
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        result: dict[str, ToolsetTool[Any]] = {}
+        for spec in self.tools_spec:
+            raw_name = str(spec["name"])
+            full_name = namespaced_tool_name(self.slug, raw_name)
+            tool_def = ToolDefinition(
+                name=full_name,
+                description=str(spec.get("description", "")),
+                parameters_json_schema=dict(
+                    spec.get("parameters", {"type": "object", "properties": {}})
+                ),
+                metadata={
+                    "annotations": {"readOnlyHint": bool(spec.get("read_only", False))}
+                },
+            )
+            result[full_name] = ToolsetTool(
+                toolset=self,
+                tool_def=tool_def,
+                max_retries=1,
+                args_validator=_ANY_ARGS_VALIDATOR,
+            )
+        return result
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[Any],
+        tool: ToolsetTool[Any],
+    ) -> Any:
+        self.executed.append(name)
+        self.counts[name] = self.counts.get(name, 0) + 1
+        for fault in self.faults:
+            if fault["tool"] == name and int(fault["call"]) == self.counts[name]:
+                raise RuntimeError(str(fault["error"]))
+        prefix = f"mcp__{self.slug}__"
+        raw_name = name.removeprefix(prefix)
+        for spec in self.tools_spec:
+            if str(spec["name"]) == raw_name:
+                return spec.get("result", {"ok": True, "args": tool_args})
+        raise RuntimeError(f"Unknown MCP tool {name}")
+
+
+def _build_mcp_toolsets(
+    scenario: Scenario,
+    executed: list[str],
+    counts: dict[str, int],
+) -> list[AbstractToolset[Any]]:
+    toolsets: list[AbstractToolset[Any]] = []
+    for raw in scenario.mcp_servers:
+        slug = str(raw["slug"])
+        disabled = frozenset(str(name) for name in raw.get("disabled_tools", []))
+        wrapped = _ScenarioMcpToolset(
+            slug=slug,
+            tools_spec=[dict(item) for item in raw.get("tools", [])],
+            fail_enter=str(raw["fail_enter"]) if raw.get("fail_enter") else None,
+            executed=executed,
+            faults=scenario.tool_faults,
+            counts=counts,
+        )
+        toolsets.append(
+            ResilientMcpToolset(
+                wrapped=wrapped,
+                server_id=f"scenario-{slug}",
+                slug=slug,
+                disabled_tools=disabled,
+            )
+        )
+    return toolsets
+
+
+def _deps(
+    scenario: Scenario,
+    run: ScenarioRun,
+    *,
+    queue: asyncio.Queue[str | None],
+    final_text: list[str],
+    usage: list[dict],
+    tool_calls: dict[str, dict],
+    persist_steps: Callable[[list], Any],
+    history: list[ModelMessage],
+    existing: list[ModelMessage],
+    resuming: bool,
+    context_instructions: str = "",
+    deferred_tool_results: DeferredToolResults | None = None,
+    toolsets: list[Any] | None = None,
+    subagent_runner: Callable[..., Any] | None = None,
+) -> WorkflowDeps:
+    child_limits = (
+        _limits({**DEFAULT_LIMITS, **scenario.child_limits})
+        if scenario.child_limits
+        else None
+    )
+    return WorkflowDeps(
+        event_queue=queue,
+        abort_event=asyncio.Event(),
+        thread_id="scenario-thread",
+        resource_id="scenario-user",
+        run_id=run.run_id,
+        prompt=scenario.prompt,
+        context_instructions=context_instructions,
+        final_text_collector=final_text,
+        tool_calls_collector=tool_calls,
+        usage_collector=usage,
+        message_history=history,
+        incognito=scenario.incognito,
+        persist_steps=persist_steps,
+        limits=_limits(scenario.limits),
+        child_limits=child_limits,
+        persist_child_runs=False,
+        subagent_runner=subagent_runner,
+        resuming=resuming,
+        existing_steps=existing,
+        deferred_tool_results=deferred_tool_results,
+        toolsets=list(toolsets or ()),
+    )
+
+
+async def _run_pass(
+    agent: Agent[Any, str],
+    model: ScriptedModel,
+    deps: WorkflowDeps,
+    stored: Callable[[], list[ModelMessage]],
+) -> tuple[StepLoopResult | None, str | None]:
+    async def on_text_start(_tid: str) -> None:
+        await deps.event_queue.put(_event("text-start"))
+
+    async def on_text_delta(_tid: str, delta: str) -> None:
+        deps.final_text_collector.append(delta)
+        await deps.event_queue.put(_event("text-delta"))
+
+    async def on_text_end(_tid: str) -> None:
+        await deps.event_queue.put(_event("text-end"))
+
+    try:
+        with agent.override(model=model):
+            result = await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt=deps.prompt,
+                usage_agent_name="chat",
+                usage_model_name="fake-model",
+                on_text_start=on_text_start,
+                on_text_delta=on_text_delta,
+                on_text_end=on_text_end,
+            )
+    except asyncio.CancelledError:
+        # The harness's own abort cancels the step without `task.cancel()`, so
+        # `cancelling()` stays 0; a real cancellation of this task is re-raised.
+        task = asyncio.current_task()
+        caller_cancelled = task is not None and task.cancelling() > 0
+        if caller_cancelled or not deps.abort_event.is_set():
+            raise
+        return StepLoopResult(
+            status=RUN_ABORTED, stop_reason=STOP_USER_ABORT, messages=stored()[1:]
+        ), None
+    except Exception:
+        return None, traceback.format_exc()
+    return result, None
+
+
+def _tool_names(messages: list[ModelMessage]) -> tuple[list[str], list[str]]:
+    tool_calls: list[str] = []
+    retry_tools: list[str] = []
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            tool_calls.extend(
+                part.tool_name
+                for part in message.parts
+                if isinstance(part, ToolCallPart)
+            )
+        if isinstance(message, ModelRequest):
+            retry_tools.extend(
+                part.tool_name or ""
+                for part in message.parts
+                if isinstance(part, RetryPromptPart)
+            )
+    return tool_calls, retry_tools
+
+
+async def run_scenario(scenario: Scenario) -> ScenarioRun:
+    run = ScenarioRun(run_id=f"scenario-{scenario.id}-{uuid.uuid4().hex[:8]}")
+    turns = _build_turns(scenario.turns)
+    executed: list[str] = []
+    counts: dict[str, int] = {}
+    child_executed: list[str] = []
+    child_counts: dict[str, int] = {}
+    child_reports: list[ChildRunReport] = []
+    child_turn_index = {"next": 0}
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    final_text: list[str] = []
+    usage: list[dict] = []
+    tool_calls: dict[str, dict] = {}
+    mcp_toolsets = _build_mcp_toolsets(scenario, executed, counts)
+
+    def _child_agent_factory(
+        agent_type: SubagentType,
+    ) -> Agent[RunDeps, str | DeferredToolRequests]:
+        spec = SUBAGENT_SPECS[agent_type]
+        return Agent(
+            ScriptedModel([]),
+            name=f"subagent:{agent_type}",
+            deps_type=RunDeps,
+            output_type=[str, DeferredToolRequests],
+            retries=3,
+            tools=[
+                _recording(tool_fn, child_executed, scenario.tool_faults, child_counts)
+                for tool_fn in spec.builtin_tools
+            ],
+            capabilities=[ToolErrorRepair()],
+            instructions=spec.instructions,
+        )
+
+    async def scenario_subagent_runner(
+        ctx: RunContext[RunDeps],
+        *,
+        description: str,
+        prompt: str,
+        agent_type: SubagentType,
+    ) -> TaskResult:
+        idx = child_turn_index["next"]
+        child_turn_index["next"] += 1
+        raw_child_turns = (
+            scenario.child_turns[idx] if idx < len(scenario.child_turns) else []
+        )
+        child_model = ScriptedModel(_build_turns(raw_child_turns))
+        return await run_subagent(
+            ctx,
+            description=description,
+            prompt=prompt,
+            agent_type=agent_type,
+            agent_factory=_child_agent_factory,
+            model_override=child_model,
+            on_child_finished=child_reports.append,
+        )
+
+    memory_store = _ScenarioMemoryStore(scenario.memories)
+    context_instructions = (
+        build_chat_instructions(
+            persona=scenario.persona,
+            memories=[] if scenario.incognito else memory_store.rows,
+        )
+        if (scenario.persona or scenario.memories)
+        else ""
+    )
+    todo_store = _ScenarioTodoStore(
+        "scenario-thread", scenario.initial_todos, scenario.todo_store_faults
+    )
+    agent: Agent[Any, str | DeferredToolRequests] = Agent(
+        ScriptedModel([]),
+        deps_type=RunDeps,
+        output_type=[str, DeferredToolRequests],
+        retries=3,
+        tools=[
+            _recording(calculate, executed, scenario.tool_faults, counts),
+            _recording(get_current_datetime, executed, scenario.tool_faults, counts),
+            _recording(question, executed, scenario.tool_faults, counts),
+            _recording(task, executed, scenario.tool_faults, counts),
+            _recording(memory, executed, scenario.tool_faults, counts),
+            _recording(search_chats, executed, scenario.tool_faults, counts),
+            _recording(todo_write, executed, scenario.tool_faults, counts),
+            _recording(todo_read, executed, scenario.tool_faults, counts),
+        ],
+        prepare_tools=hide_incognito_tools,
+        capabilities=[ToolErrorRepair()],
+    )
+    agent.instructions(_context_instructions)
+
+    calls = {"total": 0}
+    seen_interrupted: list[str] = []
+    seen_interrupted_ids: set[str] = set()
+    seen_tool_returns: list[str] = []
+    seen_tool_return_entries: list[dict[str, str]] = []
+    seen_tool_return_ids: set[str] = set()
+    seen_instructions: list[str] = []
+    current: dict[str, WorkflowDeps] = {}
+    snapshot: dict[str, list[ModelMessage]] = {"stored": []}
+
+    async def persist_steps(messages: list[ModelMessage]) -> None:
+        snapshot["stored"] = list(messages)
+
+    def model_for(model_turns: list[ScriptedTurn]) -> ScriptedModel:
+        def on_request(messages: list[ModelMessage]) -> None:
+            calls["total"] += 1
+            for call_id, tool_name in _interrupted_return_entries(messages):
+                if call_id not in seen_interrupted_ids:
+                    seen_interrupted_ids.add(call_id)
+                    seen_interrupted.append(tool_name)
+            for message in messages:
+                if not isinstance(message, ModelRequest):
+                    continue
+                for part in message.parts:
+                    if (
+                        isinstance(part, ToolReturnPart)
+                        and part.tool_call_id not in seen_tool_return_ids
+                    ):
+                        seen_tool_return_ids.add(part.tool_call_id)
+                        rendered = part.model_response_str()
+                        seen_tool_returns.append(rendered)
+                        seen_tool_return_entries.append(
+                            {"tool": part.tool_name, "content": rendered}
+                        )
+            if scenario.abort_after_calls == calls["total"]:
+                current["deps"].abort_event.set()
+
+        return ScriptedModel(
+            model_turns,
+            on_request=on_request,
+            on_instructions=seen_instructions.append,
+        )
+
+    raw_history = _build_history(scenario.history)
+    raw_resume_messages = _build_history(scenario.resume_messages)
+    result: StepLoopResult | None = None
+    error: str | None = None
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch("src.tools.memory.UserMemoryRepository", memory_store)
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.search_chats.MessageRepository.search_chats",
+                side_effect=_scenario_search_chats(scenario.searchable_chats),
+            )
+        )
+        stack.enter_context(
+            patch.object(TodoRepository, "list_for_chat", todo_store.list_for_chat)
+        )
+        stack.enter_context(
+            patch.object(
+                TodoRepository, "replace_for_chat", todo_store.replace_for_chat
+            )
+        )
+        if scenario.memory_limit is not None:
+            stack.enter_context(
+                patch("src.tools.memory.MAX_MEMORIES_PER_USER", scenario.memory_limit)
+            )
+        if scenario.resume and (raw_history or raw_resume_messages):
+            if scenario.run_compacted:
+                base_history = prepare_chat_history(
+                    raw_history,
+                    resume=True,
+                    run_compacted=True,
+                )
+                plan_input = raw_resume_messages or base_history
+                existing_steps = (
+                    list(raw_resume_messages[1:])
+                    if raw_resume_messages
+                    else list(base_history[1:])
+                )
+            elif raw_resume_messages:
+                prepared_prior = prepare_chat_history(
+                    raw_history,
+                    resume=True,
+                    run_compacted=False,
+                )
+                plan_input = raw_resume_messages
+                base_history = [*prepared_prior, *raw_resume_messages]
+                existing_steps = list(raw_resume_messages[1:])
+            else:
+                plan_input = raw_history
+                base_history = list(raw_history)
+                existing_steps = list(raw_history[1:])
+
+            plan = plan_resume(
+                plan_input,
+                tool_metadata=scenario.tool_metadata or None,
+            )
+            run.resumed = True
+            if plan.mcp_ask_requests:
+                run.status = RUN_WAITING_INPUT
+                run.pending_request_kinds = [req.kind for req in plan.mcp_ask_requests]
+                run.pending_request_tools = [
+                    req.tool_name for req in plan.mcp_ask_requests
+                ]
+            elif plan.already_completed:
+                run.status = COMPLETED
+                run.stop_reason = STOP_END_TURN
+            else:
+                stored = list(base_history)
+                existing = list(existing_steps)
+                if plan.interrupted_request is not None:
+                    stored.append(plan.interrupted_request)
+                    existing.append(plan.interrupted_request)
+                deps = _deps(
+                    scenario,
+                    run,
+                    queue=queue,
+                    final_text=final_text,
+                    usage=usage,
+                    tool_calls=tool_calls_from_messages(stored),
+                    persist_steps=persist_steps,
+                    history=stored,
+                    existing=existing,
+                    resuming=True,
+                    context_instructions=context_instructions,
+                    toolsets=mcp_toolsets,
+                    subagent_runner=scenario_subagent_runner,
+                )
+                current["deps"] = deps
+                result, error = await _run_pass(
+                    agent, model_for(turns), deps, lambda: snapshot["stored"]
+                )
+        else:
+            initial_history = (
+                prepare_chat_history(
+                    raw_history,
+                    resume=False,
+                    run_compacted=scenario.run_compacted,
+                )
+                if raw_history
+                else []
+            )
+            deps = _deps(
+                scenario,
+                run,
+                queue=queue,
+                final_text=final_text,
+                usage=usage,
+                tool_calls=tool_calls,
+                persist_steps=persist_steps,
+                history=initial_history,
+                existing=[],
+                resuming=False,
+                context_instructions=context_instructions,
+                toolsets=mcp_toolsets,
+                subagent_runner=scenario_subagent_runner,
+            )
+            current["deps"] = deps
+            result, error = await _run_pass(
+                agent, model_for(turns), deps, lambda: snapshot["stored"]
+            )
+            run.interrupted_status = result.status if result else None
+            run.interrupted_stop_reason = result.stop_reason if result else None
+            run.interrupted_error = error
+            run.persisted_kinds = [message.kind for message in snapshot["stored"]]
+
+            if (
+                scenario.answers
+                and error is None
+                and result is not None
+                and result.status == RUN_WAITING_INPUT
+                and result.pending_requests
+            ):
+                stored = list(snapshot["stored"])
+                run.pending_request_kinds = [
+                    req.kind for req in result.pending_requests
+                ]
+                run.pending_request_tools = [
+                    req.tool_name for req in result.pending_requests
+                ]
+                answer_calls: dict[str, str] = {}
+                for req, raw_answer in zip(
+                    result.pending_requests, scenario.answers, strict=False
+                ):
+                    normalized = normalize_question_answer(req.payload, raw_answer)
+                    answer_calls[req.tool_call_id] = format_question_tool_result(
+                        req.payload, normalized
+                    )
+                responses = sum(
+                    isinstance(message, ModelResponse) for message in stored
+                )
+                # Answering a question has not consumed any continuation turns, so
+                # preserve configured faults on the remaining turns verbatim.
+                resumed_turns = list(turns[responses:])
+                deps = _deps(
+                    scenario,
+                    run,
+                    queue=queue,
+                    final_text=final_text,
+                    usage=usage,
+                    tool_calls=tool_calls_from_messages(stored),
+                    persist_steps=persist_steps,
+                    history=stored,
+                    existing=stored[1:],
+                    resuming=True,
+                    context_instructions=context_instructions,
+                    deferred_tool_results=DeferredToolResults(calls=answer_calls),
+                    toolsets=mcp_toolsets,
+                    subagent_runner=scenario_subagent_runner,
+                )
+                current["deps"] = deps
+                run.resumed = True
+                result, error = await _run_pass(
+                    agent, model_for(resumed_turns), deps, lambda: snapshot["stored"]
+                )
+            elif scenario.resume and (error is not None or result.status != COMPLETED):
+                stored = list(snapshot["stored"])
+                if not stored:
+                    raise ValueError(
+                        f"{scenario.label}: nothing was stored, so there is nothing to resume"
+                    )
+                plan = plan_resume(
+                    stored, tool_metadata=scenario.tool_metadata or None
+                )
+                if plan.already_completed or plan.mcp_ask_requests:
+                    raise ValueError(
+                        f"{scenario.label}: resume scenarios cover interrupted tool turns only"
+                    )
+                responses = sum(
+                    isinstance(message, ModelResponse) for message in stored
+                )
+                if plan.interrupted_request is not None:
+                    stored.append(plan.interrupted_request)
+                resumed_turns = [
+                    dataclasses.replace(turn, fault=None) for turn in turns[responses:]
+                ]
+                deps = _deps(
+                    scenario,
+                    run,
+                    queue=queue,
+                    final_text=final_text,
+                    usage=usage,
+                    tool_calls=tool_calls_from_messages(stored),
+                    persist_steps=persist_steps,
+                    history=stored,
+                    existing=stored[1:],
+                    resuming=True,
+                    context_instructions=context_instructions,
+                    toolsets=mcp_toolsets,
+                    subagent_runner=scenario_subagent_runner,
+                )
+                current["deps"] = deps
+                run.resumed = True
+                result, error = await _run_pass(
+                    agent, model_for(resumed_turns), deps, lambda: snapshot["stored"]
+                )
+
+    run.memories = [row.content for row in memory_store.rows]
+    run.instructions_seen = list(seen_instructions)
+
+    run.model_calls = calls["total"]
+    run.tools_executed = executed
+    run.interrupted_tool_returns = seen_interrupted
+    run.tool_returns = seen_tool_returns
+    run.tool_return_entries = seen_tool_return_entries
+    run.error = error
+    run.child_runs_count = len(child_reports)
+    run.child_parent_run_ids_match = all(
+        report.parent_run_id == run.run_id for report in child_reports
+    )
+    run.child_agent_types = [report.agent_type for report in child_reports]
+    run.child_statuses = [report.status for report in child_reports]
+    run.child_stop_reasons = [report.stop_reason for report in child_reports]
+    run.child_tools_executed = child_executed
+    child_retries: list[str] = []
+    for report in child_reports:
+        _, retries = _tool_names(list(report.messages))
+        child_retries.extend(retries)
+    run.child_retry_tools = child_retries
+    run.child_questions_count = sum(len(report.questions) for report in child_reports)
+    stream: list[str] = []
+    todo_events: list[dict[str, Any]] = []
+    while not queue.empty():
+        item = queue.get_nowait()
+        if item is not None:
+            parsed = json.loads(item)
+            stream.append(parsed["type"])
+            if parsed.get("type") == "data-todo":
+                todo_events.append(parsed["data"])
+    run.stream_types = stream
+    run.todo_events = todo_events
+    run.final_todos = todo_store.snapshot("scenario-thread")
+    run.final_text = "".join(final_text)
+    if result is not None:
+        run.status = result.status
+        run.stop_reason = result.stop_reason
+        run.message_kinds = [message.kind for message in result.messages]
+        run.tool_calls, run.retry_tools = _tool_names(result.messages)
+        if result.pending_requests:
+            run.pending_request_kinds = [req.kind for req in result.pending_requests]
+            run.pending_request_tools = [
+                req.tool_name for req in result.pending_requests
+            ]
+    return run
+
+
+def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
+    expect = scenario.expect
+    failures: list[str] = []
+    if run.error and "error_contains" not in expect:
+        return [f"run raised an exception:\n{run.error}"]
+
+    def compare(key: str, actual: Any) -> None:
+        if key in expect and expect[key] != actual:
+            failures.append(f"{key}: expected {expect[key]!r}, got {actual!r}")
+
+    def contains(key: str, actual: str | None) -> None:
+        if key in expect and (not actual or expect[key] not in actual):
+            failures.append(
+                f"{key}: expected to contain {expect[key]!r}, got {actual!r}"
+            )
+
+    compare("status", run.status)
+    compare("stop_reason", run.stop_reason)
+    compare("model_calls", run.model_calls)
+    compare("tool_calls", run.tool_calls)
+    compare("tools_executed", run.tools_executed)
+    if "tools_executed_counts" in expect:
+        actual_counts: dict[str, int] = {}
+        for name in run.tools_executed:
+            actual_counts[name] = actual_counts.get(name, 0) + 1
+        compare("tools_executed_counts", actual_counts)
+    compare("retry_tools", run.retry_tools)
+    compare("message_kinds", run.message_kinds)
+    compare("stream_types", run.stream_types)
+    compare("persisted_kinds", run.persisted_kinds)
+    compare("interrupted_status", run.interrupted_status)
+    compare("interrupted_stop_reason", run.interrupted_stop_reason)
+    compare("interrupted_tool_returns", run.interrupted_tool_returns)
+    if "tool_returns_contain" in expect:
+        combined_returns = "\n".join(run.tool_returns)
+        for needle in expect["tool_returns_contain"]:
+            if str(needle) not in combined_returns:
+                failures.append(
+                    f"tool_returns_contain: expected {needle!r} in {run.tool_returns!r}"
+                )
+    if "tool_returns_exclude" in expect:
+        combined_returns = "\n".join(run.tool_returns)
+        for needle in expect["tool_returns_exclude"]:
+            if str(needle) in combined_returns:
+                failures.append(
+                    f"tool_returns_exclude: did not expect {needle!r} in {run.tool_returns!r}"
+                )
+    if "tool_call_returns_contain" in expect:
+        for spec in expect["tool_call_returns_contain"]:
+            tool_name = str(spec["tool"])
+            matching = [
+                entry["content"]
+                for entry in run.tool_return_entries
+                if entry["tool"] == tool_name
+            ]
+            call_num = spec.get("call")
+            if call_num is not None:
+                index = int(call_num) - 1
+                if index < 0 or index >= len(matching):
+                    failures.append(
+                        f"tool_call_returns_contain: {tool_name} call #{call_num} "
+                        f"missing (got {len(matching)} return(s))"
+                    )
+                    continue
+                haystack = matching[index]
+                label = f"{tool_name} call #{call_num}"
+            else:
+                haystack = "\n".join(matching)
+                label = tool_name
+            for needle in spec.get("contains", []):
+                if str(needle) not in haystack:
+                    failures.append(
+                        f"tool_call_returns_contain ({label}): expected "
+                        f"{needle!r} in {haystack!r}"
+                    )
+    compare("pending_request_kinds", run.pending_request_kinds)
+    compare("pending_request_tools", run.pending_request_tools)
+    compare("child_runs_count", run.child_runs_count)
+    compare("child_parent_run_ids_match", run.child_parent_run_ids_match)
+    compare("child_agent_types", run.child_agent_types)
+    compare("child_statuses", run.child_statuses)
+    compare("child_stop_reasons", run.child_stop_reasons)
+    compare("child_tools_executed", run.child_tools_executed)
+    compare("child_retry_tools", run.child_retry_tools)
+    compare("child_questions_count", run.child_questions_count)
+    compare("memories", run.memories)
+    if "instructions_contain" in expect:
+        if not run.instructions_seen:
+            failures.append("instructions_contain: no model requests were observed")
+        else:
+            for req_idx, instructions in enumerate(run.instructions_seen, start=1):
+                for needle in expect["instructions_contain"]:
+                    if str(needle) not in instructions:
+                        failures.append(
+                            f"instructions_contain (request {req_idx}): expected {needle!r} in {instructions!r}"
+                        )
+    if "instructions_exclude" in expect:
+        if not run.instructions_seen:
+            failures.append("instructions_exclude: no model requests were observed")
+        else:
+            for req_idx, instructions in enumerate(run.instructions_seen, start=1):
+                for needle in expect["instructions_exclude"]:
+                    if str(needle) in instructions:
+                        failures.append(
+                            f"instructions_exclude (request {req_idx}): did not expect {needle!r} in {instructions!r}"
+                        )
+    if "final_todos" in expect:
+        actual_todos = [
+            {
+                "content": item["content"],
+                "status": item["status"],
+                "priority": item["priority"],
+            }
+            for item in run.final_todos
+        ]
+        compare("final_todos", actual_todos)
+    if "todo_events_count" in expect:
+        compare("todo_events_count", len(run.todo_events))
+    contains("error_contains", run.error)
+    contains("interrupted_error_contains", run.interrupted_error)
+    if (
+        "final_text_contains" in expect
+        and expect["final_text_contains"] not in run.final_text
+    ):
+        failures.append(
+            f"final_text: expected to contain {expect['final_text_contains']!r}, "
+            f"got {run.final_text!r}"
+        )
+    return failures
+
+
+def trace_for(
+    scenario: Scenario, run: ScenarioRun, failures: list[str]
+) -> dict[str, Any]:
+    return {
+        "scenario": scenario.label,
+        "description": scenario.description,
+        "tags": scenario.tags,
+        "run_id": run.run_id,
+        "failures": failures,
+        "outcome": {
+            "status": run.status,
+            "stop_reason": run.stop_reason,
+            "model_calls": run.model_calls,
+            "tool_calls": run.tool_calls,
+            "tools_executed": run.tools_executed,
+            "retry_tools": run.retry_tools,
+            "message_kinds": run.message_kinds,
+            "final_text": run.final_text,
+            "error": run.error,
+            "stream_types": run.stream_types,
+            "persisted_kinds": run.persisted_kinds,
+            "resumed": run.resumed,
+            "interrupted_status": run.interrupted_status,
+            "interrupted_stop_reason": run.interrupted_stop_reason,
+            "interrupted_error": run.interrupted_error,
+            "interrupted_tool_returns": run.interrupted_tool_returns,
+            "tool_returns": run.tool_returns,
+            "tool_return_entries": run.tool_return_entries,
+            "pending_request_kinds": run.pending_request_kinds,
+            "pending_request_tools": run.pending_request_tools,
+            "child_runs_count": run.child_runs_count,
+            "child_parent_run_ids_match": run.child_parent_run_ids_match,
+            "child_agent_types": run.child_agent_types,
+            "child_statuses": run.child_statuses,
+            "child_stop_reasons": run.child_stop_reasons,
+            "child_tools_executed": run.child_tools_executed,
+            "child_retry_tools": run.child_retry_tools,
+            "child_questions_count": run.child_questions_count,
+            "memories": run.memories,
+            "final_todos": run.final_todos,
+            "todo_events": run.todo_events,
+        },
+        "expect": scenario.expect,
+    }

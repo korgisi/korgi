@@ -1,0 +1,22 @@
+id: limits.max-steps
+version: 1
+description: The run stops at the step limit with max_steps and a readable final notice, without calling the model again.
+tags: [critical, limits]
+prompt: Keep calculating.
+limits:
+  max_steps: 2
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "1 + 1"}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "2 + 2"}
+  - text: "This turn must never run."
+expect:
+  status: completed
+  stop_reason: max_steps
+  model_calls: 2
+  tool_calls: [calculate, calculate]
+  tools_executed: [calculate, calculate]
+  final_text_contains: "maximum number of steps"

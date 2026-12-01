@@ -1,0 +1,24 @@
+id: recovery.abort-resume-does-not-run-cut-off-tool
+version: 1
+description: A run stopped after the model asked for a tool but before it ran resumes with that call reported as interrupted, not executed.
+tags: [recovery]
+prompt: Add 5 and 5, then tell me the time.
+resume: true
+abort_after_calls: 2
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "It is done."
+expect:
+  interrupted_status: aborted
+  interrupted_stop_reason: user_abort
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [calculate, get_current_datetime]
+  tools_executed: [calculate]
+  final_text_contains: "done"

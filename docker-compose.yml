@@ -1,0 +1,118 @@
+# Self-hosted Korgi stack: server + Postgres (+ optional bundled S3 storage).
+#
+# Quick start (with external S3 such as Cloudflare R2, AWS S3, or Backblaze B2):
+#   cp .env.example .env   # fill in the required values
+#   docker compose up -d
+#
+# Quick start (with bundled S3-compatible storage — Silo, a MinIO fork):
+#   cp .env.example .env   # set S3_SECRET_ACCESS_KEY and a phone-reachable S3_PUBLIC_ENDPOINT
+#   docker compose --profile s3 up -d
+#
+# One server instance is required by design: live run streams are fanned out in memory.
+
+services:
+  server:
+    image: ghcr.io/korgisi/korgi-server:${KORGI_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    ports:
+      - "${KORGI_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      POSTGRES_HOST: ${POSTGRES_HOST:-db}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-korgi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-korgi}
+    depends_on:
+      db:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+        required: false
+
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    shm_size: 128mb
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-korgi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-korgi}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional S3-compatible object storage (enabled with `--profile s3`).
+  # MinIO stopped publishing official images, so this runs Silo (a MinIO fork
+  # with the same S3 API and `mc` CLI).
+  s3:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    profiles: ["s3"]
+    restart: unless-stopped
+    ports:
+      - "${S3_PORT:-9000}:9000"
+      - "${S3_CONSOLE_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$MINIO_ROOT_USER" ] || [ -z "$$MINIO_ROOT_PASSWORD" ]; then
+          echo "Set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY in .env before starting the s3 profile." >&2
+          exit 1
+        fi
+        exec silo server /data --console-address :9001
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  s3-init:
+    image: pgsty/mc:latest
+    profiles: ["s3"]
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_BUCKET: ${S3_BUCKET:-korgi}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$S3_ACCESS_KEY_ID" ] || [ -z "$$S3_SECRET_ACCESS_KEY" ]; then
+          echo "Set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY in .env before starting the s3 profile." >&2
+          exit 1
+        fi
+        mc alias set local http://s3:9000 "$$S3_ACCESS_KEY_ID" "$$S3_SECRET_ACCESS_KEY" &&
+        mc mb --ignore-existing "local/$$S3_BUCKET"
+
+  # Optional local tracing UI (enabled with `--profile observability`).
+  # Set OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 in `.env` and open http://localhost:16686.
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.5.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+
+volumes:
+  postgres-data:
+  s3-data:

@@ -1,0 +1,38 @@
+id: memory.limit-reached-then-remove
+version: 1
+description: Adding a memory when the user is at the memory limit returns memory_limit_reached; removing one lets the add succeed.
+tags: [memory]
+prompt: Remember that I use Neovim instead of VS Code.
+memory_limit: 1
+memories:
+  - id: mem-editor
+    content: Uses VS Code
+turns:
+  - tool_calls:
+      - name: memory
+        args:
+          action: add
+          content: Uses Neovim
+  - tool_calls:
+      - name: memory
+        args:
+          action: remove
+          memory_id: mem-editor
+  - tool_calls:
+      - name: memory
+        args:
+          action: add
+          content: Uses Neovim
+  - text: Replaced your editor preference with Neovim.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [memory, memory, memory]
+  tools_executed: [memory, memory, memory]
+  tool_returns_contain:
+    - memory_limit_reached
+    - Uses Neovim
+  memories:
+    - Uses Neovim
+  final_text_contains: Neovim

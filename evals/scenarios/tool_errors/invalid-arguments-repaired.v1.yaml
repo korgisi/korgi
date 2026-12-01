@@ -1,0 +1,21 @@
+id: tool-errors.invalid-arguments-repaired
+version: 1
+description: A call missing a required argument returns a validation error to the model, and the next call succeeds.
+tags: [critical, tool-errors]
+prompt: What is 6 times 7?
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "6 * 7"}
+  - text: "6 times 7 is 42."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [calculate, calculate]
+  retry_tools: [calculate]
+  tools_executed: [calculate]
+  final_text_contains: "42"

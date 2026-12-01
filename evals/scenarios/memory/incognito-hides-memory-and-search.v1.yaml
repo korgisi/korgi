@@ -1,0 +1,42 @@
+id: memory.incognito-hides-memory-and-search
+version: 1
+description: Incognito runs load persona instructions, omit user memories, and hide memory and search_chats tools so neither executes.
+tags: [critical, memory]
+incognito: true
+prompt: Remember my secret project and check our earlier chats about it.
+persona: Keep replies short and direct.
+memories:
+  - id: mem-secret
+    content: Lives in Berlin
+searchable_chats:
+  - chat_id: old-chat
+    title: Earlier project notes
+    messages:
+      - id: m1
+        role: user
+        text: Let us call the project Apollo.
+turns:
+  - tool_calls:
+      - name: memory
+        args:
+          action: add
+          content: Works on Project Apollo
+      - name: search_chats
+        args:
+          query: Apollo
+  - text: Incognito chats do not save memories or search earlier conversations.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [memory, search_chats]
+  tools_executed: []
+  retry_tools: [memory, search_chats]
+  memories:
+    - Lives in Berlin
+  instructions_contain:
+    - "Persona:\nKeep replies short and direct."
+  instructions_exclude:
+    - Lives in Berlin
+    - User memory
+  final_text_contains: Incognito chats

@@ -1,0 +1,27 @@
+id: memory.limit-rejects-without-writing
+version: 1
+description: Adding a memory when the user is at the limit returns memory_limit_reached without storing the rejected fact.
+tags: [memory]
+prompt: Remember that I use Neovim.
+memory_limit: 1
+memories:
+  - id: mem-editor
+    content: Uses VS Code
+turns:
+  - tool_calls:
+      - name: memory
+        args:
+          action: add
+          content: Uses Neovim
+  - text: Your memory is full, so I did not save that yet.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [memory]
+  tools_executed: [memory]
+  tool_returns_contain:
+    - memory_limit_reached
+  memories:
+    - Uses VS Code
+  final_text_contains: memory is full

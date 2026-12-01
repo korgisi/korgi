@@ -1,0 +1,62 @@
+id: todo.multi-step-todo-all-done
+version: 1
+description: A multi-step request creates a todo list, updates progress across steps, reads remaining items, and finishes with all items completed.
+tags: [critical, todo]
+prompt: Compute 12 * 15, then add 42 to the result, tracking progress in a todo list.
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Multiply 12 by 15
+              status: in_progress
+              priority: high
+            - content: Add 42 to the product
+              status: pending
+              priority: medium
+      - name: calculate
+        args:
+          expression: "12 * 15"
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Multiply 12 by 15
+              status: completed
+              priority: high
+            - content: Add 42 to the product
+              status: in_progress
+              priority: medium
+      - name: calculate
+        args:
+          expression: "180 + 42"
+  - tool_calls:
+      - name: todo_read
+        args: {}
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Multiply 12 by 15
+              status: completed
+              priority: high
+            - content: Add 42 to the product
+              status: completed
+              priority: medium
+  - text: "Both steps are done: 180 and 222."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 5
+  tool_calls: [todo_write, calculate, todo_write, calculate, todo_read, todo_write]
+  tools_executed: [todo_write, calculate, todo_write, calculate, todo_read, todo_write]
+  todo_events_count: 3
+  final_todos:
+    - content: Multiply 12 by 15
+      status: completed
+      priority: high
+    - content: Add 42 to the product
+      status: completed
+      priority: medium
+  tool_returns_contain: ["180", "222", "Add 42 to the product"]
+  final_text_contains: "222"

@@ -1,0 +1,24 @@
+from src.tools.calculator import calculate
+from src.tools.clock import get_current_datetime
+from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.memory import memory
+from src.tools.question import question
+from src.tools.retrieve_attachment import retrieve_attachment
+from src.tools.schedule_follow_up import schedule_follow_up
+from src.tools.search_chats import search_chats
+from src.tools.task import task
+from src.tools.todo import todo_read, todo_write
+
+CHAT_TOOLS = [
+    calculate,
+    get_current_datetime,
+    generic_http_fetch,
+    memory,
+    question,
+    schedule_follow_up,
+    search_chats,
+    retrieve_attachment,
+    task,
+    todo_write,
+    todo_read,
+]

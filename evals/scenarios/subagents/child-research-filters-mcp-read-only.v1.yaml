@@ -1,0 +1,46 @@
+id: subagents.child-research-filters-mcp-read-only
+version: 1
+description: Research sub-agents only see read-only MCP tools; non-read-only MCP tools are hidden and rejected while read-only ones succeed.
+tags: [critical, subagents, mcp]
+prompt: Research the issue tracker without mutating anything.
+mcp_servers:
+  - slug: linear
+    tools:
+      - name: list_issues
+        description: List issues (read-only)
+        read_only: true
+        result: "Found 2 open issues"
+      - name: delete_issue
+        description: Delete an issue (mutating)
+        read_only: false
+        result: "Deleted"
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Read open issues
+          prompt: List open issues using the tracker.
+          agent_type: research
+  - text: "There are 2 open issues."
+child_turns:
+  - - tool_calls:
+        - name: mcp__linear__delete_issue
+          args:
+            id: "1"
+    - tool_calls:
+        - name: mcp__linear__list_issues
+          args: {}
+    - text: "Found 2 open issues."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [task]
+  tools_executed: [task, mcp__linear__list_issues]
+  child_runs_count: 1
+  child_agent_types: [research]
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_retry_tools: [mcp__linear__delete_issue]
+  tool_returns_contain: ["Found 2 open issues."]
+  final_text_contains: "2 open issues"

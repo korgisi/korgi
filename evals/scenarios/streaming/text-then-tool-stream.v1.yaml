@@ -1,0 +1,25 @@
+id: streaming.text-then-tool-stream
+version: 1
+description: Text the model writes before a tool call streams as its own text block ahead of the tool events.
+tags: [streaming]
+prompt: Check 5 + 5 and tell me the answer.
+turns:
+  - text: "Let me check."
+    tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - text: "It is 10."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  final_text_contains: "It is 10."
+  stream_types:
+    - text-start
+    - text-delta
+    - text-end
+    - tool-input-available
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end

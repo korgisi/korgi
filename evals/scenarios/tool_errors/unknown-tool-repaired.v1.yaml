@@ -1,0 +1,21 @@
+id: tool-errors.unknown-tool-repaired
+version: 1
+description: A call to a tool that does not exist is returned to the model as a repair prompt, not a fatal error.
+tags: [critical, tool-errors]
+prompt: What is 9 plus 1?
+turns:
+  - tool_calls:
+      - name: calulate
+        args: {expression: "9 + 1"}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "9 + 1"}
+  - text: "9 plus 1 is 10."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [calulate, calculate]
+  retry_tools: [calulate]
+  tools_executed: [calculate]
+  final_text_contains: "10"

@@ -1,0 +1,166 @@
+# Architecture rules for Korgi server (FastAPI app, in-process run engine, SQLAlchemy 2.0).
+#
+# Purpose-specific modules: job modules hold one job function, models modules
+# hold models, repository modules hold the repository class. Helpers go in a
+# sibling helper module (e.g. `<pkg>/utils.py`) or in `src/core/*`.
+# See AGENTS.md#semgrep.
+rules:
+  - id: api-job-module-only-job-function
+    # Allowed at module level: imports, constants/variables (incl. `logger`)
+    # and the public async job function the worker dispatches to.
+    message: >-
+      Job modules (`src/jobs/*.py`) contain only their job function. Move
+      `$F` into a helper module (`src/core/*`, `src/workflow/*` or a sibling
+      `utils.py`) and import it.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: architecture
+      references:
+        - ARCHITECTURE.md#layers
+        - AGENTS.md#semgrep
+    paths:
+      include:
+        - "src/jobs/*.py"
+      exclude:
+        - "src/jobs/payloads.py"
+        - "src/jobs/__init__.py"
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: |
+                  def $F(...):
+                      ...
+              - pattern-not: |
+                  async def $F(...):
+                      ...
+          - patterns:
+              - pattern: |
+                  async def $F(...):
+                      ...
+              - metavariable-regex:
+                  metavariable: $F
+                  regex: ^_
+      - pattern-not-inside: |
+          class $C:
+              ...
+      - pattern-not-inside: |
+          def $OUTER(...):
+              ...
+              def $F(...):
+                  ...
+              ...
+      - focus-metavariable: $F
+
+  - id: api-models-module-only-models
+    message: >-
+      Models/schema modules contain only model classes (SQLAlchemy mapped classes,
+      Pydantic models, TypedDicts, enums) and constants. Move the function
+      `$F` into a helper module (e.g. `<pkg>/utils.py` or `serialize.py`).
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: architecture
+      references:
+        - AGENTS.md#server-notes
+        - AGENTS.md#semgrep
+    paths:
+      include:
+        - "src/domain/*/models.py"
+        - "src/jobs/payloads.py"
+        - "src/api/schemas/*.py"
+    patterns:
+      - pattern: |
+          def $F(...):
+              ...
+      - pattern-not-inside: |
+          class $C:
+              ...
+      - pattern-not-inside: |
+          def $OUTER(...):
+              ...
+              def $F(...):
+                  ...
+              ...
+      - focus-metavariable: $F
+
+  - id: api-repository-module-only-class
+    message: >-
+      Repository modules contain only the repository class and its methods.
+      Make `$F` a (static/private) method of the repository, or move it into
+      `src/domain/<entity>/utils.py`.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: architecture
+      references:
+        - ARCHITECTURE.md#layers
+        - AGENTS.md#semgrep
+    paths:
+      include:
+        - "src/domain/*/repository.py"
+    patterns:
+      - pattern: |
+          def $F(...):
+              ...
+      - pattern-not-inside: |
+          class $C:
+              ...
+      - pattern-not-inside: |
+          def $OUTER(...):
+              ...
+              def $F(...):
+                  ...
+              ...
+      - focus-metavariable: $F
+
+  - id: api-no-raw-sql-string-building
+    message: >-
+      Do not build SQL by string formatting/concatenation. Use SQLAlchemy Core/ORM
+      query builder (see AGENTS.md "Server notes") or pass values as bind
+      parameters, e.g. `text("... WHERE id = :id")` with params.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: security
+      cwe: "CWE-89: SQL Injection"
+      references:
+        - AGENTS.md#server-notes
+    paths:
+      include:
+        - "**/*.py"
+      exclude:
+        - "tests/**"
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: $X.$METHOD(f"...", ...)
+              - pattern: $X.$METHOD("..." % $ARGS, ...)
+              - pattern: $X.$METHOD("...".format(...), ...)
+              - pattern: $X.$METHOD("..." + $Y, ...)
+              - pattern: $X.$METHOD($Y + "...", ...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(raw|execute|executemany|fetch|fetchrow|fetchval|run_sync)$
+      - pattern: text(f"...", ...)
+      - pattern: text("..." % $ARGS, ...)
+      - pattern: text("...".format(...), ...)
+
+  - id: api-jobs-no-direct-model-access
+    message: >-
+      Jobs go through the domain repositories
+      (`src/domain/<entity>/repository.py`) rather than importing ORM
+      models directly. Add a repository method and call it from the job.
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: architecture
+      references:
+        - ARCHITECTURE.md#layers
+        - AGENTS.md#server-notes
+    paths:
+      include:
+        - "src/jobs/*.py"
+    pattern-either:
+      - pattern-regex: ^\s*from\s+src\.domain\.\w+\.models\s+import
+      - pattern-regex: ^\s*import\s+src\.domain\.\w+\.models

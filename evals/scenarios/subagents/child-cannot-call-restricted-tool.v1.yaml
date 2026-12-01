@@ -1,0 +1,45 @@
+id: subagents.child-cannot-call-restricted-tool
+version: 1
+description: Child sub-agent cannot call question or task directly; unknown tool calls are repaired so the child finishes with its allowed tools.
+tags: [critical, subagents]
+prompt: Run an analyst sub-agent on a focused task.
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Analyze numbers
+          prompt: Compute 6 * 7 without spawning sub-agents or asking the user directly.
+          agent_type: analyst
+  - text: "Finished with 42."
+child_turns:
+  - - tool_calls:
+        - name: question
+          args:
+            questions:
+              - question: Can I ask the user directly?
+    - tool_calls:
+        - name: task
+          args:
+            description: Nested task
+            prompt: Do nested work
+            agent_type: analyst
+    - tool_calls:
+        - name: calculate
+          args:
+            expression: "6 * 7"
+    - text: "The answer is 42."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [task]
+  tools_executed: [task]
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_agent_types: [analyst]
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_tools_executed: [calculate]
+  child_retry_tools: [question, task]
+  tool_returns_contain: ["The answer is 42."]
+  final_text_contains: "42"

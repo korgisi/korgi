@@ -1,0 +1,28 @@
+id: subagents.child-model-outage-returns-failure
+version: 1
+description: When a child run fails with a provider outage, task returns a structured failed TaskResult so the parent degrades gracefully.
+tags: [subagents, faults]
+prompt: Delegate a lookup to a research sub-agent.
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Lookup status
+          prompt: Check current status.
+          agent_type: research
+  - text: "The sub-agent failed due to an upstream outage; please retry shortly."
+child_turns:
+  - - fault: "provider 503 unavailable"
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [task]
+  tools_executed: [task]
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_agent_types: [research]
+  child_statuses: [failed]
+  child_stop_reasons: [error]
+  tool_returns_contain: ["provider 503 unavailable"]
+  final_text_contains: "outage"

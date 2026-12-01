@@ -1,0 +1,143 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from sqlalchemy import delete, select, text
+
+from src.db.engine import session_scope
+from src.db.models import AuthSession, User
+
+
+@dataclass(frozen=True)
+class UserContact:
+    id: str
+    username: str
+
+
+@dataclass(frozen=True)
+class UserAccount:
+    id: str
+    username: str
+    password_hash: str
+    env_password_hash: str | None
+
+
+class UserRepository:
+    """Reads and writes over the `user` table."""
+
+    @staticmethod
+    def _account(row: User) -> UserAccount:
+        return UserAccount(
+            id=row.id,
+            username=row.username,
+            password_hash=row.password_hash,
+            env_password_hash=row.env_password_hash,
+        )
+
+    @staticmethod
+    async def get_contact(user_id: str) -> UserContact | None:
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    text('SELECT id, username FROM "user" WHERE id = :id'),
+                    {"id": user_id},
+                )
+            ).first()
+        return UserContact(id=row.id, username=row.username) if row else None
+
+    @staticmethod
+    async def get_by_id(user_id: str) -> UserAccount | None:
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            return UserRepository._account(row) if row else None
+
+    @staticmethod
+    async def get_by_username(username: str) -> UserAccount | None:
+        async with session_scope() as session:
+            row = await session.scalar(select(User).where(User.username == username))
+            return UserRepository._account(row) if row else None
+
+    @staticmethod
+    async def get_oldest() -> UserAccount | None:
+        """The server's account: the first user ever created."""
+        async with session_scope() as session:
+            row = await session.scalar(
+                select(User).order_by(User.created_at, User.id).limit(1)
+            )
+            return UserRepository._account(row) if row else None
+
+    @staticmethod
+    async def apply_admin(
+        *,
+        user_id: str | None,
+        username: str,
+        password_hash: str | None,
+        env_password_hash: str,
+    ) -> str:
+        """Creates the account (`user_id` None) or updates it, in one
+        transaction. A new `password_hash` replaces the password and signs
+        every session of the user out; None keeps the password. Returns the
+        user id."""
+        async with session_scope() as session:
+            if user_id is None:
+                user_id = str(uuid4())
+                session.add(
+                    User(
+                        id=user_id,
+                        username=username,
+                        password_hash=password_hash,
+                        env_password_hash=env_password_hash,
+                    )
+                )
+                return user_id
+            row = await session.get(User, user_id)
+            row.username = username
+            row.env_password_hash = env_password_hash
+            if password_hash is not None:
+                row.password_hash = password_hash
+                await session.execute(
+                    delete(AuthSession).where(AuthSession.user_id == user_id)
+                )
+            return user_id
+
+    @staticmethod
+    async def set_password(
+        user_id: str, password_hash: str, *, keep_session_id: str | None = None
+    ) -> int:
+        """Replaces a password; with `keep_session_id`, signs every other
+        session of the user out. Returns how many sessions were removed."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            row.password_hash = password_hash
+            if keep_session_id is None:
+                return 0
+            result = await session.execute(
+                delete(AuthSession).where(
+                    AuthSession.user_id == user_id,
+                    AuthSession.id != keep_session_id,
+                )
+            )
+            return result.rowcount or 0
+
+    @staticmethod
+    async def get_persona(user_id: str) -> tuple[str, datetime | None]:
+        """Return `(content, updated_at)` for the user's stored persona."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return "", None
+            return row.persona or "", row.persona_updated_at
+
+    @staticmethod
+    async def set_persona(
+        user_id: str, content: str
+    ) -> tuple[str, datetime] | None:
+        """Replace the user's stored persona. Returns None when no such user exists."""
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return None
+            row.persona = content or None
+            row.persona_updated_at = now
+            return content, now

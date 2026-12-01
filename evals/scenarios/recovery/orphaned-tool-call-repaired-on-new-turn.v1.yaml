@@ -1,0 +1,22 @@
+id: recovery.orphaned-tool-call-repaired-on-new-turn
+version: 1
+description: When a prior run ended after persisting a tool call without its result, a new user turn repairs history with an interrupted tool return and completes without re-executing the orphaned call.
+tags: [critical, recovery]
+history:
+  - role: user
+    text: Compute 2 + 2.
+  - role: assistant
+    tool_calls:
+      - id: tc-orphan-1
+        name: calculate
+        args: {expression: "2 + 2"}
+prompt: Try again and tell me what happened.
+turns:
+  - text: "The earlier calculation was interrupted before its result was recorded, so I did not repeat it."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  tools_executed: []
+  interrupted_tool_returns: [calculate]
+  final_text_contains: "interrupted"

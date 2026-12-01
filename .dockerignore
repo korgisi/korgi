@@ -1,0 +1,33 @@
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+coverage.xml
+htmlcov
+*.log
+.env
+.env.*
+.git
+.gitignore
+.github
+.semgrep
+.semgrepignore
+.coderabbit.yaml
+.python-version-cache
+.DS_Store
+.openchamber
+README.md
+ARCHITECTURE.md
+AGENTS.md
+codecov.yml
+docker-compose.yml
+compose.dev.yml
+tests
+evals
+# NOTE: do NOT exclude *.md globally — workspace/skills/*/SKILL.md is loaded
+# at runtime by pydantic-ai-skills.

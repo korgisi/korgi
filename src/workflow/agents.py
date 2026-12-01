@@ -1,0 +1,136 @@
+"""
+Per-stage pydantic_ai agents for the workflow.
+
+The chat agent is a lazily-instantiated singleton; callers (workflow nodes,
+usage records) read the model names from `src.core.chat_model` instead of
+poking at `Agent.model` internals. There's exactly ONE instance per
+process — the accessor is a `functools.cache` wrapper, not a factory; it takes
+no parameters and always returns the same object.
+
+Lazy on purpose: the xAI SDK builds its gRPC channel at `Agent()`
+construction time, which requires an active asyncio event loop.
+Instantiating at module-import time (before the ASGI lifespan starts)
+fails with `RuntimeError: no current event loop`. Deferring until the
+first node invocation dodges that while keeping a single shared
+instance across every subsequent request.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from functools import cache
+from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai_skills import SkillsCapability
+
+from src.core.chat_model import default_chat_model, small_model
+from src.core.config import SKILLS_DIR
+from src.deps import RunDeps
+from src.workflow import prompts
+from src.workflow.tool_errors import ToolErrorRepair
+
+
+RETRIEVAL_MODEL = "openrouter:~google/gemini-flash-latest"
+
+
+async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> str:
+    now_utc = datetime.now(timezone.utc)
+    user_tz = ctx.deps.timezone or "UTC"
+    return f"Current UTC time: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, User timezone: {user_tz}"
+
+
+# Tools that need the chat history or write data; hidden in incognito chats,
+# which send only the last message and must leave nothing behind.
+INCOGNITO_DISABLED_TOOLS = frozenset(
+    {"schedule_follow_up", "memory", "search_chats", "todo_write", "todo_read"}
+)
+
+
+async def _context_instructions(ctx: RunContext[RunDeps]) -> str:
+    return ctx.deps.context_instructions or ""
+
+
+async def hide_incognito_tools(
+    ctx: RunContext[RunDeps],
+    tool_defs: list[ToolDefinition],
+) -> list[ToolDefinition]:
+    if ctx.deps.incognito:
+        return [
+            tool_def
+            for tool_def in tool_defs
+            if tool_def.name not in INCOGNITO_DISABLED_TOOLS
+        ]
+    return tool_defs
+
+
+@cache
+def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
+    """Tool-capable chat agent — the single entry point for all user requests."""
+    from src.tools import CHAT_TOOLS  # deferred
+
+    agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
+        default_chat_model(),
+        name="chat",
+        retries=3,
+        output_retries=3,
+        deps_type=RunDeps,
+        output_type=[str, DeferredToolRequests],
+        tools=CHAT_TOOLS,
+        prepare_tools=hide_incognito_tools,
+        capabilities=[
+            SkillsCapability(directories=[str(SKILLS_DIR)]),
+            ToolErrorRepair(),
+        ],
+        # Instructions (not system prompts) so they apply on every run even
+        # when message history is passed, and are never replayed from it.
+        instructions=prompts.CHAT,
+        # Let the model emit several tool calls in one assistant turn;
+        # pydantic_ai already executes the calls of a single `CallToolsNode`
+        # concurrently, so this cuts whole model round trips (the dominant
+        # cost of a turn) rather than just tool wall-time. Providers that
+        # don't support the flag ignore it.
+        model_settings=ModelSettings(parallel_tool_calls=True),
+    )
+    agent.instructions(_current_datetime_with_timezone_prompt)
+    agent.instructions(_context_instructions)
+
+    return agent
+
+
+@cache
+def compaction_agent() -> Agent[None, str]:
+    """Summarises a conversation when context usage crosses the threshold."""
+    return Agent(
+        small_model(),
+        name="compaction",
+        system_prompt=prompts.COMPACTION,
+    )
+
+
+@cache
+def error_explanation_agent() -> Agent[None, str]:
+    """Friendly explainer for backend failures.
+
+    The runner streams this agent's output to the client when the workflow
+    raises. The explanation is never stored:
+    the run is saved as `failed` with its partial output only.
+
+    Kept on a lightweight flash model so first-token latency stays low when
+    something has already gone wrong.
+    """
+    return Agent(
+        small_model(),
+        name="error_explanation",
+        system_prompt=prompts.ERROR_EXPLANATION,
+    )
+
+
+@cache
+def chat_title_agent() -> Agent[None, str]:
+    """Short title for a new chat from its first message."""
+    return Agent(
+        small_model(),
+        name="chat_title",
+        system_prompt=prompts.CHAT_TITLE,
+    )

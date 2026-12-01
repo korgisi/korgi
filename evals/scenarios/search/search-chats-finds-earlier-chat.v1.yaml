@@ -1,0 +1,40 @@
+id: search.finds-earlier-chat
+version: 1
+description: Agent searches earlier non-incognito chats and uses the matching snippet in its answer.
+tags: [critical, search]
+prompt: What deployment region did we pick in our earlier chat?
+searchable_chats:
+  - chat_id: chat-infra
+    title: Fly deployment setup
+    messages:
+      - id: m1
+        role: assistant
+        text: We picked the ams region in Amsterdam for low latency.
+  - chat_id: chat-secret
+    title: Fly deployment incognito
+    incognito: true
+    messages:
+      - id: m2
+        role: assistant
+        text: Secret incognito region should never appear.
+turns:
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: deployment region
+  - text: We picked the ams region in Amsterdam.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [search_chats]
+  tools_executed: [search_chats]
+  retry_tools: []
+  tool_returns_contain:
+    - chat-infra
+    - Fly deployment setup
+    - ams region in Amsterdam
+  tool_returns_exclude:
+    - chat-secret
+    - Secret incognito region
+  final_text_contains: ams region

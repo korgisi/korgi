@@ -1,0 +1,17 @@
+id: hitl.question-aborted-does-not-wait
+version: 1
+description: When aborted while calling question, the run stops as aborted instead of pausing in waiting_input.
+tags: [human-in-the-loop]
+prompt: Ask me anything.
+abort_after_calls: 1
+turns:
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: What is your preference?
+expect:
+  status: aborted
+  stop_reason: user_abort
+  model_calls: 1
+  pending_request_kinds: []

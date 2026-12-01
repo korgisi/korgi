@@ -1,0 +1,20 @@
+id: multi-step.two-tools-then-answer
+version: 1
+description: Two tools in sequence across separate steps, with the run ending on a text answer.
+tags: [critical, multi-step]
+prompt: Compute 2 to the power of 10, then tell me the time.
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "2 ** 10"}
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "2 to the power of 10 is 1024, and the time was returned above."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [calculate, get_current_datetime]
+  tools_executed: [calculate, get_current_datetime]
+  final_text_contains: "1024"

@@ -1,0 +1,21 @@
+id: faults.tool-exception-returned-to-model
+version: 1
+description: A tool that raises is reported back to the model as a retry, and the model answers without the tool.
+tags: [faults]
+prompt: Multiply 5 by 5.
+tool_faults:
+  - {tool: calculate, call: 1, error: "calculator backend unavailable"}
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 * 5"}
+  - text: "The calculator is unavailable right now."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [calculate]
+  tools_executed: [calculate]
+  retry_tools: [calculate]
+  final_text_contains: "unavailable"
+  stream_types: [tool-input-available, tool-output-available, text-start, text-delta, text-end]

@@ -1,0 +1,24 @@
+id: hitl.question-invalid-args-repaired
+version: 1
+description: An empty questions list returns a validation retry prompt so the model can fix the call and pause in waiting_input.
+tags: [human-in-the-loop]
+prompt: Help me plan my trip.
+turns:
+  - tool_calls:
+      - name: question
+        args:
+          questions: []
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: Where would you like to travel?
+expect:
+  status: waiting_input
+  stop_reason: null
+  model_calls: 2
+  tool_calls: [question, question]
+  retry_tools: [question]
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  message_kinds: [response, request, response]

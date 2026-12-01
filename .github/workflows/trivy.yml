@@ -1,0 +1,53 @@
+name: Trivy
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Discover Dockerfiles
+    runs-on: ubuntu-latest
+    outputs:
+      dockerfiles: ${{ steps.discover.outputs.dockerfiles }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Find Dockerfiles
+        id: discover
+        run: |
+          files="$(find . -type f \( -name Dockerfile -o -name 'Dockerfile.*' \) \
+            ! -path './.git/*' \
+            ! -path '*/node_modules/*' \
+            | sed 's|^\./||' \
+            | sort \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')"
+          echo "dockerfiles=${files}" >> "${GITHUB_OUTPUT}"
+          echo "Found Dockerfiles: ${files}"
+
+  scan:
+    name: Scan ${{ matrix.dockerfile }}
+    needs: discover
+    if: needs.discover.outputs.dockerfiles != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dockerfile: ${{ fromJSON(needs.discover.outputs.dockerfiles) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Run Trivy Dockerfile scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ matrix.dockerfile }}
+          scanners: misconfig
+          format: table
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          version: v0.74.0

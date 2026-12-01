@@ -1,0 +1,21 @@
+id: limits.cost-budget
+version: 1
+description: Exceeding the per-run cost limit stops the run before the tool in the same step runs.
+tags: [limits]
+prompt: Calculate something expensive.
+limits:
+  max_cost_usd: "0.20"
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "4 * 4"}
+    cost_usd: 0.25
+  - text: "This turn must never run."
+expect:
+  status: completed
+  stop_reason: budget
+  model_calls: 1
+  tool_calls: [calculate]
+  tools_executed: []
+  message_kinds: [response, request, response]
+  final_text_contains: "cost limit"

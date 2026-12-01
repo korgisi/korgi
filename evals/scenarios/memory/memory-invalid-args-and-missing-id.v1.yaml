@@ -1,0 +1,40 @@
+id: memory.invalid-args-and-missing-id
+version: 1
+description: Invalid memory action is repaired via validation retry and a missing id returns a structured error the model recovers from.
+tags: [critical, memory]
+prompt: Update my favorite drink to oolong tea.
+memories:
+  - id: mem-drink
+    content: Drinks green tea
+turns:
+  - tool_calls:
+      - name: memory
+        args:
+          action: upsert
+          content: Drinks oolong tea
+  - tool_calls:
+      - name: memory
+        args:
+          action: update
+          memory_id: mem-nonexistent
+          content: Drinks oolong tea
+  - tool_calls:
+      - name: memory
+        args:
+          action: update
+          memory_id: mem-drink
+          content: Drinks oolong tea
+  - text: Updated your drink preference to oolong tea.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [memory, memory, memory]
+  tools_executed: [memory, memory]
+  retry_tools: [memory]
+  tool_returns_contain:
+    - memory_not_found
+    - Drinks oolong tea
+  memories:
+    - Drinks oolong tea
+  final_text_contains: oolong tea

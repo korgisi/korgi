@@ -1,0 +1,52 @@
+id: subagents.child-question-bubbles-to-parent
+version: 1
+description: Child calls ask_parent instead of asking the user directly; the child completes without waiting_input and bubbles its question to the parent, which then asks the user and resumes.
+tags: [critical, subagents, human-in-the-loop]
+prompt: Help me plan my weekend trip.
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Research weekend trip
+          prompt: Prepare a weekend itinerary.
+          agent_type: research
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: Which city do you want to visit?
+              header: Destination
+              options:
+                - label: Rome
+                - label: Tokyo
+  - text: "Great, I planned your weekend in Tokyo."
+child_turns:
+  - - tool_calls:
+        - name: ask_parent
+          args:
+            questions:
+              - question: Which city do you want to visit?
+                header: Destination
+                options:
+                  - label: Rome
+                  - label: Tokyo
+answers:
+  - [["Tokyo"]]
+expect:
+  interrupted_status: waiting_input
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [task, question]
+  tools_executed: [task, question]
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_agent_types: [research]
+  child_statuses: [needs_input]
+  child_stop_reasons: [end_turn]
+  child_tools_executed: [ask_parent]
+  child_questions_count: 1
+  tool_returns_contain: ["needs_input", "Which city do you want to visit?", "Tokyo"]
+  final_text_contains: "Tokyo"

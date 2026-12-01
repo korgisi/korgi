@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from sqlalchemy import delete, select
+
+from src.db.engine import session_scope
+from src.db.models import Chat, Todo
+from src.domain.todo.models import TodoItemRecord
+from src.domain.todo.utils import assign_todo_ids
+
+
+class TodoRepository:
+    """Reads and replaces a chat's todo list (`todo`)."""
+
+    @staticmethod
+    async def list_for_chat(chat_id: str) -> list[Todo]:
+        """All todo items for `chat_id`, ordered by `position`."""
+        async with session_scope() as session:
+            rows = await session.scalars(
+                select(Todo)
+                .where(Todo.chat_id == chat_id)
+                .order_by(Todo.position, Todo.created_at, Todo.id)
+            )
+            return list(rows)
+
+    @staticmethod
+    async def list_for_user_chat(chat_id: str, user_id: str) -> list[Todo]:
+        """Todo items for `chat_id` scoped to `user_id`, ordered by `position`."""
+        async with session_scope() as session:
+            rows = await session.scalars(
+                select(Todo)
+                .join(Chat, Chat.id == Todo.chat_id)
+                .where(Todo.chat_id == chat_id, Chat.user_id == user_id)
+                .order_by(Todo.position, Todo.created_at, Todo.id)
+            )
+            return list(rows)
+
+    @staticmethod
+    async def replace_for_chat(
+        chat_id: str, items: Sequence[TodoItemRecord]
+    ) -> list[Todo]:
+        """Atomically replace `chat_id`'s todo list with `items` in order.
+
+        Reuses existing row ids belonging to `chat_id` (first by explicit id,
+        then by matching content) so status transitions keep stable ids and
+        `created_at` timestamps without ever letting caller-supplied ids
+        collide across chats.
+        """
+        async with session_scope() as session:
+            chat_exists = await session.scalar(
+                select(Chat.id).where(Chat.id == chat_id).with_for_update()
+            )
+            if chat_exists is None:
+                raise LookupError(f"Chat '{chat_id}' not found")
+
+            existing = list(
+                await session.scalars(
+                    select(Todo)
+                    .where(Todo.chat_id == chat_id)
+                    .order_by(Todo.position, Todo.created_at, Todo.id)
+                )
+            )
+            existing_by_id = {row.id: row for row in existing}
+            assigned_ids = assign_todo_ids(existing, items)
+            kept_ids = {row_id for row_id in assigned_ids if row_id in existing_by_id}
+
+            removed_ids = [row.id for row in existing if row.id not in kept_ids]
+            if removed_ids:
+                await session.execute(
+                    delete(Todo).where(
+                        Todo.chat_id == chat_id, Todo.id.in_(removed_ids)
+                    )
+                )
+
+            result_rows: list[Todo] = []
+            for position, (row_id, item) in enumerate(
+                zip(assigned_ids, items, strict=True)
+            ):
+                row = existing_by_id.get(row_id)
+                if row is not None:
+                    row.content = item.content
+                    row.status = item.status
+                    row.priority = item.priority
+                    row.position = position
+                else:
+                    row = Todo(
+                        id=row_id,
+                        chat_id=chat_id,
+                        content=item.content,
+                        status=item.status,
+                        priority=item.priority,
+                        position=position,
+                    )
+                    session.add(row)
+                result_rows.append(row)
+
+            await session.flush()
+            for row in result_rows:
+                await session.refresh(row)
+            return result_rows

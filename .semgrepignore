@@ -1,0 +1,19 @@
+# Replaces Semgrep's default ignore list, which also skips test/ and tests/.
+# Tests are scanned so rules like no-ticket-refs-in-code cover them; the
+# architecture rules are already scoped to src paths via `paths.include`.
+:include .gitignore
+
+node_modules/
+build/
+dist/
+vendor/
+.env/
+.venv/
+.tox/
+*.min.js
+.npm/
+.yarn/
+
+# Rule test fixtures intentionally violate the rules.
+.semgrep/
+.semgrep_logs/

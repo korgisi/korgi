@@ -1,0 +1,52 @@
+id: todo.resume-reads-latest
+version: 1
+description: Resuming an interrupted run keeps stored todos without re-running completed todo_write calls and lets the model read and finish the remaining item.
+tags: [todo]
+prompt: Run the two-part audit.
+resume: true
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Audit dependencies
+              status: completed
+              priority: high
+            - content: Audit secrets
+              status: pending
+              priority: high
+  - fault: "provider 503"
+    tool_calls:
+      - name: todo_read
+        args: {}
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Audit dependencies
+              status: completed
+              priority: high
+            - content: Audit secrets
+              status: completed
+              priority: high
+  - text: "Resumed and finished every step."
+expect:
+  interrupted_error_contains: "provider 503"
+  status: completed
+  stop_reason: end_turn
+  model_calls: 5
+  tool_calls: [todo_write, todo_read, todo_write]
+  tools_executed: [todo_write, todo_read, todo_write]
+  todo_events_count: 2
+  final_todos:
+    - content: Audit dependencies
+      status: completed
+      priority: high
+    - content: Audit secrets
+      status: completed
+      priority: high
+  tool_call_returns_contain:
+    - tool: todo_read
+      call: 1
+      contains: ["Audit secrets", '"status":"pending"']
+  final_text_contains: "Resumed and finished"

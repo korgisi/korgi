@@ -1,0 +1,170 @@
+"""Run a due scheduled follow-up in its chat.
+
+The `schedule_follow_up` tool stores the `scheduled_job` row; when it is due
+(see `src/core/follow_ups.py`) this module starts the turn on the run engine
+the way a user turn starts (output goes to the run's broadcaster, so an open
+chat can attach to it), waits for it, then writes the notification, clears
+the pending job, nudges the user's open clients and pushes to their devices.
+
+Scheduled work is never discarded: when another run owns the chat the caller
+tries again later (`ThreadBusy`).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from src.core.realtime import publish_chat_updated, publish_notification_created
+from src.db.models import Notification
+from src.domain.chat.repository import ChatRepository
+from src.domain.message.repository import MessageRepository
+from src.domain.notification.repository import NotificationRepository
+from src.domain.scheduled_job.repository import ScheduledJobRepository
+from src.domain.user.repository import UserRepository
+from src.jobs.payloads import ChatTriggerJob
+from src.runs.engine import RunEngine
+from src.runs.models import RunJob, UserMessage
+from src.workflow.push_notifications import notification_body, push_notification
+
+logger = logging.getLogger(__name__)
+
+# Message ids of a scheduled run; the app reads the same prefixes.
+TRIGGER_PREFIX = "scheduled-trigger"
+ASSISTANT_PREFIX = "scheduled-assistant"
+
+
+class ThreadBusy(Exception):
+    """Another run owns the chat; run this job again later."""
+
+    def __init__(self, active_run_id: str | None) -> None:
+        super().__init__(f"Thread busy (active run {active_run_id})")
+        self.active_run_id = active_run_id
+
+
+class ScheduledRunFailed(Exception):
+    """The run can't succeed on retry (chat/user gone, run rejected)."""
+
+
+def trigger_message_id(job_id: str) -> str:
+    return f"{TRIGGER_PREFIX}:{job_id}"
+
+
+def assistant_message_id(job_id: str) -> str:
+    return f"{ASSISTANT_PREFIX}:{job_id}"
+
+
+def trigger_parts(job: ChatTriggerJob) -> list[dict[str, Any]]:
+    """UI parts of the trigger card, stored on the run's `data` request row."""
+    data: dict[str, Any] = {
+        "jobId": job.jobId,
+        "title": job.title,
+        "scheduledFor": job.scheduledFor,
+    }
+    if job.timezone:
+        data["timezone"] = job.timezone
+    return [{"type": "data-scheduled-trigger", "data": data}]
+
+
+def serialize_notification(row: Notification) -> dict[str, Any]:
+    """The app's `Notification` shape (camelCase, ISO dates)."""
+
+    def iso(value: Any) -> str | None:
+        return value.isoformat() if value is not None else None
+
+    return {
+        "id": row.id,
+        "userId": row.user_id,
+        "chatId": row.chat_id,
+        "jobId": row.job_id,
+        "kind": row.kind,
+        "title": row.title,
+        "body": row.body,
+        "readAt": iso(row.read_at),
+        "createdAt": iso(row.created_at),
+        "updatedAt": iso(row.updated_at),
+    }
+
+
+async def _notify(
+    job: ChatTriggerJob, kind: str, body: str | None, *, incognito: bool
+) -> None:
+    row = await NotificationRepository.create_for_finished_job(
+        user_id=job.userId,
+        chat_id=job.chatId,
+        job_id=job.jobId,
+        kind=kind,
+        title=job.title,
+        body=body,
+    )
+    publish_notification_created(job.userId, serialize_notification(row))
+    # The app hides incognito chats' notifications, so they get no push either.
+    if not incognito:
+        await push_notification(row)
+
+
+async def run_scheduled_job(job: ChatTriggerJob, engine: RunEngine) -> dict[str, Any]:
+    """Run the follow-up once. Returns `{"status": ...}`: `completed` or
+    `duplicate`."""
+    run_id = trigger_message_id(job.jobId)
+    reply_id = assistant_message_id(job.jobId)
+
+    if await NotificationRepository.exists_for_job(
+        job.jobId
+    ) or await MessageRepository.message_exists(reply_id):
+        await ScheduledJobRepository.delete_by_job_id(job.jobId)
+        return {"status": "duplicate"}
+
+    chat = await ChatRepository.get_chat(job.chatId)
+    if chat is None or chat.user_id != job.userId:
+        raise ScheduledRunFailed("Chat not found")
+    user = await UserRepository.get_contact(job.userId)
+    if user is None:
+        raise ScheduledRunFailed("User not found")
+
+    started = await engine.start(
+        RunJob(
+            id=run_id,
+            chat_id=job.chatId,
+            user_id=user.id,
+            messages=[
+                {
+                    "id": run_id,
+                    "role": "user",
+                    "parts": [{"type": "text", "text": job.instruction}],
+                }
+            ],
+            user_message=UserMessage(role="data", parts=trigger_parts(job)),
+            assistant_message_id=reply_id,
+            kind="scheduled_job",
+            timezone=job.timezone,
+            is_incognito=bool(chat.is_incognito),
+        )
+    )
+    if started.kind in ("busy", "attached"):
+        raise ThreadBusy(started.run.id if started.run else None)
+    if started.kind == "started":
+        assert started.run is not None
+        await started.run.finished.wait()
+        outcome = started.run.outcome
+        if outcome is not None and outcome.status == "rejected":
+            raise ScheduledRunFailed(f"Agent run rejected: {outcome.reason}")
+    # A run that already ran (e.g. the server stopped before the notification
+    # was written) is settled from what it stored; it is never run again.
+    return await _settle(job, reply_id, incognito=bool(chat.is_incognito))
+
+
+async def _settle(
+    job: ChatTriggerJob, reply_id: str, *, incognito: bool
+) -> dict[str, Any]:
+    """Notify about the finished run: its reply, or that it did not complete."""
+    run_status, contents = await MessageRepository.get_run_reply(reply_id)
+    completed = run_status == "completed" and bool(contents)
+    await _notify(
+        job,
+        "scheduled_follow_up_completed" if completed else "scheduled_follow_up_failed",
+        notification_body(contents) if completed else None,
+        incognito=incognito,
+    )
+    publish_chat_updated(job.userId, job.chatId)
+    return {"status": "completed" if completed else "failed"}

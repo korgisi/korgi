@@ -1,0 +1,26 @@
+id: streaming.tool-events-stream-in-order
+version: 1
+description: Each tool call streams its input and output before the next step, and the answer text follows the last tool result.
+tags: [critical, streaming]
+prompt: Add 5 and 5, then tell me the time, then summarise.
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "Summary ready."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [calculate, get_current_datetime]
+  stream_types:
+    - tool-input-available
+    - tool-output-available
+    - tool-input-available
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end

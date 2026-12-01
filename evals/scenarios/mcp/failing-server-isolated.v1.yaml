@@ -1,0 +1,35 @@
+id: mcp.failing-server-isolated
+version: 1
+description: A failing MCP server is isolated so healthy MCP servers and built-in tools still complete the run.
+tags: [mcp, critical]
+prompt: Search with Exa and calculate 6 * 7.
+mcp_servers:
+  - slug: broken
+    fail_enter: "connection refused"
+    tools:
+      - name: lookup
+        description: Broken server tool
+        result: "unreachable"
+  - slug: exa
+    tools:
+      - name: search
+        description: Search via Exa
+        read_only: true
+        result: "exa-hit-42"
+turns:
+  - tool_calls:
+      - name: mcp__exa__search
+        args:
+          query: answer
+      - name: calculate
+        args:
+          expression: "6 * 7"
+  - text: "Exa returned exa-hit-42 and 6 * 7 is 42."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [mcp__exa__search, calculate]
+  tools_executed: [mcp__exa__search, calculate]
+  tool_returns_contain: ["exa-hit-42"]
+  final_text_contains: "42"

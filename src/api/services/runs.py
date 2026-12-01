@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+from src.api.errors import ApiError, ApiErrorCode
+from src.api.schemas.chats import QueuedMessage
+from src.api.schemas.runs import (
+    ChildRunSummary,
+    PendingRunRequest,
+    RunAnswerRequest,
+    RunDetail,
+    SendMessageRequest,
+)
+from src.core.messages import AttachmentNotAllowed
+from src.core.ui_messages import to_queued_messages
+from src.domain.chat.repository import ChatRepository
+from src.domain.chat_run.models import RUN_WAITING_INPUT
+from src.domain.chat_run.repository import ChatRunRepository
+from src.domain.message.repository import MessageRepository
+from src.domain.run_request.repository import RunRequestRepository
+from src.runs.admission import (
+    ATTACHMENT_FAILED_TEXT,
+    ATTACHMENT_NOT_FOUND_TEXT,
+    AttachmentProcessingFailed,
+)
+from src.runs.chunks import data_frames, finished_frames
+from src.runs.engine import RunEngine
+from src.runs.models import ActiveRun, RunJob, UserMessage
+from src.workflow.subagents import is_child_run_active
+
+HEARTBEAT_SECONDS = 10
+
+
+@dataclass(frozen=True)
+class RunStream:
+    """The SSE frames of a run, and which run they belong to."""
+
+    frames: AsyncIterator[str]
+    # None for an empty stream (nothing is running).
+    run_id: str | None = None
+    # Set when the request attached to or queued onto an already-active run.
+    active_run_id: str | None = None
+    # Set when the message was queued onto an active or waiting run.
+    queued_message_id: str | None = None
+    queue_mode: str | None = None
+
+
+class RunsService:
+    def __init__(self, engine: RunEngine) -> None:
+        self._engine = engine
+
+    async def send(
+        self,
+        chat_id: str,
+        user_id: str,
+        body: SendMessageRequest,
+        timezone: str | None,
+    ) -> RunStream:
+        """Start a run for the user's message. While another run owns the chat
+        the message is queued (`steer` or `queue`) and the active run's stream
+        is returned; if a pending question is open it answers and resumes that
+        run; a message id that already ran gets an empty stream."""
+        message = body.message
+        try:
+            result = await self._engine.start(
+                RunJob(
+                    id=message.id,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    messages=[message.model_dump()],
+                    user_message=UserMessage(parts=message.parts),
+                    model_id=body.model_id,
+                    timezone=timezone,
+                    is_incognito=body.is_incognito,
+                    mode=body.mode,
+                )
+            )
+        except AttachmentNotAllowed as exc:
+            raise ApiError(
+                ApiErrorCode.BAD_REQUEST, ATTACHMENT_NOT_FOUND_TEXT
+            ) from exc
+        except AttachmentProcessingFailed as exc:
+            raise ApiError(
+                ApiErrorCode.UPSTREAM_ERROR, ATTACHMENT_FAILED_TEXT
+            ) from exc
+
+        run = result.run
+        if result.kind == "duplicate":
+            return RunStream(finished_frames())
+        if run is not None and run.user_id != user_id:
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+        if run is None:
+            return RunStream(
+                finished_frames(),
+                active_run_id=result.waiting_run_id,
+                queued_message_id=result.queued_message_id,
+                queue_mode=result.queue_mode,
+            )
+        return RunStream(
+            self._frames(run),
+            run_id=run.id,
+            active_run_id=run.id
+            if result.kind in ("busy", "queued", "resumed")
+            else None,
+            queued_message_id=result.queued_message_id,
+            queue_mode=result.queue_mode,
+        )
+
+    async def list_queue(self, chat_id: str, user_id: str) -> list[QueuedMessage]:
+        """Pending queued messages for `chat_id`, in FIFO order."""
+        chat = await ChatRepository.get_owned(chat_id, user_id)
+        if chat is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+        rows = await MessageRepository.list_queued(chat_id, user_id)
+        return [
+            QueuedMessage.model_validate(item) for item in to_queued_messages(rows)
+        ]
+
+    async def cancel_queued(
+        self, chat_id: str, message_id: str, user_id: str
+    ) -> None:
+        """Cancel a queued message before it runs."""
+        chat = await ChatRepository.get_owned(chat_id, user_id)
+        if chat is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+        outcome = await self._engine.cancel_queued_message(
+            chat_id, message_id, user_id
+        )
+        if outcome == "not_found":
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Queued message not found")
+        if outcome == "already_delivered":
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                "Queued message has already been delivered",
+            )
+
+    def attach(self, chat_id: str, user_id: str, run_id: str | None) -> RunStream:
+        """Replay the chat's active run from its start and follow it live.
+        Nothing running: an empty stream."""
+        run = self._engine.active_for_chat(chat_id, run_id)
+        if run is None or run.user_id != user_id:
+            return RunStream(finished_frames())
+        return RunStream(self._frames(run), run_id=run.id)
+
+    async def get(self, run_id: str, user_id: str) -> RunDetail:
+        run = await ChatRunRepository.get_for_user(run_id, user_id)
+        if run is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Run not found")
+        pending = (
+            await RunRequestRepository.list_pending(run_id)
+            if run.status == RUN_WAITING_INPUT
+            else []
+        )
+        children = await ChatRunRepository.list_children_for_user(run_id, user_id)
+        return RunDetail(
+            id=run.id,
+            chat_id=run.chat_id,
+            parent_run_id=run.parent_run_id,
+            status=run.status,
+            stop_reason=run.stop_reason,
+            trigger=run.trigger,
+            agent_type=run.agent_type,
+            description=run.description,
+            error=run.error,
+            model=run.model,
+            input_tokens=run.input_tokens,
+            output_tokens=run.output_tokens,
+            cache_read_tokens=run.cache_read_tokens,
+            cache_write_tokens=run.cache_write_tokens,
+            total_tokens=run.total_tokens,
+            requests=run.requests,
+            tool_calls=run.tool_calls,
+            cost_usd=float(run.provider_cost_usd)
+            if run.provider_cost_usd is not None
+            else None,
+            started_at=run.started_at,
+            completed_at=run.completed_at,
+            active=(
+                self._engine.get(run_id) is not None or is_child_run_active(run_id)
+            ),
+            pending_requests=[
+                PendingRunRequest.model_validate(item) for item in pending
+            ],
+            child_runs=[
+                ChildRunSummary(
+                    id=child.id,
+                    parent_run_id=child.parent_run_id or run.id,
+                    agent_type=child.agent_type,
+                    description=child.description,
+                    status=child.status,
+                    stop_reason=child.stop_reason,
+                    error=child.error,
+                    model=child.model,
+                    input_tokens=child.input_tokens,
+                    output_tokens=child.output_tokens,
+                    cache_read_tokens=child.cache_read_tokens,
+                    cache_write_tokens=child.cache_write_tokens,
+                    total_tokens=child.total_tokens,
+                    requests=child.requests,
+                    tool_calls=child.tool_calls,
+                    cost_usd=float(child.provider_cost_usd)
+                    if child.provider_cost_usd is not None
+                    else None,
+                    started_at=child.started_at,
+                    completed_at=child.completed_at,
+                    active=is_child_run_active(child.id),
+                )
+                for child in children
+            ],
+        )
+
+    def stop(self, run_id: str, user_id: str) -> bool:
+        return self._engine.stop(run_id, user_id)
+
+    async def answer(
+        self,
+        run_id: str,
+        user_id: str,
+        body: RunAnswerRequest,
+        timezone: str | None = None,
+    ) -> RunStream:
+        """Record an answer for a pending `question` `run_request` and resume the
+        run once all pending requests have been answered."""
+        result = await self._engine.answer_request(
+            run_id,
+            user_id,
+            request_id=body.request_id,
+            answer=body.answer,
+            timezone=timezone,
+        )
+        if result.kind == "run_not_found":
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Run not found")
+        if result.kind == "request_not_found":
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Request not found")
+        if result.kind == "invalid_answer":
+            raise ApiError(
+                ApiErrorCode.VALIDATION_ERROR,
+                result.error or "Invalid answer",
+            )
+        if result.kind == "run_not_waiting":
+            status = result.status or "unknown"
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                f"Run is not waiting for input (status '{status}')",
+            )
+        if result.kind == "request_not_pending":
+            status = result.status or "unknown"
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                f"Request is already '{status}'",
+            )
+        if result.kind == "busy":
+            raise ApiError(
+                ApiErrorCode.CONFLICT, "Another run is already active in this chat"
+            )
+        if result.kind == "answered" or result.run is None:
+            return RunStream(finished_frames(), active_run_id=run_id)
+        return RunStream(self._frames(result.run), run_id=result.run.id)
+
+    async def resume(
+        self, run_id: str, user_id: str, timezone: str | None = None
+    ) -> RunStream:
+        """Continue an `interrupted` run from its stored steps."""
+        result = await self._engine.resume(run_id, user_id, timezone=timezone)
+        if result.kind == "not_found":
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Run not found")
+        if result.kind == "busy":
+            raise ApiError(
+                ApiErrorCode.CONFLICT, "Another run is already active in this chat"
+            )
+        if result.kind == "not_resumable" or result.run is None:
+            status = result.status or "unknown"
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                f"Run cannot be resumed from status '{status}'",
+            )
+        return RunStream(self._frames(result.run), run_id=result.run.id)
+
+    @staticmethod
+    def _frames(run: ActiveRun) -> AsyncIterator[str]:
+        return data_frames(run.broadcaster.subscribe(HEARTBEAT_SECONDS))

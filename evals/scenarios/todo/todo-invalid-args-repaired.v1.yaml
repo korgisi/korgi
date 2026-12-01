@@ -1,0 +1,34 @@
+id: todo.invalid-args-repaired
+version: 1
+description: Invalid todo status is returned as a validation retry prompt and repaired on the next step.
+tags: [critical, todo]
+prompt: Track the deployment checklist.
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Run smoke checks
+              status: finished
+              priority: high
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Run smoke checks
+              status: completed
+              priority: high
+  - text: "Checklist updated."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [todo_write, todo_write]
+  tools_executed: [todo_write]
+  retry_tools: [todo_write]
+  todo_events_count: 1
+  final_todos:
+    - content: Run smoke checks
+      status: completed
+      priority: high
+  final_text_contains: "Checklist updated."

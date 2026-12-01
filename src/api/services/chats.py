@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from src.api.errors import ApiError, ApiErrorCode
+from src.api.schemas.chats import (
+    ChatDetail,
+    ChatList,
+    ChatListItem,
+    ChatMessage,
+    ChatSummary,
+    PinChatResponse,
+    QueuedMessage,
+    RenameChatResponse,
+    SetChatModelResponse,
+    TodoItem,
+)
+from src.api.schemas.runs import PendingRunRequest
+from src.core.chat_groups import chat_group
+from src.core.realtime import publish_chat_updated
+from src.core.ui_messages import to_chat_messages, to_queued_messages
+from src.db.models import Chat
+from src.domain.bookmark.repository import BookmarkRepository
+from src.domain.chat.repository import ChatRepository
+from src.domain.message.repository import MessageRepository
+from src.domain.run_request.repository import RunRequestRepository
+from src.domain.todo.repository import TodoRepository
+from src.runs.engine import RunEngine
+
+CHAT_NOT_FOUND = "Chat not found"
+
+
+class ChatsService:
+    def __init__(self, engine: RunEngine) -> None:
+        self._engine = engine
+
+    async def list(self, user_id: str) -> ChatList:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        groups: dict[str, list[ChatListItem]] = {
+            name: [] for name in ChatList.model_fields
+        }
+        for chat, unread, waiting_run_id in await ChatRepository.list_for_user(user_id):
+            item = ChatListItem(
+                **ChatSummary.model_validate(chat).model_dump(),
+                unread_notification_count=unread,
+                waiting_run_id=waiting_run_id,
+            )
+            groups[chat_group(chat.pinned_at, chat.updated_at, now)].append(item)
+        return ChatList(**groups)
+
+    async def get(self, chat_id: str, user_id: str) -> ChatDetail:
+        chat = await self._owned(chat_id, user_id)
+        rows, queued_rows = await MessageRepository.list_chat_and_queued_rows(
+            chat_id, user_id
+        )
+        bookmarks = await BookmarkRepository.created_at_by_message(chat_id, user_id)
+        pending_requests = await RunRequestRepository.list_pending_for_chat(
+            chat_id, user_id
+        )
+        todos = await TodoRepository.list_for_user_chat(chat_id, user_id)
+        return ChatDetail(
+            **ChatSummary.model_validate(chat).model_dump(),
+            messages=[
+                ChatMessage.model_validate(message)
+                for message in to_chat_messages(rows, bookmarks)
+            ],
+            queued_messages=[
+                QueuedMessage.model_validate(item)
+                for item in to_queued_messages(queued_rows)
+            ],
+            pending_requests=[
+                PendingRunRequest.model_validate(item) for item in pending_requests
+            ],
+            todos=[TodoItem.model_validate(item) for item in todos],
+        )
+
+    async def rename(self, chat_id: str, user_id: str, title: str) -> RenameChatResponse:
+        chat = await ChatRepository.rename(chat_id, user_id, title)
+        if chat is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, CHAT_NOT_FOUND)
+        publish_chat_updated(user_id, chat_id)
+        return RenameChatResponse(id=chat.id, title=chat.title)
+
+    async def delete(self, chat_id: str, user_id: str) -> None:
+        """Deleting a chat that does not exist is a no-op."""
+        active = self._engine.active_for_chat(chat_id)
+        if active is not None and active.user_id == user_id:
+            raise ApiError(
+                ApiErrorCode.CONFLICT, "Stop the run before deleting the chat"
+            )
+        if await ChatRepository.delete_owned(chat_id, user_id):
+            publish_chat_updated(user_id, chat_id)
+
+    async def set_pinned(
+        self, chat_id: str, user_id: str, pinned: bool
+    ) -> PinChatResponse:
+        chat = await ChatRepository.set_pinned(chat_id, user_id, pinned)
+        if chat is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, CHAT_NOT_FOUND)
+        publish_chat_updated(user_id, chat_id)
+        return PinChatResponse(pinned_at=chat.pinned_at)
+
+    async def set_model(
+        self, chat_id: str, user_id: str, model_id: str
+    ) -> SetChatModelResponse:
+        if not await ChatRepository.set_model_for_user(chat_id, user_id, model_id):
+            raise ApiError(ApiErrorCode.NOT_FOUND, CHAT_NOT_FOUND)
+        publish_chat_updated(user_id, chat_id)
+        return SetChatModelResponse(model_id=model_id)
+
+    async def branch(self, chat_id: str, user_id: str, message_id: str) -> ChatSummary:
+        """Copy the chat up to and including the agent turn of an assistant
+        message into a new chat."""
+        source = await self._owned(chat_id, user_id)
+        if source.is_incognito:
+            raise ApiError(
+                ApiErrorCode.BAD_REQUEST, "Incognito chats can't be branched"
+            )
+        message = await MessageRepository.get_in_chat(chat_id, message_id)
+        if message is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, "Message not found")
+        if message.role != "assistant":
+            raise ApiError(
+                ApiErrorCode.BAD_REQUEST, "Can only branch from assistant messages"
+            )
+        branch = await ChatRepository.branch(
+            source=source, new_chat_id=str(uuid4()), until_message_id=message_id
+        )
+        publish_chat_updated(user_id, branch.id)
+        return ChatSummary.model_validate(branch)
+
+    @staticmethod
+    async def _owned(chat_id: str, user_id: str) -> Chat:
+        chat = await ChatRepository.get_owned(chat_id, user_id)
+        if chat is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, CHAT_NOT_FOUND)
+        return chat

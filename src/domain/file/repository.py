@@ -1,0 +1,133 @@
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+
+from sqlalchemy import delete, exists, select, update
+
+from src.db.engine import session_scope
+from src.db.models import File
+
+
+class FileRepository:
+    """`file` rows are the access list for stored objects.
+
+    An object may be read only when a `file` row names its key. Forks get
+    their own rows pointing at the same key, and cleanup deletes an object
+    once no row names it, so neither depends on where the key lives in the
+    bucket.
+    """
+
+    @staticmethod
+    async def create(
+        *,
+        s3_key: str,
+        user_id: str | None,
+        chat_id: str | None,
+        filename: str,
+        media_type: str | None = None,
+        size_bytes: int | None = None,
+    ) -> None:
+        async with session_scope() as session:
+            session.add(
+                File(
+                    s3_key=s3_key,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    filename=filename,
+                    media_type=media_type,
+                    size_bytes=size_bytes,
+                )
+            )
+
+    @staticmethod
+    async def claim_for_chat(*, s3_key: str, user_id: str, chat_id: str) -> bool:
+        """Make `s3_key` readable by `chat_id` for a message `user_id` sends.
+
+        False when the user has no row for the key. Otherwise:
+        - already attached to this chat (a resend): nothing to do;
+        - the user's unattached upload: attach it;
+        - the user's file attached to another chat: add a row for this chat
+          pointing at the same object.
+        """
+        async with session_scope() as session:
+            if await session.scalar(
+                select(exists().where(File.chat_id == chat_id, File.s3_key == s3_key))
+            ):
+                return True
+            rows = (
+                await session.scalars(
+                    select(File)
+                    .where(File.user_id == user_id, File.s3_key == s3_key)
+                    .order_by(File.created_at)
+                )
+            ).all()
+            if not rows:
+                return False
+            unattached = next((row for row in rows if row.chat_id is None), None)
+            if unattached is not None and await session.scalar(
+                update(File)
+                .where(File.id == unattached.id, File.chat_id.is_(None))
+                .values(chat_id=chat_id)
+                .returning(File.id)
+            ):
+                return True
+            source = rows[0]
+            session.add(
+                File(
+                    s3_key=s3_key,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    filename=source.filename,
+                    media_type=source.media_type,
+                    size_bytes=source.size_bytes,
+                )
+            )
+            return True
+
+    @staticmethod
+    async def has_key(s3_key: str) -> bool:
+        if not s3_key:
+            return False
+        async with session_scope() as session:
+            return bool(
+                await session.scalar(select(exists().where(File.s3_key == s3_key)))
+            )
+
+    @staticmethod
+    async def delete_orphaned(
+        *,
+        cutoff: datetime,
+        limit: int,
+        delete_objects: Callable[[list[str]], Awaitable[None]],
+    ) -> tuple[int, int]:
+        """Delete up to `limit` rows with no chat created before `cutoff`
+        and, in the same transaction, the objects no remaining row names.
+        Returns (rows, objects) deleted."""
+        async with session_scope() as session:
+            ids = list(
+                await session.scalars(
+                    select(File.id)
+                    .where(
+                        File.chat_id.is_(None),
+                        File.created_at < cutoff,
+                    )
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+            )
+            if not ids:
+                return 0, 0
+            deleted_keys = list(
+                await session.scalars(
+                    delete(File).where(File.id.in_(ids)).returning(File.s3_key)
+                )
+            )
+            keys = sorted(set(deleted_keys))
+            referenced = set(
+                await session.scalars(
+                    select(File.s3_key).where(File.s3_key.in_(keys)).distinct()
+                )
+            )
+            unreferenced = [key for key in keys if key not in referenced]
+            if unreferenced:
+                await delete_objects(unreferenced)
+            return len(ids), len(unreferenced)

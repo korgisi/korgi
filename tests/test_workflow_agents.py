@@ -1,0 +1,159 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from pydantic_ai import DeferredToolRequests
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai_skills import SkillsCapability
+
+from src.core.run_limits import DEFAULT_MAX_TOOL_FAILURES
+from src.deps import RunDeps
+from src.workflow import agents, prompts
+from src.workflow.tool_errors import ToolErrorRepair
+
+
+class _MockAgent(dict):
+    """Mimics an Agent instance so the factory can call .instructions()."""
+
+    def instructions(self, *args, **kwargs) -> None:
+        pass
+
+
+class TestWorkflowAgents(unittest.TestCase):
+    def tearDown(self) -> None:
+        agents.chat_agent.cache_clear()
+
+    def test_chat_agent_has_skills_capability(self) -> None:
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(**kwargs),
+        ):
+            chat_kwargs = agents.chat_agent()
+
+        self.assertEqual(chat_kwargs["output_retries"], 3)
+
+        chat_capabilities = chat_kwargs["capabilities"]
+        self.assertTrue(
+            any(
+                isinstance(capability, SkillsCapability)
+                for capability in chat_capabilities
+            )
+        )
+
+    def test_chat_agent_returns_tool_errors_to_the_model(self) -> None:
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(**kwargs),
+        ):
+            chat_kwargs = agents.chat_agent()
+
+        self.assertTrue(
+            any(
+                isinstance(capability, ToolErrorRepair)
+                for capability in chat_kwargs["capabilities"]
+            )
+        )
+        # pydantic-ai's per-tool retry limit must not end a run before the
+        # loop's own consecutive-failure limit does.
+        self.assertGreaterEqual(chat_kwargs["retries"], DEFAULT_MAX_TOOL_FAILURES)
+
+    def test_chat_agent_tools(self) -> None:
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(**kwargs),
+        ):
+            chat_kwargs = agents.chat_agent()
+
+        tool_names = {tool.__name__ for tool in chat_kwargs["tools"]}
+        self.assertEqual(
+            tool_names,
+            {
+                "calculate",
+                "get_current_datetime",
+                "generic_http_fetch",
+                "memory",
+                "question",
+                "schedule_follow_up",
+                "search_chats",
+                "retrieve_attachment",
+                "task",
+                "todo_write",
+                "todo_read",
+            },
+        )
+        self.assertEqual(chat_kwargs["output_type"], [str, DeferredToolRequests])
+        self.assertIs(chat_kwargs["prepare_tools"], agents.hide_incognito_tools)
+        self.assertNotIn("history_processors", chat_kwargs)
+        self.assertIn("instructions", chat_kwargs)
+        self.assertNotIn("system_prompt", chat_kwargs)
+
+    def test_compaction_agent_uses_small_model(self) -> None:
+        agents.compaction_agent.cache_clear()
+        self.addCleanup(agents.compaction_agent.cache_clear)
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(model=args[0], **kwargs),
+        ):
+            compaction_kwargs = agents.compaction_agent()
+
+        self.assertEqual(compaction_kwargs["name"], "compaction")
+        self.assertEqual(compaction_kwargs["system_prompt"], prompts.COMPACTION)
+
+    def test_removed_features_are_gone_from_the_prompt(self) -> None:
+        for removed in ("blueprint", "docx", "send_email", "web_search", "web_extract"):
+            self.assertNotIn(removed, prompts.CHAT.lower())
+
+    def test_incognito_hides_history_and_write_tools(self) -> None:
+        self.assertEqual(
+            agents.INCOGNITO_DISABLED_TOOLS,
+            frozenset(
+                {
+                    "schedule_follow_up",
+                    "memory",
+                    "search_chats",
+                    "todo_write",
+                    "todo_read",
+                }
+            ),
+        )
+
+    def test_hide_incognito_tools_excludes_write_and_todo_tools(self) -> None:
+        tool_defs = [
+            ToolDefinition(name=name, description="")
+            for name in (
+                "calculate",
+                "schedule_follow_up",
+                "memory",
+                "search_chats",
+                "todo_write",
+                "todo_read",
+                "question",
+            )
+        ]
+        incognito_ctx = SimpleNamespace(deps=RunDeps(thread_id="c1", incognito=True))
+        normal_ctx = SimpleNamespace(deps=RunDeps(thread_id="c1", incognito=False))
+
+        visible_incognito = asyncio.run(
+            agents.hide_incognito_tools(incognito_ctx, tool_defs)  # type: ignore[arg-type]
+        )
+        visible_normal = asyncio.run(
+            agents.hide_incognito_tools(normal_ctx, tool_defs)  # type: ignore[arg-type]
+        )
+
+        self.assertEqual(
+            [tool.name for tool in visible_incognito],
+            ["calculate", "question"],
+        )
+        self.assertEqual(
+            [tool.name for tool in visible_normal],
+            [
+                "calculate",
+                "schedule_follow_up",
+                "memory",
+                "search_chats",
+                "todo_write",
+                "todo_read",
+                "question",
+            ],
+        )

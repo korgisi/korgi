@@ -1,0 +1,41 @@
+id: subagents.task-delegates-and-returns-answer
+version: 1
+description: Parent delegates a calculation job via task; child runs in its own context, uses calculate, and returns its final answer.
+tags: [critical, subagents]
+prompt: Delegate computing 12 * 15 to an analyst sub-agent and tell me the result.
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Compute 12 times 15
+          prompt: Calculate 12 * 15 using the calculate tool and return the number.
+          agent_type: analyst
+  - text: "The analyst computed 180."
+child_turns:
+  - - tool_calls:
+        - name: calculate
+          args:
+            expression: "12 * 15"
+    - text: "12 * 15 = 180."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [task]
+  tools_executed: [task]
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_agent_types: [analyst]
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_tools_executed: [calculate]
+  tool_returns_contain: ["12 * 15 = 180."]
+  stream_types:
+    - tool-input-available
+    - data-subagent
+    - data-subagent
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end
+  final_text_contains: "180"

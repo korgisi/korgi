@@ -1,0 +1,22 @@
+id: loops.doom-loop
+version: 1
+description: Three identical tool calls in a row stop the run with doom_loop before the third call executes.
+tags: [critical, loops]
+prompt: Keep trying the same calculation.
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 * 5"}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 * 5"}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 * 5"}
+  - text: "This turn must never run."
+expect:
+  status: completed
+  stop_reason: doom_loop
+  model_calls: 3
+  tool_calls: [calculate, calculate, calculate]
+  tools_executed: [calculate, calculate]

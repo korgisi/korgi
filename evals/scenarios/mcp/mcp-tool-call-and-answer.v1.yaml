@@ -1,0 +1,26 @@
+id: mcp.tool-call-and-answer
+version: 1
+description: Enabled namespaced MCP tool executes and feeds its result back into the final answer.
+tags: [mcp, critical]
+prompt: Search for the latest Python 3.12 release notes.
+mcp_servers:
+  - slug: tavily
+    tools:
+      - name: search
+        description: Search the web
+        read_only: true
+        result: "Python 3.12.9 released"
+turns:
+  - tool_calls:
+      - name: mcp__tavily__search
+        args:
+          query: Python 3.12 release notes
+  - text: "According to Tavily, Python 3.12.9 was released."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [mcp__tavily__search]
+  tools_executed: [mcp__tavily__search]
+  tool_returns_contain: ["Python 3.12.9 released"]
+  final_text_contains: "3.12.9"

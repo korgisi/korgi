@@ -1,0 +1,225 @@
+"""OpenRouter client: model list parsing and caching, key check."""
+
+from __future__ import annotations
+
+import unittest
+
+import httpx
+
+from src.core.openrouter import (
+    OpenRouterClient,
+    OpenRouterError,
+    OpenRouterKeyRejectedError,
+    parse_model,
+    price_per_million,
+)
+
+GROK = {
+    "id": "~x-ai/grok-latest",
+    "name": "xAI: Grok",
+    "context_length": 500000,
+    "architecture": {"input_modalities": ["text", "image", "file"]},
+    "pricing": {"prompt": "0.000002", "completion": "0.000006"},
+    "supported_parameters": ["temperature", "tools", "reasoning"],
+}
+ROUTER = {
+    "id": "openrouter/auto",
+    "name": "Auto Router",
+    "context_length": 2000000,
+    "architecture": {"input_modalities": ["text"]},
+    "pricing": {"prompt": "-1", "completion": "-1"},
+    "supported_parameters": [],
+}
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Upstream:
+    """A scripted OpenRouter: answers each request with the next response."""
+
+    def __init__(self, *responses: httpx.Response | Exception) -> None:
+        self.responses = list(responses)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        response = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def models_response(*models: dict) -> httpx.Response:
+    return httpx.Response(200, json={"data": list(models)})
+
+
+def make_client(upstream: Upstream, clock: FakeClock | None = None) -> OpenRouterClient:
+    return OpenRouterClient(
+        "sk-or-test",
+        transport=httpx.MockTransport(upstream),
+        models_ttl=100,
+        clock=clock or FakeClock(),
+    )
+
+
+class TestParseModel(unittest.TestCase):
+    def test_reads_context_pricing_and_capabilities(self) -> None:
+        model = parse_model(GROK)
+        assert model is not None
+        self.assertEqual(model.id, "~x-ai/grok-latest")
+        self.assertEqual(model.name, "xAI: Grok")
+        self.assertEqual(model.context_length, 500000)
+        self.assertEqual(model.prompt_price, 2.0)
+        self.assertEqual(model.completion_price, 6.0)
+        self.assertTrue(model.tools)
+        self.assertTrue(model.images)
+        self.assertTrue(model.reasoning)
+
+    def test_router_models_have_no_price_and_no_capabilities(self) -> None:
+        model = parse_model(ROUTER)
+        assert model is not None
+        self.assertIsNone(model.prompt_price)
+        self.assertIsNone(model.completion_price)
+        self.assertFalse(model.tools)
+        self.assertFalse(model.images)
+        self.assertFalse(model.reasoning)
+
+    def test_missing_fields_fall_back(self) -> None:
+        model = parse_model({"id": "a/b"})
+        assert model is not None
+        self.assertEqual(model.name, "a/b")
+        self.assertIsNone(model.context_length)
+        self.assertIsNone(model.prompt_price)
+
+    def test_entries_without_an_id_are_dropped(self) -> None:
+        self.assertIsNone(parse_model({"name": "x"}))
+        self.assertIsNone(parse_model({"id": ""}))
+
+    def test_price_conversion(self) -> None:
+        self.assertEqual(price_per_million("0.00000075"), 0.75)
+        self.assertEqual(price_per_million("0"), 0.0)
+        for value in (None, "", "free", "-1"):
+            self.assertIsNone(price_per_million(value))
+
+
+class TestListModels(unittest.IsolatedAsyncioTestCase):
+    async def test_fetches_with_the_key_and_skips_bad_entries(self) -> None:
+        upstream = Upstream(models_response(GROK, {"name": "no id"}, ROUTER))
+        client = make_client(upstream)
+        self.addAsyncCleanup(client.aclose)
+
+        models = await client.list_models()
+
+        self.assertEqual([m.id for m in models], ["~x-ai/grok-latest", "openrouter/auto"])
+        self.assertEqual(upstream.requests[0].url.path, "/api/v1/models")
+        self.assertEqual(upstream.requests[0].headers["authorization"], "Bearer sk-or-test")
+
+    async def test_serves_the_cache_until_the_ttl_ends(self) -> None:
+        upstream = Upstream(models_response(GROK))
+        clock = FakeClock()
+        client = make_client(upstream, clock)
+        self.addAsyncCleanup(client.aclose)
+
+        await client.list_models()
+        clock.now += 99
+        await client.list_models()
+        self.assertEqual(len(upstream.requests), 1)
+
+        clock.now += 2
+        await client.list_models()
+        self.assertEqual(len(upstream.requests), 2)
+
+    async def test_serves_the_last_list_when_a_refresh_fails(self) -> None:
+        upstream = Upstream(models_response(GROK), httpx.Response(503))
+        clock = FakeClock()
+        client = make_client(upstream, clock)
+        self.addAsyncCleanup(client.aclose)
+        await client.list_models()
+
+        clock.now += 101
+        models = await client.list_models()
+
+        self.assertEqual([m.id for m in models], ["~x-ai/grok-latest"])
+        self.assertEqual(len(upstream.requests), 2)
+        # Retried soon, not after the full TTL.
+        clock.now += 61
+        await client.list_models()
+        self.assertEqual(len(upstream.requests), 3)
+
+    async def test_raises_when_there_is_no_list_yet(self) -> None:
+        for response in (
+            httpx.Response(500),
+            httpx.Response(200, json={"unexpected": True}),
+            httpx.ConnectError("down"),
+        ):
+            client = make_client(Upstream(response))
+            with self.assertRaises(OpenRouterError):
+                await client.list_models()
+            await client.aclose()
+
+    async def test_a_rejected_key_is_reported_as_such(self) -> None:
+        client = make_client(Upstream(httpx.Response(401, json={"error": {}})))
+        self.addAsyncCleanup(client.aclose)
+        with self.assertRaises(OpenRouterKeyRejectedError):
+            await client.list_models()
+
+    async def test_context_length_for_reads_cached_model_list(self) -> None:
+        updated_grok = {**GROK, "context_length": 1_000_000}
+        upstream = Upstream(
+            models_response(GROK, ROUTER, {"id": "a/b"}),
+            models_response(updated_grok),
+        )
+        clock = FakeClock()
+        client = make_client(upstream, clock)
+        self.addAsyncCleanup(client.aclose)
+
+        self.assertEqual(await client.context_length_for("~x-ai/grok-latest"), 500000)
+        self.assertEqual(
+            await client.context_length_for("openrouter:~x-ai/grok-latest"), 500000
+        )
+        self.assertEqual(
+            await client.context_length_for("openrouter:~x-ai/grok-latest:nitro"), 500000
+        )
+        self.assertIsNone(await client.context_length_for("a/b"))
+        self.assertIsNone(await client.context_length_for("unknown/model"))
+        self.assertEqual(len(upstream.requests), 1)
+
+        # Cached map refreshes when the TTL expires.
+        clock.now += 101
+        self.assertEqual(await client.context_length_for("~x-ai/grok-latest"), 1_000_000)
+        self.assertIsNone(await client.context_length_for("openrouter/auto"))
+        self.assertEqual(len(upstream.requests), 2)
+
+
+class TestCheckKey(unittest.IsolatedAsyncioTestCase):
+    async def test_accepts_a_valid_key(self) -> None:
+        upstream = Upstream(httpx.Response(200, json={"data": {}}))
+        client = make_client(upstream)
+        self.addAsyncCleanup(client.aclose)
+        await client.check_key()
+        self.assertEqual(upstream.requests[0].url.path, "/api/v1/key")
+
+    async def test_rejects_a_refused_key(self) -> None:
+        for status in (401, 403):
+            client = make_client(Upstream(httpx.Response(status)))
+            with self.assertRaises(OpenRouterKeyRejectedError):
+                await client.check_key()
+            await client.aclose()
+
+    async def test_an_unreachable_openrouter_is_not_a_rejection(self) -> None:
+        for response in (httpx.ConnectError("down"), httpx.Response(500)):
+            client = make_client(Upstream(response))
+            with self.assertRaises(OpenRouterError) as caught:
+                await client.check_key()
+            self.assertNotIsInstance(caught.exception, OpenRouterKeyRejectedError)
+            await client.aclose()
+
+
+if __name__ == "__main__":
+    unittest.main()

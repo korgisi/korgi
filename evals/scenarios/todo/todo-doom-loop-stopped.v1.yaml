@@ -1,0 +1,38 @@
+id: todo.doom-loop-stopped
+version: 1
+description: Repeating identical todo_write calls three times in a row triggers the doom-loop guard before the third call runs.
+tags: [todo]
+prompt: Keep updating the plan.
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Wait for build
+              status: in_progress
+              priority: medium
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Wait for build
+              status: in_progress
+              priority: medium
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Wait for build
+              status: in_progress
+              priority: medium
+expect:
+  status: completed
+  stop_reason: doom_loop
+  model_calls: 3
+  tool_calls: [todo_write, todo_write, todo_write]
+  tools_executed: [todo_write, todo_write]
+  todo_events_count: 2
+  final_todos:
+    - content: Wait for build
+      status: in_progress
+      priority: medium

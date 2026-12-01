@@ -1,0 +1,23 @@
+# Keep Python modules concise and focused: split helpers/utilities into
+# dedicated modules before a file exceeds 600 lines.
+rules:
+  - id: py-max-file-lines
+    message: >-
+      Python file exceeds 600 lines. Split helper and utility functions into
+      separate, focused modules.
+    severity: ERROR
+    languages: [regex]
+    metadata:
+      category: maintainability
+      references:
+        - ARCHITECTURE.md#layers
+        - AGENTS.md#semgrep
+    paths:
+      include:
+        - "**/*.py"
+      exclude:
+        - "**/.semgrep/rules/**"
+        - "**/migrations/versions/**"
+    patterns:
+      - pattern-regex: (?s)\A[^\n]*\n(?P<LINE>[^\n]*)(?=\n(?:[^\n]*\n){598}.)
+      - focus-metavariable: $LINE

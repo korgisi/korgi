@@ -1,0 +1,30 @@
+id: mcp.disabled-tool-hidden
+version: 1
+description: A disabled MCP tool is hidden from the model; calling it triggers unknown-tool repair instead of execution.
+tags: [mcp, critical]
+prompt: Delete the issue in Linear.
+mcp_servers:
+  - slug: linear
+    disabled_tools: [delete_issue]
+    tools:
+      - name: list_issues
+        description: List issues
+        read_only: true
+        result: "[]"
+      - name: delete_issue
+        description: Delete an issue
+        result: "deleted"
+turns:
+  - tool_calls:
+      - name: mcp__linear__delete_issue
+        args:
+          id: LIN-1
+  - text: "The delete tool is disabled, so I cannot delete that issue."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [mcp__linear__delete_issue]
+  tools_executed: []
+  retry_tools: [mcp__linear__delete_issue]
+  final_text_contains: "disabled"

@@ -1,0 +1,41 @@
+id: memory.add-update-remove
+version: 1
+description: Agent adds, updates, and removes persistent user memories using the memory tool.
+tags: [critical, memory]
+prompt: Remember that I prefer concise replies, update my city to Berlin, and forget my old phone note.
+persona: Be direct and helpful.
+memories:
+  - id: mem-city
+    content: Lives in Munich
+  - id: mem-phone
+    content: Old phone number note
+turns:
+  - tool_calls:
+      - name: memory
+        args:
+          action: add
+          content: Prefers concise replies
+      - name: memory
+        args:
+          action: update
+          memory_id: mem-city
+          content: Lives in Berlin
+      - name: memory
+        args:
+          action: remove
+          memory_id: mem-phone
+  - text: Updated your memories.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [memory, memory, memory]
+  tools_executed: [memory, memory, memory]
+  retry_tools: []
+  final_text_contains: Updated your memories
+  memories:
+    - Lives in Berlin
+    - Prefers concise replies
+  instructions_contain:
+    - "Persona:\nBe direct and helpful."
+    - "[mem-city] Lives in Munich"

@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import selectinload
+
+from src.db.engine import session_scope
+from src.db.models import McpServer, McpToolConfig
+from src.domain.mcp_server.models import (
+    MCP_AUTH_OAUTH,
+    MCP_AUTH_STATE_NEEDS_AUTH,
+    MCP_AUTH_STATE_NONE,
+    UNSET,
+    DiscoveredTool,
+    McpServerCreate,
+    McpServerUpdate,
+)
+
+
+class McpServerRepository:
+    """Data access for user-configured `mcp_server` and `mcp_tool_config` rows."""
+
+    @staticmethod
+    async def list_for_user(user_id: str) -> list[McpServer]:
+        async with session_scope() as session:
+            result = await session.execute(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.user_id == user_id)
+                .order_by(McpServer.created_at.asc(), McpServer.id.asc())
+            )
+            return list(result.scalars().all())
+
+    @staticmethod
+    async def list_enabled_for_user(user_id: str) -> list[McpServer]:
+        async with session_scope() as session:
+            result = await session.execute(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.user_id == user_id, McpServer.enabled.is_(True))
+                .order_by(McpServer.created_at.asc(), McpServer.id.asc())
+            )
+            return list(result.scalars().all())
+
+    @staticmethod
+    async def get_by_id(server_id: str) -> McpServer | None:
+        async with session_scope() as session:
+            return await session.scalar(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.id == server_id)
+            )
+
+    @staticmethod
+    async def get_for_user(server_id: str, user_id: str) -> McpServer | None:
+        async with session_scope() as session:
+            return await session.scalar(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.id == server_id, McpServer.user_id == user_id)
+            )
+
+    @staticmethod
+    async def list_slugs_for_user(
+        user_id: str, *, exclude_id: str | None = None
+    ) -> set[str]:
+        async with session_scope() as session:
+            stmt = select(McpServer.slug).where(McpServer.user_id == user_id)
+            if exclude_id is not None:
+                stmt = stmt.where(McpServer.id != exclude_id)
+            return set((await session.scalars(stmt)).all())
+
+    @staticmethod
+    async def create(data: McpServerCreate) -> McpServer:
+        async with session_scope() as session:
+            row = McpServer(
+                id=data.id,
+                user_id=data.user_id,
+                name=data.name,
+                slug=data.slug,
+                transport=data.transport,
+                url=data.url,
+                headers=dict(data.headers),
+                enabled=data.enabled,
+                auth_type=data.auth_type,
+                auth_state=data.auth_state,
+            )
+            session.add(row)
+            await session.flush()
+            loaded = await session.scalar(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.id == row.id)
+            )
+            assert loaded is not None
+            return loaded
+
+    @staticmethod
+    async def update(
+        server_id: str,
+        user_id: str,
+        data: McpServerUpdate,
+        *,
+        expected_oauth_tokens: str | None | Any = UNSET,
+        expected_oauth_generation: int | Any = UNSET,
+        expected_url: str | None | Any = UNSET,
+        expected_auth_type: str | Any = UNSET,
+    ) -> McpServer | None:
+        async with session_scope() as session:
+            row = await session.scalar(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.id == server_id, McpServer.user_id == user_id)
+                .with_for_update()
+            )
+            if row is None:
+                return None
+            if (
+                expected_oauth_tokens is not UNSET
+                and row.oauth_tokens != expected_oauth_tokens
+            ):
+                return None
+            if (
+                expected_oauth_generation is not UNSET
+                and (row.oauth_generation or 0) != expected_oauth_generation
+            ):
+                return None
+            if expected_url is not UNSET and row.url != expected_url:
+                return None
+            if expected_auth_type is not UNSET and row.auth_type != expected_auth_type:
+                return None
+
+            url_changed = data.url is not UNSET and data.url != row.url
+            switching_away_from_oauth = (
+                data.auth_type is not UNSET and data.auth_type != MCP_AUTH_OAUTH
+            )
+
+            if data.name is not UNSET:
+                row.name = data.name
+            if data.slug is not UNSET:
+                row.slug = data.slug
+            if data.url is not UNSET:
+                row.url = data.url
+            if data.headers is not UNSET:
+                row.headers = dict(data.headers)
+            if data.enabled is not UNSET:
+                row.enabled = data.enabled
+            if data.auth_type is not UNSET:
+                row.auth_type = data.auth_type
+            if data.auth_state is not UNSET:
+                row.auth_state = data.auth_state
+            if data.oauth_tokens is not UNSET:
+                row.oauth_tokens = data.oauth_tokens
+            if data.last_error is not UNSET:
+                row.last_error = data.last_error
+
+            if url_changed:
+                # Never leave OAuth tokens minted for an old endpoint attached
+                # to a different URL, and invalidate any in-flight callback.
+                row.oauth_generation = (row.oauth_generation or 0) + 1
+                row.oauth_tokens = None
+                if row.auth_type == MCP_AUTH_OAUTH:
+                    row.auth_state = MCP_AUTH_STATE_NEEDS_AUTH
+            if switching_away_from_oauth:
+                if not url_changed:
+                    row.oauth_generation = (row.oauth_generation or 0) + 1
+                row.oauth_tokens = None
+                row.auth_state = MCP_AUTH_STATE_NONE
+            elif (
+                data.auth_type == MCP_AUTH_OAUTH
+                and not url_changed
+                and row.oauth_tokens is None
+            ):
+                row.auth_state = MCP_AUTH_STATE_NEEDS_AUTH
+
+            await session.flush()
+            await session.refresh(row, attribute_names=["updated_at", "tools"])
+            return row
+
+    @staticmethod
+    async def set_oauth_tokens(
+        server_id: str,
+        oauth_tokens: str | None,
+        *,
+        auth_type: str | Any = UNSET,
+        auth_state: str | Any = UNSET,
+        derive_cleared_auth_state: bool = False,
+        last_error: str | None | Any = UNSET,
+        expected_oauth_tokens: str | None | Any = UNSET,
+        expected_url: str | Any = UNSET,
+        expected_oauth_generation: int | Any = UNSET,
+        bump_oauth_generation: bool = False,
+    ) -> McpServer | None:
+        async with session_scope() as session:
+            row = await session.scalar(
+                select(McpServer)
+                .options(selectinload(McpServer.tools))
+                .where(McpServer.id == server_id)
+                .with_for_update()
+            )
+            if row is None:
+                return None
+            if (
+                expected_oauth_tokens is not UNSET
+                and row.oauth_tokens != expected_oauth_tokens
+            ):
+                return None
+            if expected_url is not UNSET and row.url != expected_url:
+                return None
+            if (
+                expected_oauth_generation is not UNSET
+                and (row.oauth_generation or 0) != expected_oauth_generation
+            ):
+                return None
+            row.oauth_tokens = oauth_tokens
+            if bump_oauth_generation:
+                row.oauth_generation = (row.oauth_generation or 0) + 1
+            if auth_type is not UNSET:
+                row.auth_type = auth_type
+            if derive_cleared_auth_state:
+                row.auth_state = (
+                    MCP_AUTH_STATE_NEEDS_AUTH
+                    if row.auth_type == MCP_AUTH_OAUTH
+                    else MCP_AUTH_STATE_NONE
+                )
+            elif auth_state is not UNSET:
+                row.auth_state = auth_state
+            if last_error is not UNSET:
+                row.last_error = last_error
+            await session.flush()
+            await session.refresh(row, attribute_names=["updated_at", "tools"])
+            return row
+
+    @staticmethod
+    async def delete_for_user(server_id: str, user_id: str) -> bool:
+        async with session_scope() as session:
+            result = await session.execute(
+                delete(McpServer).where(
+                    McpServer.id == server_id, McpServer.user_id == user_id
+                )
+            )
+            return (result.rowcount or 0) > 0
+
+    @staticmethod
+    async def set_last_error(
+        server_id: str,
+        error: str | None,
+        *,
+        expected_url: str | Any = UNSET,
+        expected_oauth_generation: int | Any = UNSET,
+    ) -> None:
+        async with session_scope() as session:
+            stmt = update(McpServer).where(McpServer.id == server_id)
+            if expected_url is not UNSET:
+                stmt = stmt.where(McpServer.url == expected_url)
+            if expected_oauth_generation is not UNSET:
+                stmt = stmt.where(
+                    McpServer.oauth_generation == expected_oauth_generation
+                )
+            await session.execute(stmt.values(last_error=error))
+
+    @staticmethod
+    async def sync_discovered_tools(
+        server_id: str, tools: Sequence[DiscoveredTool]
+    ) -> list[McpToolConfig]:
+        """Upsert discovered tools (preserving existing `enabled` flags) and
+        prune tools the server no longer exposes."""
+        async with session_scope() as session:
+            discovered_names = [tool.name for tool in tools]
+            if discovered_names:
+                await session.execute(
+                    delete(McpToolConfig).where(
+                        McpToolConfig.server_id == server_id,
+                        McpToolConfig.tool_name.notin_(discovered_names),
+                    )
+                )
+                for tool in tools:
+                    stmt = insert(McpToolConfig).values(
+                        id=str(uuid4()),
+                        server_id=server_id,
+                        tool_name=tool.name,
+                        description=tool.description,
+                        enabled=True,
+                    )
+                    await session.execute(
+                        stmt.on_conflict_do_update(
+                            index_elements=[
+                                McpToolConfig.server_id,
+                                McpToolConfig.tool_name,
+                            ],
+                            set_={
+                                "description": tool.description,
+                                "updated_at": func.now(),
+                            },
+                        )
+                    )
+            else:
+                await session.execute(
+                    delete(McpToolConfig).where(McpToolConfig.server_id == server_id)
+                )
+            result = await session.execute(
+                select(McpToolConfig)
+                .where(McpToolConfig.server_id == server_id)
+                .order_by(McpToolConfig.tool_name.asc())
+            )
+            return list(result.scalars().all())
+
+    @staticmethod
+    async def set_tool_enabled(
+        server_id: str, user_id: str, tool_name: str, enabled: bool
+    ) -> McpToolConfig | None:
+        async with session_scope() as session:
+            exists = await session.scalar(
+                select(McpServer.id).where(
+                    McpServer.id == server_id, McpServer.user_id == user_id
+                )
+            )
+            if exists is None:
+                return None
+            stmt = insert(McpToolConfig).values(
+                id=str(uuid4()),
+                server_id=server_id,
+                tool_name=tool_name,
+                enabled=enabled,
+            )
+            row = await session.scalar(
+                stmt.on_conflict_do_update(
+                    index_elements=[
+                        McpToolConfig.server_id,
+                        McpToolConfig.tool_name,
+                    ],
+                    set_={
+                        "enabled": enabled,
+                        "updated_at": func.now(),
+                    },
+                ).returning(McpToolConfig)
+            )
+            return row

@@ -1,0 +1,126 @@
+"""FastAPI app factory: one process serves the HTTP API, runs the agent runs
+(`RunEngine`) and the queue worker (follow-ups, maintenance, chat titles) that
+the `Scheduler` supervises."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from procrastinate import App as QueueApp
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from src.api.handlers import register_exception_handlers
+from src.api.middleware import UploadSizeLimitMiddleware
+from src.api.openapi import OPENAPI_URL, build_openapi
+from src.api.routers import health, v1
+from src.core.login_throttle import LoginThrottle
+from src.core.observability import setup_telemetry, shutdown_telemetry
+from src.core.openrouter import OpenRouterClient, configure_openrouter
+from src.core.persona import PersonaStore, configure_persona_store
+from src.core.push import close_push_client, configure_push_relay
+from src.core.realtime import UserEventHub, user_events
+from src.core.scheduler import Scheduler
+from src.core.secrets import SecretStore, configure_secrets
+from src.core.settings import Settings
+from src.db.engine import get_engine
+from src.mcp.oauth import McpOAuthManager
+from src.mcp.pool import McpConnectionPool, configure_mcp_pool
+from src.runs.engine import RunEngine
+
+
+def create_app(
+    settings: Settings,
+    *,
+    scheduler: Scheduler | None = None,
+    queue: QueueApp | None = None,
+    engine: AsyncEngine | None = None,
+    run_engine: RunEngine | None = None,
+    events: UserEventHub | None = None,
+    login_throttle: LoginThrottle | None = None,
+    openrouter: OpenRouterClient | None = None,
+    mcp_pool: McpConnectionPool | None = None,
+    mcp_oauth: McpOAuthManager | None = None,
+    persona_store: PersonaStore | None = None,
+    on_startup: Callable[[], Awaitable[object]] | None = None,
+) -> FastAPI:
+    scheduler = scheduler or Scheduler()
+    engine = engine or get_engine()
+    run_engine = run_engine or RunEngine()
+    events = events or user_events
+    openrouter = openrouter or OpenRouterClient(
+        settings.openrouter_api_key.get_secret_value()
+    )
+    secrets = SecretStore(settings.secret_key.get_secret_value())
+    mcp_pool = mcp_pool or McpConnectionPool()
+    mcp_oauth = mcp_oauth or McpOAuthManager()
+    persona_store = persona_store or PersonaStore(settings.persona_path)
+
+    @asynccontextmanager
+    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        setup_telemetry(fastapi_app)
+        configure_secrets(settings.secret_key.get_secret_value())
+        configure_openrouter(openrouter)
+        configure_mcp_pool(mcp_pool)
+        configure_persona_store(persona_store)
+        configure_push_relay(
+            settings.push_relay_url,
+            settings.push_relay_secret.get_secret_value()
+            if settings.push_relay_secret is not None
+            else None,
+        )
+        if on_startup is not None:
+            await on_startup()
+        await run_engine.recover()
+        if queue is not None:
+            await queue.open_async()
+        await scheduler.start()
+        try:
+            yield
+        finally:
+            await scheduler.stop()
+            if queue is not None:
+                await queue.close_async()
+            await run_engine.shutdown()
+            await mcp_pool.close_all()
+            configure_mcp_pool(None)
+            configure_persona_store(None)
+            configure_push_relay(None, None)
+            await close_push_client()
+            configure_openrouter(None)
+            configure_secrets(None)
+            await openrouter.aclose()
+            await engine.dispose()
+            shutdown_telemetry(fastapi_app)
+
+    app = FastAPI(
+        title="Korgi API",
+        lifespan=lifespan,
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.settings = settings
+    app.state.scheduler = scheduler
+    app.state.engine = engine
+    app.state.run_engine = run_engine
+    app.state.user_events = events
+    app.state.openrouter = openrouter
+    app.state.secrets = secrets
+    app.state.mcp_pool = mcp_pool
+    app.state.mcp_oauth = mcp_oauth
+    app.state.persona_store = persona_store
+    app.state.login_throttle = login_throttle or LoginThrottle()
+
+    app.add_middleware(UploadSizeLimitMiddleware)
+    register_exception_handlers(app)
+    app.include_router(health.router)
+    app.include_router(v1.router)
+    app.add_api_route(
+        OPENAPI_URL,
+        lambda: build_openapi(app),
+        methods=["GET"],
+        include_in_schema=False,
+    )
+    return app

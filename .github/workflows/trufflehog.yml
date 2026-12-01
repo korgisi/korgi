@@ -1,0 +1,30 @@
+name: TruffleHog
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  trufflehog:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Run TruffleHog
+        uses: trufflesecurity/trufflehog@v3.97.4
+        with:
+          # NOTE: the ghcr.io/trufflesecurity/trufflehog image tags do not
+          # use a "v" prefix (unlike the action's own git tags), so this
+          # must match the published image tag exactly, e.g. "3.97.4" not
+          # "v3.97.4", or the docker pull fails with "manifest unknown".
+          version: 3.97.4
+          extra_args: --results=verified

@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from src.core.run_limits import RunLimits
+
+
+@dataclass
+class RunDeps:
+    """Per-request dependencies passed to agent tools via `RunContext`."""
+
+    thread_id: str
+    resource_id: str | None = None
+    """App-side user / API-side resource identifier for the current request.
+    Tools that need to schedule or correlate work back to the owning user use
+    this instead of asking the model to supply it."""
+    incognito: bool = False
+    """Incognito chat: tools that need history or write data are hidden."""
+    run_id: str | None = None
+    """`chat_run.id` of the current turn. Recorded on rows a tool writes
+    (e.g. `scheduled_job` or child `chat_run`s) so they can be traced back to the run."""
+    context_instructions: str | None = None
+    """Per-run instructions (persona, user memory, date, response task)."""
+    usage_collector: list[dict] = field(default_factory=list)
+    """Tools that call a sub-agent (e.g. `retrieve_attachment`) append a
+    per-call record here via `src.workflow.payloads.build_agent_call_usage`.
+     `run_tool_capable_agent` passes `WorkflowDeps.usage_collector` in so sub-agent
+     calls land in the same list as the workflow-stage agent calls and
+    are summed into the run's `chat_run` usage and cost. Defaults to
+    an empty list so tests / out-of-workflow callers can construct
+    `RunDeps` without caring about usage tracking."""
+    timezone: str | None = None
+    """Caller timezone captured from the BFF request. Used by scheduling
+    tools so delayed actions fire in the user's expected local time."""
+    event_queue: asyncio.Queue[str | None] | None = None
+    """Optional queue for emitting custom `data-*` SSE events directly from
+    tools. Populated from WorkflowDeps for tools that need to surface live
+    UI updates without going through the normal tool-output path. Tools must
+    check for None before use (e.g. in tests or non-streaming calls)."""
+    chat_model: str | None = None
+    """OpenRouter model string used by the current turn (inherited by child runs)."""
+    abort_event: asyncio.Event | None = None
+    """Parent run's abort signal, propagated to child sub-agent runs."""
+    toolsets: list[Any] = field(default_factory=list)
+    """Parent run's already-entered pydantic-ai toolsets (e.g. MCP servers) that
+    child runs may borrow in read-only or full mode depending on agent type."""
+    child_limits: RunLimits | None = None
+    """Optional override for child sub-agent run limits; None uses defaults."""
+    persist_child_runs: bool = False
+    """True inside workflow runs backed by Postgres so child runs are persisted."""
+    subagent_runner: Callable[..., Awaitable[Any]] | None = None
+    """Optional override for executing a child sub-agent (used by deterministic
+    scenarios and unit tests to inject scripted models)."""

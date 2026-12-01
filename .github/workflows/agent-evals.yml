@@ -1,0 +1,91 @@
+# Real-model agent evals. Not a merge check and not a dependency of CI or
+# deploy: regressions against evals/baselines/real-model.json are warnings
+# in the job summary. Spend is bounded by the budget inputs and the job timeout.
+# The OpenRouter key comes from the protected `evals` environment, and only
+# same-repository pull requests can trigger the label path.
+name: Agent Evals (Real Models)
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: Comma-separated OpenRouter model ids (blank for the pinned defaults)
+        required: false
+        default: ""
+      repetitions:
+        description: Repetitions per live case
+        required: false
+        default: "3"
+      max_cost_usd:
+        description: Suite-wide spend cap in USD
+        required: false
+        default: "1.00"
+      case_filter:
+        description: Only cases whose id contains this text
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 6 * * 1"
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-evals
+  cancel-in-progress: false
+
+jobs:
+  evals:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.label.name == 'run-evals' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    environment: evals
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run real-model evals
+        env:
+          PYTHONPATH: .
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          EVAL_MODELS: ${{ inputs.models }}
+          EVAL_REPETITIONS: ${{ inputs.repetitions || '3' }}
+          EVAL_MAX_COST_USD: ${{ inputs.max_cost_usd || '1.00' }}
+          EVAL_CASE_FILTER: ${{ inputs.case_filter }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          ARGS=(
+            --output-dir "$RUNNER_TEMP_DIR/agent-evals"
+            --repetitions "$EVAL_REPETITIONS"
+            --max-cost-usd "$EVAL_MAX_COST_USD"
+          )
+          if [ -n "$EVAL_MODELS" ]; then
+            ARGS+=(--models "$EVAL_MODELS")
+          fi
+          if [ -n "$EVAL_CASE_FILTER" ]; then
+            ARGS+=(--case "$EVAL_CASE_FILTER")
+          fi
+          uv run python -m evals.live "${ARGS[@]}"
+
+      - name: Upload eval results and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-eval-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/agent-evals
+          if-no-files-found: warn
+          retention-days: 30

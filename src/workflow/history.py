@@ -1,0 +1,209 @@
+"""
+pydantic-ai message history from the shared `message` table.
+
+Every `message` row holds exactly one pydantic-ai `ModelMessage` in
+`content`: a run writes its user request (role `user`, seq 0) followed by one
+row per model response / tool-return request of the agent turn (role
+`assistant`). Concatenating the rows in chat order (created_at, seq, id)
+therefore rebuilds the exact conversation, with each tool call next to its
+result. A `data` row is a request the UI renders as a card (its UI parts in
+`metadata.dataParts`): scheduled trigger cards carry the job's prompt and
+compaction summary rows (`is_summary = True`) carry the compacted summary, so
+both replay like any request, while legacy empty `data` rows are skipped.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any
+
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+
+# The prompt carries a text marker per attachment so the model knows to call
+# `retrieve_attachment`; the UI shows the file part instead.
+ATTACHMENT_MARKER = re.compile(r"^\[ATTACHMENT: [^\n]*\]$", re.MULTILINE)
+
+INTERRUPTED_TOOL_MESSAGE = (
+    "This tool call was interrupted before its result was recorded. "
+    "It may have already executed; do not assume it failed without checking, "
+    "and do not silently repeat side effects."
+)
+
+
+def dump_model_message(message: ModelMessage) -> dict[str, Any]:
+    """`message.content` for one `ModelMessage`."""
+    return ModelMessagesTypeAdapter.dump_python([message], mode="json")[0]
+
+
+def load_model_message(content: dict[str, Any]) -> ModelMessage:
+    return ModelMessagesTypeAdapter.validate_python([content])[0]
+
+
+def with_ui_files(message: ModelMessage, files: list[dict[str, Any]]) -> ModelMessage:
+    """Attach UI `file` parts to `metadata.files` (never sent to a model)."""
+    if not files:
+        return message
+    return replace(message, metadata={**(message.metadata or {}), "files": files})
+
+
+def prompt_text_from_content(content: Mapping[str, Any] | None) -> str:
+    """Extract raw `user-prompt` text (including attachment markers) from a
+    dumped `ModelRequest` row."""
+    if not isinstance(content, Mapping):
+        return ""
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    texts: list[str] = []
+    for part in parts:
+        if not isinstance(part, Mapping) or part.get("part_kind") != "user-prompt":
+            continue
+        value = part.get("content")
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, list):
+            texts.extend(item for item in value if isinstance(item, str))
+    return "\n".join(texts)
+
+
+def user_parts_from_content(content: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """UI parts (`text` and `file`) extracted from a stored user `ModelRequest`."""
+    text = ATTACHMENT_MARKER.sub("", prompt_text_from_content(content)).strip()
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+    metadata = content.get("metadata") if isinstance(content, Mapping) else None
+    if isinstance(metadata, Mapping):
+        parts.extend(metadata.get("files") or [])
+    return parts
+
+
+def rows_to_model_messages(rows: Sequence[Any]) -> list[ModelMessage]:
+    """Rebuild pydantic-ai history from message rows (chat order)."""
+    history: list[ModelMessage] = []
+    for row in rows:
+        if not row.content:
+            continue
+        message = load_model_message(row.content)
+        if not message.parts:
+            continue
+        history.append(message)
+    return history
+
+
+def interrupted_tool_return_part(call: ToolCallPart) -> ToolReturnPart:
+    """Synthetic tool return for a `ToolCallPart` whose result was never stored."""
+    return ToolReturnPart(
+        tool_name=call.tool_name,
+        tool_call_id=call.tool_call_id,
+        content={
+            "interrupted": True,
+            "error": "tool_call_interrupted",
+            "message": INTERRUPTED_TOOL_MESSAGE,
+        },
+    )
+
+
+def repair_orphaned_tool_calls(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Close any unresolved `ToolCallPart` in `messages` with a synthetic
+    interrupted `ToolReturnPart` so the history is valid for a new turn.
+
+    A run cut off after persisting a `ModelResponse` with tool calls — before
+    its tool results are stored — leaves dangling `ToolCallPart`s. pydantic-ai
+    refuses to append a new `UserPromptPart` when history has unprocessed tool
+    calls, and model providers reject unpaired `tool_calls`.
+    """
+    repaired: list[ModelMessage] = []
+    total = len(messages)
+    i = 0
+    while i < total:
+        message = messages[i]
+        repaired.append(message)
+        if not isinstance(message, ModelResponse):
+            i += 1
+            continue
+
+        tool_calls = [part for part in message.parts if isinstance(part, ToolCallPart)]
+        if not tool_calls:
+            i += 1
+            continue
+
+        resolved_ids: set[str] = set()
+        pending_mixed: ModelRequest | None = None
+        j = i + 1
+        while j < total and isinstance(messages[j], ModelRequest):
+            req = messages[j]
+            tool_response_ids = [
+                part.tool_call_id
+                for part in req.parts
+                if isinstance(part, (ToolReturnPart, RetryPromptPart))
+                and part.tool_call_id
+            ]
+            if not tool_response_ids:
+                break
+            resolved_ids.update(tool_response_ids)
+            has_user_prompt = any(
+                isinstance(part, UserPromptPart) for part in req.parts
+            )
+            if has_user_prompt:
+                pending_mixed = req
+                j += 1
+                break
+            repaired.append(req)
+            j += 1
+
+        missing_parts = [
+            interrupted_tool_return_part(call)
+            for call in tool_calls
+            if call.tool_call_id not in resolved_ids
+        ]
+        if missing_parts:
+            repaired.append(ModelRequest(parts=missing_parts))
+        if pending_mixed is not None:
+            repaired.append(pending_mixed)
+
+        i = j
+
+    return repaired
+
+
+def prepare_chat_history(
+    messages: Sequence[ModelMessage],
+    *,
+    resume: bool = False,
+    run_compacted: bool = False,
+) -> list[ModelMessage]:
+    """Prepare loaded chat history for a model turn.
+
+    Repairs orphaned tool calls for new turns and for pre-run history on
+    uncompacted resumes, while skipping repair on compacted resumes where
+    `plan_resume` inspects the resumed run's uncompacted tail directly.
+    """
+    if resume and run_compacted:
+        return list(messages)
+    return repair_orphaned_tool_calls(messages)
+
+
+def starts_ui_message(row: Any, previous: Any | None) -> bool:
+    """
+    Whether `row` opens a new UI message: the role changes, the run changes,
+    or `seq` restarts (a new run whose rows carry no `run_id`, e.g. a fork).
+    The rows of one agent turn — model responses and tool returns — always
+    stay in the same UI message.
+    """
+    if previous is None:
+        return True
+    return (
+        row.role != previous.role
+        or row.run_id != previous.run_id
+        or row.seq <= previous.seq
+    )

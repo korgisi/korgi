@@ -1,0 +1,24 @@
+id: recovery.compacted-resume-keeps-mcp-permission
+version: 1
+description: A compacted resume with a pending non-read-only MCP call skips history repair so plan_resume pauses in waiting_input with a permission ask instead of synthesizing an interrupted tool return.
+tags: [recovery]
+prompt: Post the status update to Slack.
+resume: true
+run_compacted: true
+history:
+  - role: user
+    text: "Compacted summary of earlier steps."
+  - role: assistant
+    tool_calls:
+      - id: tc-mcp-1
+        name: mcp__slack__post_message
+        args: {channel: "#ops", text: "Deploy complete"}
+turns:
+  - text: "Should not run before permission is granted."
+expect:
+  status: waiting_input
+  model_calls: 0
+  tools_executed: []
+  interrupted_tool_returns: []
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__slack__post_message]

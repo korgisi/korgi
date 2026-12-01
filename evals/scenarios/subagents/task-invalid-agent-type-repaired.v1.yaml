@@ -1,0 +1,38 @@
+id: subagents.task-invalid-agent-type-repaired
+version: 1
+description: Invalid agent_type passed to task is repaired via RetryPromptPart and retried with a valid profile.
+tags: [subagents, tool-errors]
+prompt: Delegate a math check.
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Math check
+          prompt: Compute 3 * 9.
+          agent_type: wizard
+  - tool_calls:
+      - name: task
+        args:
+          description: Math check
+          prompt: Compute 3 * 9.
+          agent_type: analyst
+  - text: "The result is 27."
+child_turns:
+  - - tool_calls:
+        - name: calculate
+          args:
+            expression: "3 * 9"
+    - text: "27"
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [task, task]
+  tools_executed: [task]
+  retry_tools: [task]
+  child_runs_count: 1
+  child_agent_types: [analyst]
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_tools_executed: [calculate]
+  final_text_contains: "27"

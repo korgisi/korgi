@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      db-app:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_USER: user
+          POSTGRES_DB: korgi_app
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Alembic migrations match the models
+        # Migrates an empty database to head, then fails if the models differ
+        # from what the migrations create.
+        run: |
+          PGPASSWORD=password psql -h localhost -p 5434 -U user -d korgi_app -c 'CREATE DATABASE alembic_check'
+          uv run alembic upgrade head
+          uv run alembic check
+        env:
+          DATABASE_URL: postgresql://user:password@localhost:5434/alembic_check
+
+      - name: Run unit and database tests with coverage
+        run: |
+          PYTHONPATH=. uv run coverage run -m unittest discover -s tests -p "test_*.py"
+          uv run coverage xml -o coverage.xml
+          uv run coverage report
+        env:
+          PGHOST: localhost
+          PGPORT: 5434
+          PGUSER: user
+          PGPASSWORD: password
+          PGDATABASE: korgi_app
+
+      - name: Upload server coverage
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          flags: server
+          name: server
+          fail_ci_if_error: false
+          disable_search: true
+
+  agent-scenarios:
+    runs-on: ubuntu-latest
+
+    services:
+      db-app:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_USER: user
+          POSTGRES_DB: korgi_app
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run critical agent scenarios
+        # Scripted model only; no provider key. Fails when no critical
+        # scenario is discovered, so the job cannot pass silently.
+        env:
+          PYTHONPATH: .
+          SCENARIO_TAG: critical
+          SCENARIO_TRACE_DIR: ${{ runner.temp }}/agent-scenario-traces
+        run: uv run python -m unittest discover -s tests -p "test_scenarios.py" -v
+
+      - name: Run crash, overlap and reconnect scenarios
+        # Runs the real RunEngine against Postgres. AGENT_SCENARIOS_REQUIRE_DB
+        # makes a missing database an error rather than a skip.
+        env:
+          PYTHONPATH: .
+          AGENT_SCENARIOS_REQUIRE_DB: "1"
+          SCENARIO_TRACE_DIR: ${{ runner.temp }}/agent-scenario-traces
+          PGHOST: localhost
+          PGPORT: 5434
+          PGUSER: user
+          PGPASSWORD: password
+          PGDATABASE: korgi_app
+        run: uv run python -m unittest discover -s tests -p "test_engine_scenarios.py" -v
+
+      - name: Upload scenario traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-scenario-traces
+          path: ${{ runner.temp }}/agent-scenario-traces
+          if-no-files-found: ignore
+
+  docker-build:
+    name: Build Docker image
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (verify only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha,scope=ci-server
+          cache-to: type=gha,mode=max,scope=ci-server

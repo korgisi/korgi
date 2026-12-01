@@ -1,0 +1,41 @@
+id: subagents.child-hits-max-steps-without-killing-parent
+version: 1
+description: A child run that trips its own max_steps limit stops cleanly and returns an incomplete TaskResult without aborting the parent run.
+tags: [critical, subagents, limits]
+prompt: Run an analyst calculation with a tight child step budget.
+limits:
+  max_steps: 10
+child_limits:
+  max_steps: 2
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Multi-step calculation
+          prompt: Keep computing until done.
+          agent_type: analyst
+  - text: "The sub-agent reached its step limit, so here is a graceful summary."
+child_turns:
+  - - tool_calls:
+        - name: calculate
+          args:
+            expression: "1 + 1"
+    - tool_calls:
+        - name: calculate
+          args:
+            expression: "2 + 2"
+    - text: "Never reached because child max_steps is 2."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [task]
+  tools_executed: [task]
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_agent_types: [analyst]
+  child_statuses: [completed]
+  child_stop_reasons: [max_steps]
+  child_tools_executed: [calculate, calculate]
+  tool_returns_contain: ["max_steps"]
+  final_text_contains: "step limit"

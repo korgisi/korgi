@@ -1,0 +1,17 @@
+id: tool-choice.datetime-tool
+version: 1
+description: The model calls the clock tool, which takes no arguments.
+tags: [tool-choice]
+prompt: What time is it now?
+turns:
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "It is currently the time returned by the clock."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [get_current_datetime]
+  tools_executed: [get_current_datetime]
+  retry_tools: []

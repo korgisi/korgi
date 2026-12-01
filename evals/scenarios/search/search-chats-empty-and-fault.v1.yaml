@@ -1,0 +1,41 @@
+id: search.empty-query-and-fault-recovery
+version: 1
+description: Blank search_chats query returns a structured error and a transient tool fault is repaired via retry.
+tags: [search]
+prompt: Find our earlier note about postgres backups.
+searchable_chats:
+  - chat_id: chat-db
+    title: Postgres backup plan
+    messages:
+      - id: m1
+        role: assistant
+        text: Daily snapshots run at 02:00 UTC.
+tool_faults:
+  - tool: search_chats
+    call: 2
+    error: transient database timeout
+turns:
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: "   "
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: postgres backups
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: postgres
+  - text: Daily snapshots run at 02:00 UTC.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [search_chats, search_chats, search_chats]
+  tools_executed: [search_chats, search_chats, search_chats]
+  retry_tools: [search_chats]
+  tool_returns_contain:
+    - empty_query
+    - Daily snapshots run at 02:00 UTC
+  final_text_contains: 02:00 UTC

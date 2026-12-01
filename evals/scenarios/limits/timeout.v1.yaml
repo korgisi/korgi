@@ -1,0 +1,14 @@
+id: limits.timeout
+version: 1
+description: A model call slower than the wall-clock limit stops the run with timeout.
+tags: [limits]
+prompt: Think for a long time.
+limits:
+  timeout_seconds: 0.05
+turns:
+  - text: "Too slow."
+    delay: 0.5
+expect:
+  status: completed
+  stop_reason: timeout
+  final_text_contains: "time limit"

@@ -1,0 +1,18 @@
+id: tool-choice.calculate-then-answer
+version: 1
+description: The model calls the calculator with a valid expression, then answers from the result.
+tags: [critical, tool-choice]
+prompt: What is 17 times 23?
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "17 * 23"}
+  - text: "17 times 23 is 391."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [calculate]
+  message_kinds: [response, request, response]
+  tools_executed: [calculate]
+  final_text_contains: "391"

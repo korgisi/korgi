@@ -1,0 +1,17 @@
+id: faults.model-outage-stops-with-error
+version: 1
+description: A provider outage after a tool step fails the run with the error and keeps the steps already stored.
+tags: [critical, faults]
+prompt: Add 5 and 5, then tell me the result.
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - fault: "upstream 503 from provider"
+  - text: "This turn is never reached."
+expect:
+  error_contains: "upstream 503"
+  model_calls: 2
+  tools_executed: [calculate]
+  persisted_kinds: [request, response, request]
+  stream_types: [tool-input-available, tool-output-available]

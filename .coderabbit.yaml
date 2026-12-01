@@ -1,0 +1,116 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit review config.
+# Semgrep (.semgrep/rules) enforces code-pattern rules such as purpose-specific
+# files (AGENTS.md "Semgrep"). This file covers the semantic rules from
+# ARCHITECTURE.md and AGENTS.md that a static import graph cannot express.
+# Keep path_instructions in sync with those docs.
+
+language: en-US
+
+reviews:
+  profile: assertive
+  request_changes_workflow: true
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  suggested_labels: false
+  suggested_reviewers: false
+  review_status: false
+  collapse_walkthrough: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+
+  path_filters:
+    - "!**/uv.lock"
+    - "!**/coverage/**"
+    - "!**/htmlcov/**"
+    - "!**/.coverage"
+    - "!**/coverage.xml"
+    - "!**/lcov.info"
+    - "!**/__pycache__/**"
+    - "!**/.venv/**"
+
+  path_instructions:
+    - path: "src/{runs/**,background/**,jobs/**}"
+      instructions: |
+        Run engine and background work (AGENTS.md "Server notes", "Background work"). Runs are asyncio tasks of the HTTP process; background jobs run on a Postgres-backed procrastinate queue whose worker is in the same process (no Redis) and the server is a single instance.
+        - A run must be registered in `RunEngine` before anything is awaited, and unregistered (with its broadcaster closed and ended by `[DONE]`) however it ends. Flag code that starts a run without the registry, or lets a client disconnect stop a run.
+        - Live output goes only through the run's `RunBroadcaster`; completed steps go to Postgres. Flag state that has to survive a restart but only lives in memory.
+        - Scheduled follow-ups are `scheduled_job` rows plus a `follow_up.run` queue job (`src/background/follow_ups.py`); jobs carry ids, not data copies, and must stay safe to run twice. Maintenance jobs are periodic tasks in `src/background/maintenance.py` and must stay safe to repeat. Callers queue jobs through `src/background/queueing.py`, not by importing task modules. The `procrastinate_*` schema is changed only by new Alembic revisions that apply procrastinate's own migration scripts.
+
+    - path: "src/**/*.py"
+      instructions: |
+        Python API (AGENTS.md "Server notes"; ARCHITECTURE.md "Layers").
+        - Persistence uses SQLAlchemy; the models in `src/db/models.py` are the schema source and Alembic migrations in `migrations/versions/` are applied on startup (AGENTS.md "Server notes"). Flag a model change without a new migration, edits to a migration that has already shipped, `create_all`/`drop_all`, and DB access from `src/jobs/*` or `src/workflow/*` nodes that bypasses repositories (`src/domain/<entity>/repository.py`). Flag new raw `text()` SQL in repositories where the SQLAlchemy expression API (`select`, `func.*`, `.table_valued(...).lateral()`) could express the query; `text()` needs a comment saying why the expression API can't.
+        - Runs are never charged: `run_record.py` / `ChatRunRepository` store a run's usage and provider cost on `chat_run` for display, in the same transaction as its messages. Flag wallet, organization, spend-limit or charge code added back to the worker.
+        - Maintenance jobs live in `src/jobs/*`, one job function per file. The only HTTP framework is FastAPI (`src/api/*`, started by `src/main.py`): routers in `src/api/routers/*` (thin handlers, one router per file), response/request models in `src/api/schemas/*`, logic in `src/api/services/*`. Errors are raised as `ApiError` so they use the `{ error: { code, message, details? } }` envelope; flag ad-hoc error JSON or `HTTPException` in handlers.
+        - Custom UI stream parts must be emitted with `emit_data` (or a typed `emit_*` helper) from `src/workflow/events.py`.
+        - Auth is `require_user` in `src/api/dependencies.py`; ownership is checked by run admission (ARCHITECTURE.md "Runs"). Run output goes only to the run's broadcaster (`src/runs/broadcaster.py`).
+        - Object access is decided only by `file` rows (`src/core/file_access.py`, ARCHITECTURE.md "Files and Access"). Flag prefix/key-shape access checks, objects written without a `file` row, and keys outside `uploads/{uuid}` / `generated/{uuid}`. Objects are read and written only through `get_storage()` (`src/core/storage/`); flag direct boto3 use outside `src/core/storage/s3.py` and provider-specific concepts in the `Storage` interface.
+        - Every `/api/v1` route has an `operation_id`, a tag, response models and its error responses, scopes its data to `user.id` (someone else's row is a `not_found`), and has a test through the real app (`tests/test_v1_api_db.py` style).
+        - Small helpers belong in `utils.py` / dedicated helper modules, not inside domain/service classes.
+        - Tooling: use `uv`, never bare `pip`/`python` in scripts or docs.
+
+    - path: "{src/workflow/**,src/tools/**,src/core/run_limits.py,evals/**}"
+      instructions: |
+        Agent loop and harness (AGENTS.md "Agent scenarios"; ARCHITECTURE.md "Agent harness and scenarios").
+        - A change to a tool, a step-loop decision, a limit or guard, tool-error repair, compaction, steering/queueing or resume must come with scenarios in `evals/scenarios/<area>/*.vN.yaml` covering its happy path, its failure path and the limit or guard it can trip. Flag the change if none are added or updated, and say which scenarios are missing.
+        - An existing scenario whose expected outcome changed must have its `version` bumped. Flag edits that change `expect` without a bump.
+        - Scenarios use the scripted model and real pure tools only; flag provider calls or network access in `evals/scenarios` and `evals/harness`. Tag a scenario `critical` only when its regression must block CI.
+        - `evals/live/` is the real-model suite (AGENTS.md "Agent scenarios"). It may call only the pinned models in `evals/live/config.py`, must fake every external service through `evals/live/fakes.py`, and must stay outside `unittest` discovery for live calls (`tests/test_live_evals.py` may test `evals/live/` only offline with `ScriptedModel` and `LiveFakes`, never requiring `OPENROUTER_API_KEY` or network access). Flag a model id that is a router alias (`~...`), a judge or run that is not budgeted, and a baseline update from a partial or budget-exhausted run.
+
+    - path: "tests/**"
+      instructions: |
+        API tests (AGENTS.md "Testing quirks").
+        - Use stdlib `unittest` (`unittest.TestCase` / `IsolatedAsyncioTestCase`), not pytest; files named `test_*.py` under `tests`.
+        - Imports use `src.*` (run with `PYTHONPATH=.`).
+        - New or changed modules in `src` should have corresponding tests here.
+
+    - path: ".semgrep/rules/**"
+      instructions: |
+        Semgrep architecture rules (AGENTS.md "Semgrep").
+        - Every rule needs `id`, an actionable `message`, `severity`, `languages`, `paths.include` and `metadata.references` pointing at the ARCHITECTURE.md / AGENTS.md section it enforces.
+        - Rule changes must update the same-named annotated test file (`ruleid:` / `ok:`); `semgrep --test` must pass.
+        - Do not weaken a rule to silence real violations; only narrow it for genuine false positives (with a test case).
+
+  pre_merge_checks:
+    custom_checks:
+      - name: Thin routers
+        mode: warning
+        instructions: |
+          Fail if any added or modified handler in `src/api/routers/**` contains business logic (domain branching, loops over data, repository or SQLAlchemy calls, or external API calls) instead of delegating to a class in `src/api/services/*`. Pass otherwise.
+      - name: Agent change has scenarios
+        mode: warning
+        instructions: |
+          Fail if the PR changes agent behaviour in `src/workflow/**`, `src/tools/**` or `src/core/run_limits.py` (a tool, step decision, limit, guard, repair, compaction, steering/queueing or resume) without adding or updating a scenario under `evals/scenarios/`. Changes that are only refactors covered by existing scenarios pass. Pass otherwise.
+      - name: Schema change has migration
+        mode: error
+        instructions: |
+          Fail if the PR modifies `src/db/models.py` in a way that changes tables, columns, indexes, constraints or enums but adds no new file under `migrations/versions/`, or edits a migration that has already shipped. Pass otherwise.
+      - name: No ticket references in code
+        mode: error
+        instructions: |
+          Fail if any added or modified line in source, test, config, or workflow files (anything except Markdown docs and `.semgrep/rules/no-ticket-refs.*` rule/fixture files) references a tracker ticket key in a comment, docstring, string, or test name (AGENTS.md "Comments"). Comments must explain the reason inline; ticket keys belong in the branch name, commit message, or PR description. Pass otherwise.
+
+  tools:
+    biome:
+      enabled: false
+    eslint:
+      enabled: false
+    ruff:
+      enabled: true
+    gitleaks:
+      enabled: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "ARCHITECTURE.md"
+      - "AGENTS.md"
+      - "README.md"

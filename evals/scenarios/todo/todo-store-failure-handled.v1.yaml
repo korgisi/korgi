@@ -1,0 +1,51 @@
+id: todo.store-failure-handled
+version: 1
+description: A repository failure during todo_write returns todo_save_failed without mutating stored todos or streaming data-todo, and a retry succeeds.
+tags: [todo]
+prompt: Track two release steps.
+todo_store_faults:
+  - op: write
+    call: 1
+    error: "temporary database error"
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Tag release
+              status: in_progress
+              priority: high
+  - tool_calls:
+      - name: todo_read
+        args: {}
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Tag release
+              status: completed
+              priority: high
+  - text: "Updated the plan after retrying."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [todo_write, todo_read, todo_write]
+  tools_executed: [todo_write, todo_read, todo_write]
+  retry_tools: []
+  todo_events_count: 1
+  tool_call_returns_contain:
+    - tool: todo_write
+      call: 1
+      contains: ["todo_save_failed", '"success":false']
+    - tool: todo_read
+      call: 1
+      contains: ['"todos":[]', '"total":0']
+    - tool: todo_write
+      call: 2
+      contains: ["Tag release", '"status":"completed"']
+  final_todos:
+    - content: Tag release
+      status: completed
+      priority: high
+  final_text_contains: "Updated the plan"

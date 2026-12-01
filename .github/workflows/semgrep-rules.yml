@@ -1,0 +1,49 @@
+# Local architecture rules in .semgrep/rules (see AGENTS.md "Semgrep").
+# Separate from semgrep.yml, which runs the Semgrep AppSec Platform (`semgrep ci`).
+name: Semgrep (architecture rules)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Full history so the PR merge base is available for --baseline-commit.
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Rule tests (semgrep --test)
+        run: uvx --from semgrep==1.180.0 semgrep --test --metrics=off .semgrep/rules
+
+      - name: Scan (diff-aware against merge base)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          MERGE_BASE=$(git merge-base "$BASE_SHA" HEAD)
+          echo "Reporting only findings introduced since $MERGE_BASE"
+          uvx --from semgrep==1.180.0 semgrep scan --config .semgrep/rules --metrics=off --error --baseline-commit "$MERGE_BASE"
+
+      # Full scan on main so the whole backlog stays visible in the logs.
+      - name: Scan (full, report existing debt)
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: uvx --from semgrep==1.180.0 semgrep scan --config .semgrep/rules --metrics=off --error
+
+      # Anything introduced by this push still fails the job.
+      - name: Scan (fail on findings new in this push)
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: uvx --from semgrep==1.180.0 semgrep scan --config .semgrep/rules --metrics=off --error --baseline-commit "$BEFORE_SHA"

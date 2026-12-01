@@ -1,0 +1,59 @@
+# Local development dependencies (Postgres + S3-compatible storage).
+# Usage: docker compose -f compose.dev.yml up -d
+
+services:
+  db-app:
+    image: pgvector/pgvector:pg17
+    restart: always
+    shm_size: 128mb
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_PASSWORD: password
+      POSTGRES_USER: user
+      POSTGRES_DB: korgi_app
+
+  # S3-compatible storage for local development. MinIO stopped publishing
+  # images, so this is Silo (a MinIO fork with the same S3 API and `mc`).
+  minio:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    restart: always
+    command: ["silo", "server", "/data", "--console-address", ":9001"]
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    image: pgsty/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin &&
+      mc mb --ignore-existing local/korgi
+      "
+
+  # Opt-in local tracing UI: `docker compose -f compose.dev.yml --profile observability up -d jaeger`
+  # Then start the server with OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+  # and open http://localhost:16686.
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.5.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+
+volumes:
+  minio-data:

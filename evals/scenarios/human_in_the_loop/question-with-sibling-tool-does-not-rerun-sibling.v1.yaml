@@ -1,0 +1,32 @@
+id: hitl.question-with-sibling-tool
+version: 1
+description: A step calling calculate and question persists calculate's result, pauses for the question, and does not re-run calculate on resume.
+tags: [critical, human-in-the-loop]
+prompt: Calculate 6 * 7 and confirm where to save the result.
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "6 * 7"}
+      - name: question
+        args:
+          questions:
+            - question: Where should I save the result?
+              options:
+                - label: Notes
+                - label: Report
+  - text: "Saved 42 to Notes."
+answers:
+  - ["Notes"]
+expect:
+  interrupted_status: waiting_input
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [calculate, question]
+  tools_executed_counts: {calculate: 1, question: 1}
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  tool_returns_contain: ["42", "Notes"]
+  persisted_kinds: [request, response, request]
+  message_kinds: [response, request, request, response]
+  final_text_contains: "Saved 42 to Notes"

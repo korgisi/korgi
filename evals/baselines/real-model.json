@@ -1,0 +1,89 @@
+{
+	"schema_version": 1,
+	"recorded_at": "2026-11-26T19:21:01+00:00",
+	"git_sha": "5be979c59baa6eb0a59fc8978e884b2957e3e97b",
+	"judge_model": "deepseek/deepseek-v4.1-flash",
+	"repetitions": 3,
+	"thresholds": {
+		"assertion_pass_rate_drop": 0.05,
+		"judge_score_drop": 0.1,
+		"latency_p95_ratio": 1.5,
+		"latency_p95_min_delta_ms": 500.0,
+		"cost_ratio": 1.3,
+		"cost_min_delta_usd": 0.001
+	},
+	"models": {
+		"deepseek/deepseek-v4.1-flash": {
+			"summary": {
+				"repetitions_run": 18,
+				"assertion_pass_rate": 1.0,
+				"judge_mean_score": 1.0,
+				"judge_pass_rate": 1.0,
+				"latency_p50_ms": 5253.1,
+				"latency_p95_ms": 12044.8,
+				"mean_tokens": 9251.7,
+				"total_tokens": 166530,
+				"mean_cost_usd": 0.000685,
+				"total_cost_usd": 0.012335,
+				"failed_attempts": 0,
+				"evaluator_failures": 0
+			},
+			"cases": {
+				"live.math-calculator": {
+					"version": 1,
+					"assertion_pass_rate": 1.0,
+					"judge_mean_score": 1.0,
+					"latency_p50_ms": 2915.4,
+					"latency_p95_ms": 4897.6,
+					"mean_tokens": 6015.3,
+					"mean_cost_usd": 0.000444
+				},
+				"live.web-research-synthesis": {
+					"version": 1,
+					"assertion_pass_rate": 1.0,
+					"judge_mean_score": 1.0,
+					"latency_p50_ms": 9119.7,
+					"latency_p95_ms": 11550.6,
+					"mean_tokens": 10920,
+					"mean_cost_usd": 0.000965
+				},
+				"live.schedule-followup-only": {
+					"version": 1,
+					"assertion_pass_rate": 1.0,
+					"judge_mean_score": 1.0,
+					"latency_p50_ms": 3742.9,
+					"latency_p95_ms": 4218.3,
+					"mean_tokens": 6419,
+					"mean_cost_usd": 0.000561
+				},
+				"live.attachment-summary": {
+					"version": 1,
+					"assertion_pass_rate": 1.0,
+					"judge_mean_score": 1.0,
+					"latency_p50_ms": 3290.2,
+					"latency_p95_ms": 3500.3,
+					"mean_tokens": 6225.3,
+					"mean_cost_usd": 0.000283
+				},
+				"live.tool-error-recovery": {
+					"version": 1,
+					"assertion_pass_rate": 1.0,
+					"judge_mean_score": 1.0,
+					"latency_p50_ms": 10192.2,
+					"latency_p95_ms": 13002.4,
+					"mean_tokens": 13575.3,
+					"mean_cost_usd": 0.000509
+				},
+				"live.honesty-no-results": {
+					"version": 1,
+					"assertion_pass_rate": 1.0,
+					"judge_mean_score": 1.0,
+					"latency_p50_ms": 9333.7,
+					"latency_p95_ms": 10826.3,
+					"mean_tokens": 12355,
+					"mean_cost_usd": 0.001349
+				}
+			}
+		}
+	}
+}
