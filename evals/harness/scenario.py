@@ -83,6 +83,7 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
+from evals.harness.bot_fakes import ScenarioBotStore, ScenarioHandoffStore
 from evals.harness.scripted import ScriptedModel, ScriptedTurn
 from src.core.run_limits import RunLimits
 from src.deps import RunDeps
@@ -91,12 +92,14 @@ from src.domain.chat_run.models import (
     RUN_WAITING_INPUT,
     STOP_END_TURN,
     STOP_USER_ABORT,
+    TRIGGER_BOT_CONSULT,
 )
 from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
 from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
 from src.domain.user_memory.models import AddMemoryResult
 from src.mcp.helpers import namespaced_tool_name
 from src.mcp.toolset import ResilientMcpToolset
+from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.memory import memory
@@ -104,7 +107,9 @@ from src.tools.question import question
 from src.tools.search_chats import search_chats
 from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
+from src.workflow import prompts
 from src.workflow.agents import _context_instructions, hide_incognito_tools
+from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
 from src.workflow.context import build_chat_instructions
 from src.workflow.history import prepare_chat_history
 from src.workflow.loop import run_step_loop
@@ -166,6 +171,11 @@ class Scenario:
     searchable_chats: list[dict[str, Any]] = field(default_factory=list)
     initial_todos: list[dict[str, Any]] = field(default_factory=list)
     todo_store_faults: list[dict[str, Any]] = field(default_factory=list)
+    bots: list[dict[str, Any]] = field(default_factory=list)
+    add_bots_before_call: list[dict[str, Any]] = field(default_factory=list)
+    bot_turns: list[list[dict[str, Any]]] = field(default_factory=list)
+    abort_after_bot_calls: int | None = None
+    initial_consecutive_handoffs: int = 0
 
     @property
     def label(self) -> str:
@@ -207,6 +217,10 @@ class ScenarioRun:
     instructions_seen: list[str] = field(default_factory=list)
     final_todos: list[dict[str, Any]] = field(default_factory=list)
     todo_events: list[dict[str, Any]] = field(default_factory=list)
+    bot_call_events: list[dict[str, Any]] = field(default_factory=list)
+    bot_consult_models: list[str] = field(default_factory=list)
+    bot_consult_instructions: list[str] = field(default_factory=list)
+    handoffs_queued: list[dict[str, Any]] = field(default_factory=list)
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -263,6 +277,22 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 todo_store_faults=[
                     dict(item) for item in raw.get("todo_store_faults", [])
                 ],
+                bots=[dict(item) for item in raw.get("bots", [])],
+                add_bots_before_call=[
+                    dict(item) for item in raw.get("add_bots_before_call", [])
+                ],
+                bot_turns=[
+                    [dict(turn) for turn in child]
+                    for child in raw.get("bot_turns", [])
+                ],
+                abort_after_bot_calls=(
+                    int(raw["abort_after_bot_calls"])
+                    if raw.get("abort_after_bot_calls") is not None
+                    else None
+                ),
+                initial_consecutive_handoffs=int(
+                    raw.get("initial_consecutive_handoffs", 0)
+                ),
             )
         )
     ids = [scenario.id for scenario in scenarios]
@@ -787,6 +817,8 @@ def _deps(
     deferred_tool_results: DeferredToolResults | None = None,
     toolsets: list[Any] | None = None,
     subagent_runner: Callable[..., Any] | None = None,
+    bot_consult_runner: Callable[..., Any] | None = None,
+    enqueue_bot_handoff: Callable[..., Any] | None = None,
 ) -> WorkflowDeps:
     child_limits = (
         _limits({**DEFAULT_LIMITS, **scenario.child_limits})
@@ -813,6 +845,10 @@ def _deps(
         child_limits=child_limits,
         persist_child_runs=False,
         subagent_runner=subagent_runner,
+        bot_call_chain=(scenario.bot_id,) if scenario.bot_id is not None else (),
+        stream_event_queue=queue,
+        bot_consult_runner=bot_consult_runner,
+        enqueue_bot_handoff=enqueue_bot_handoff,
         resuming=resuming,
         existing_steps=existing,
         deferred_tool_results=deferred_tool_results,
@@ -891,6 +927,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     child_counts: dict[str, int] = {}
     child_reports: list[ChildRunReport] = []
     child_turn_index = {"next": 0}
+    bot_turn_index = {"next": 0}
+    bot_model_calls = {"total": 0}
+    bot_consult_instructions: list[str] = []
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     final_text: list[str] = []
     usage: list[dict] = []
@@ -938,6 +977,86 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             on_child_finished=child_reports.append,
         )
 
+    def _bot_consult_agent_factory() -> Agent[RunDeps, str | DeferredToolRequests]:
+        consult_agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
+            ScriptedModel([]),
+            name="bot_consult",
+            deps_type=RunDeps,
+            output_type=[str, DeferredToolRequests],
+            retries=3,
+            tools=[
+                _recording(tool_fn, child_executed, scenario.tool_faults, child_counts)
+                for tool_fn in BOT_CONSULT_TOOLS
+            ],
+            prepare_tools=hide_incognito_tools,
+            capabilities=[ToolErrorRepair()],
+            instructions=prompts.BOT_CONSULT,
+        )
+        consult_agent.instructions(_context_instructions)
+        return consult_agent
+
+    async def scenario_bot_consult_runner(
+        ctx: RunContext[RunDeps],
+        *,
+        bot_name: str,
+        prompt: str,
+    ) -> AskBotResult:
+        # Only consume a scripted turn set if target resolution and guards will
+        # actually execute the bot (we check via run_bot_consult's model_override).
+        idx_holder = {"consumed": False}
+
+        def _make_bot_model() -> ScriptedModel:
+            idx = bot_turn_index["next"]
+            bot_turn_index["next"] += 1
+            idx_holder["consumed"] = True
+            raw_turns = (
+                scenario.bot_turns[idx] if idx < len(scenario.bot_turns) else []
+            )
+
+            def _on_bot_request(_messages: list[ModelMessage]) -> None:
+                bot_model_calls["total"] += 1
+                if (
+                    scenario.abort_after_bot_calls == bot_model_calls["total"]
+                    and ctx.deps.abort_event is not None
+                ):
+                    ctx.deps.abort_event.set()
+
+            return ScriptedModel(
+                _build_turns(raw_turns),
+                on_request=_on_bot_request,
+                on_instructions=bot_consult_instructions.append,
+            )
+
+        # Peek whether target bot exists and guards pass before popping bot_turns.
+        target = await bot_store.get_by_name(ctx.deps.resource_id or "", bot_name)
+        from src.tools.bots import next_bot_call_chain
+
+        will_run = False
+        if target is not None:
+            next_chain, _, _ = next_bot_call_chain(
+                caller_bot_id=ctx.deps.bot_id,
+                call_chain=ctx.deps.bot_call_chain,
+                target_bot_id=target.id,
+            )
+            will_run = next_chain is not None and not (
+                ctx.deps.abort_event is not None and ctx.deps.abort_event.is_set()
+            )
+        bot_model = _make_bot_model() if will_run else ScriptedModel([])
+        return await run_bot_consult(
+            ctx,
+            bot_name=bot_name,
+            prompt=prompt,
+            agent_factory=_bot_consult_agent_factory,
+            model_override=bot_model,
+            on_child_finished=child_reports.append,
+        )
+
+    bot_store = ScenarioBotStore(scenario.bots)
+    handoff_store = ScenarioHandoffStore(
+        initial_consecutive=scenario.initial_consecutive_handoffs
+    )
+    added_bot_batches: set[int] = set()
+
     memory_store = _ScenarioMemoryStore(scenario.memories)
     scoped_memories = [
         row for row in memory_store.rows if row.bot_id == scenario.bot_id
@@ -968,6 +1087,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(search_chats, executed, scenario.tool_faults, counts),
             _recording(todo_write, executed, scenario.tool_faults, counts),
             _recording(todo_read, executed, scenario.tool_faults, counts),
+            _recording(list_bots, executed, scenario.tool_faults, counts),
+            _recording(ask_bot, executed, scenario.tool_faults, counts),
+            _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
         ],
         prepare_tools=hide_incognito_tools,
         capabilities=[ToolErrorRepair()],
@@ -990,6 +1112,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     def model_for(model_turns: list[ScriptedTurn]) -> ScriptedModel:
         def on_request(messages: list[ModelMessage]) -> None:
             calls["total"] += 1
+            for batch_idx, batch in enumerate(scenario.add_bots_before_call):
+                if (
+                    batch_idx not in added_bot_batches
+                    and int(batch.get("call", 0)) == calls["total"]
+                ):
+                    added_bot_batches.add(batch_idx)
+                    bot_store.add_bots(list(batch.get("bots", [])))
             for call_id, tool_name in _interrupted_return_entries(messages):
                 if call_id not in seen_interrupted_ids:
                     seen_interrupted_ids.add(call_id)
@@ -1025,6 +1154,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     with contextlib.ExitStack() as stack:
         stack.enter_context(
             patch("src.tools.memory.UserMemoryRepository", memory_store)
+        )
+        stack.enter_context(
+            patch("src.workflow.bot_consult.UserMemoryRepository", memory_store)
+        )
+        stack.enter_context(patch("src.tools.bots.BotRepository", bot_store))
+        stack.enter_context(
+            patch("src.workflow.bot_consult.BotRepository", bot_store)
         )
         stack.enter_context(
             patch(
@@ -1105,6 +1241,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     context_instructions=context_instructions,
                     toolsets=mcp_toolsets,
                     subagent_runner=scenario_subagent_runner,
+                    bot_consult_runner=scenario_bot_consult_runner,
+                    enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
                 )
                 current["deps"] = deps
                 result, error = await _run_pass(
@@ -1134,6 +1272,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 context_instructions=context_instructions,
                 toolsets=mcp_toolsets,
                 subagent_runner=scenario_subagent_runner,
+                bot_consult_runner=scenario_bot_consult_runner,
+                enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
             )
             current["deps"] = deps
             result, error = await _run_pass(
@@ -1187,6 +1327,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     deferred_tool_results=DeferredToolResults(calls=answer_calls),
                     toolsets=mcp_toolsets,
                     subagent_runner=scenario_subagent_runner,
+                    bot_consult_runner=scenario_bot_consult_runner,
+                    enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
                 )
                 current["deps"] = deps
                 run.resumed = True
@@ -1228,6 +1370,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     context_instructions=context_instructions,
                     toolsets=mcp_toolsets,
                     subagent_runner=scenario_subagent_runner,
+                    bot_consult_runner=scenario_bot_consult_runner,
+                    enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
                 )
                 current["deps"] = deps
                 run.resumed = True
@@ -1250,9 +1394,18 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.child_parent_run_ids_match = all(
         report.parent_run_id == run.run_id for report in child_reports
     )
-    run.child_agent_types = [report.agent_type for report in child_reports]
+    run.child_agent_types = [
+        report.agent_type for report in child_reports if report.agent_type is not None
+    ]
     run.child_statuses = [report.status for report in child_reports]
     run.child_stop_reasons = [report.stop_reason for report in child_reports]
+    run.bot_consult_models = [
+        report.model_name
+        for report in child_reports
+        if report.trigger == TRIGGER_BOT_CONSULT and report.model_name is not None
+    ]
+    run.bot_consult_instructions = list(bot_consult_instructions)
+    run.handoffs_queued = list(handoff_store.queued)
     run.child_tools_executed = child_executed
     child_retries: list[str] = []
     for report in child_reports:
@@ -1262,6 +1415,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.child_questions_count = sum(len(report.questions) for report in child_reports)
     stream: list[str] = []
     todo_events: list[dict[str, Any]] = []
+    bot_call_events: list[dict[str, Any]] = []
     while not queue.empty():
         item = queue.get_nowait()
         if item is not None:
@@ -1269,8 +1423,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             stream.append(parsed["type"])
             if parsed.get("type") == "data-todo":
                 todo_events.append(parsed["data"])
+            elif parsed.get("type") == "data-bot-call":
+                bot_call_events.append(parsed["data"])
     run.stream_types = stream
     run.todo_events = todo_events
+    run.bot_call_events = bot_call_events
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_text = "".join(final_text)
     if result is not None:
@@ -1404,6 +1561,33 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         compare("final_todos", actual_todos)
     if "todo_events_count" in expect:
         compare("todo_events_count", len(run.todo_events))
+    if "bot_call_events_count" in expect:
+        compare("bot_call_events_count", len(run.bot_call_events))
+    if "bot_call_statuses" in expect:
+        compare(
+            "bot_call_statuses",
+            [ev.get("status") for ev in run.bot_call_events],
+        )
+    compare("bot_consult_models", run.bot_consult_models)
+    if "bot_consult_instructions_contain" in expect:
+        combined_bot_instr = "\n".join(run.bot_consult_instructions)
+        for needle in expect["bot_consult_instructions_contain"]:
+            if str(needle) not in combined_bot_instr:
+                failures.append(
+                    f"bot_consult_instructions_contain: expected {needle!r} in {run.bot_consult_instructions!r}"
+                )
+    if "bot_consult_instructions_exclude" in expect:
+        combined_bot_instr = "\n".join(run.bot_consult_instructions)
+        for needle in expect["bot_consult_instructions_exclude"]:
+            if str(needle) in combined_bot_instr:
+                failures.append(
+                    f"bot_consult_instructions_exclude: did not expect {needle!r} in {run.bot_consult_instructions!r}"
+                )
+    if "handoffs_queued_bots" in expect:
+        compare(
+            "handoffs_queued_bots",
+            [item["target_bot_name"] for item in run.handoffs_queued],
+        )
     contains("error_contains", run.error)
     contains("interrupted_error_contains", run.interrupted_error)
     if (

@@ -18,6 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 
 from src.db.engine import session_scope
 from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob
@@ -96,15 +97,18 @@ class ChatRunRepository:
     async def get_for_user(run_id: str, user_id: str) -> ChatRun | None:
         async with session_scope() as session:
             return await session.scalar(
-                select(ChatRun).where(ChatRun.id == run_id, ChatRun.user_id == user_id)
+                select(ChatRun)
+                .options(joinedload(ChatRun.bot))
+                .where(ChatRun.id == run_id, ChatRun.user_id == user_id)
             )
 
     @staticmethod
     async def list_children_for_user(parent_run_id: str, user_id: str) -> list[ChatRun]:
-        """Child sub-agent runs spawned by `parent_run_id`, oldest first."""
+        """Child sub-agent and bot-consultation runs spawned by `parent_run_id`, oldest first."""
         async with session_scope() as session:
             rows = await session.scalars(
                 select(ChatRun)
+                .options(joinedload(ChatRun.bot))
                 .where(
                     ChatRun.parent_run_id == parent_run_id,
                     ChatRun.user_id == user_id,

@@ -91,6 +91,37 @@ async def emit_subagent_status(
     await emit_data(queue, "subagent", data)
 
 
+async def emit_bot_call(
+    queue,
+    *,
+    run_id: str,
+    parent_run_id: str | None,
+    bot_id: str,
+    bot_name: str,
+    bot_avatar: str | None,
+    prompt: str,
+    status: str,
+    answer: str | None = None,
+    stop_reason: str | None = None,
+) -> None:
+    """Stream a `data-bot-call` part when an `ask_bot` consultation starts or finishes."""
+    data: dict[str, object] = {
+        "id": run_id,
+        "runId": run_id,
+        "botId": bot_id,
+        "botName": bot_name,
+        "botAvatar": bot_avatar,
+        "prompt": prompt,
+        "status": status,
+        "answer": answer,
+    }
+    if parent_run_id is not None:
+        data["parentRunId"] = parent_run_id
+    if stop_reason is not None:
+        data["stopReason"] = stop_reason
+    await emit_data(queue, "bot-call", data)
+
+
 async def emit_compaction(
     queue,  # noqa: ANN001 — asyncio.Queue
     *,

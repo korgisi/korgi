@@ -46,6 +46,7 @@ from src.domain.chat_run.models import (
 )
 from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.message.models import (
+    QUEUE_MODE_QUEUE,
     QUEUE_MODE_STEER,
     QUEUE_STATUS_QUEUED,
     QUEUE_STATUS_STARTING,
@@ -59,6 +60,7 @@ from src.runs.chunks import DONE, error_chunks
 from src.runs.models import (
     ActiveRun,
     AnswerResult,
+    BotHandoffEnqueueResult,
     QueueMode,
     ResumeResult,
     RunJob,
@@ -116,6 +118,7 @@ class RunEngine:
         self._by_id: dict[str, ActiveRun] = {}
         self._settling: set[asyncio.Task[None]] = set()
         self._queued_chats: set[str] = set()
+        self._handoff_queued_chats: set[str] = set()
         self._queue_gen: dict[str, int] = {}
         self._chat_drain_locks: dict[str, asyncio.Lock] = {}
         self._interrupt_event = asyncio.Event()
@@ -146,6 +149,9 @@ class RunEngine:
         if reset_count:
             logger.info("Restored %s queued message(s) after restart", reset_count)
         queued_chats = await MessageRepository.list_queued_chat_ids()
+        if queued_chats:
+            handoff_chats = await MessageRepository.list_handoff_queued_chat_ids()
+            self._handoff_queued_chats.update(handoff_chats)
         for chat_id in queued_chats:
             self._mark_chat_queued(chat_id)
             await self._advance_chat_queue(chat_id, check_non_terminal=True)
@@ -383,6 +389,64 @@ class RunEngine:
             context=contextvars.copy_context(),
         )
         return AnswerResult("resumed", run)
+
+    async def enqueue_bot_handoff(
+        self,
+        *,
+        message_id: str,
+        chat_id: str,
+        user_id: str,
+        run_id: str,
+        target_bot_id: str,
+        target_bot_name: str,
+        message: str,
+        timezone: str | None = None,
+        is_incognito: bool = False,
+        max_consecutive: int = 4,
+    ) -> BotHandoffEnqueueResult:
+        """Persist a visible `hand_off_to_bot` turn onto the chat's queue and
+        register the chat for queue draining once the active run finishes."""
+        active = self._by_chat.get(chat_id)
+        if active is not None and active.abort_event.is_set():
+            return BotHandoffEnqueueResult(
+                success=False,
+                error_code="aborted",
+                error="Run was aborted.",
+            )
+        record = build_queued_message(
+            message_id=message_id,
+            chat_id=chat_id,
+            user_id=user_id,
+            run_id=run_id,
+            mode=QUEUE_MODE_QUEUE,
+            prompt=message,
+            parts=[{"type": "text", "text": message}],
+            timezone=timezone,
+            is_incognito=is_incognito,
+            target_bot_id=target_bot_id,
+        )
+        enqueued = await MessageRepository.enqueue_bot_handoff(
+            record, max_consecutive=max_consecutive
+        )
+        if enqueued.limit_reached or enqueued.row is None:
+            return BotHandoffEnqueueResult(
+                success=False,
+                error_code="max_bot_handoffs_exceeded",
+                error=(
+                    f"Maximum consecutive bot handoffs ({max_consecutive}) reached "
+                    "without a user message. Wait for the user to respond before "
+                    "handing off again."
+                ),
+            )
+        self._mark_chat_queued(chat_id)
+        self._handoff_queued_chats.add(chat_id)
+        if enqueued.created:
+            publish_chat_updated(user_id, chat_id)
+        return BotHandoffEnqueueResult(
+            success=True,
+            queued_message_id=enqueued.row.id,
+            created=enqueued.created,
+        )
 
     async def cancel_queued_message(
         self, chat_id: str, message_id: str, user_id: str
@@ -665,6 +729,7 @@ class RunEngine:
             messages=[],
             user_message=UserMessage(parts=parts),
             model_id=queued_run.get("modelId"),
+            target_bot_id=getattr(row, "target_bot_id", None),
             timezone=queued_run.get("timezone"),
             is_incognito=bool(queued_run.get("isIncognito")),
             mode=mode,
@@ -690,12 +755,14 @@ class RunEngine:
                     if not any(req.kind == REQUEST_KIND_QUESTION for req in pending):
                         return None
                     gen = self._queue_gen.get(chat_id, 0)
-                    row = await MessageRepository.claim_next_queued(chat_id)
+                    row = await MessageRepository.claim_next_queued_human(chat_id)
                     if row is None:
-                        if self._queue_gen.get(chat_id, 0) == gen:
+                        if (
+                            self._queue_gen.get(chat_id, 0) == gen
+                            and chat_id not in self._handoff_queued_chats
+                        ):
                             self._queued_chats.discard(chat_id)
-                            return None
-                        continue
+                        return None
                     queued_job = self._run_job_from_queued_row(row)
                     try:
                         result = await self._handle_waiting_run(waiting, queued_job)
@@ -719,6 +786,7 @@ class RunEngine:
                 if row is None:
                     if self._queue_gen.get(chat_id, 0) == gen:
                         self._queued_chats.discard(chat_id)
+                        self._handoff_queued_chats.discard(chat_id)
                         return None
                     continue
                 if self._interrupt_event.is_set() or self._by_chat.get(chat_id) is not None:
@@ -796,6 +864,7 @@ class RunEngine:
         extra_kwargs: dict = {
             "steer_event": run.steer_event,
             "on_run_started": run.ready.set,
+            "enqueue_bot_handoff": self.enqueue_bot_handoff,
         }
         if job.limits is not None:
             extra_kwargs["limits"] = job.limits
@@ -880,9 +949,12 @@ class RunEngine:
         deferred_tool_results: DeferredToolResults | None = None,
     ) -> RunOutcome:
         publish_run_status(run.user_id, run.chat_id, run.id, "running")
+        effective_bot_id = (
+            chat_run.bot_id if chat_run.bot_id is not None else chat.bot_id
+        )
         bot = (
-            await BotRepository.get_owned(chat.bot_id, run.user_id)
-            if chat.bot_id is not None
+            await BotRepository.get_owned(effective_bot_id, run.user_id)
+            if effective_bot_id is not None
             else None
         )
         model = chat_run.model or to_openrouter_model(
@@ -894,9 +966,10 @@ class RunEngine:
             "resume": True,
             "steer_event": run.steer_event,
             "on_run_started": run.ready.set,
+            "enqueue_bot_handoff": self.enqueue_bot_handoff,
         }
-        if chat.bot_id is not None:
-            extra_kwargs["bot_id"] = chat.bot_id
+        if effective_bot_id is not None:
+            extra_kwargs["bot_id"] = effective_bot_id
             extra_kwargs["bot_name"] = bot.name if bot is not None else None
             extra_kwargs["bot_persona"] = bot.persona if bot is not None else None
         if initial_events:
@@ -927,9 +1000,42 @@ class RunEngine:
             run.broadcaster.publish(chunk)
         return RunOutcome("completed", incognito=bool(chat.is_incognito))
 
+    async def _cancel_pending_bot_handoffs(
+        self, run: ActiveRun, user_id: str, *, publish_chunks: bool
+    ) -> None:
+        if run.chat_id not in self._handoff_queued_chats:
+            return
+        self._handoff_queued_chats.discard(run.chat_id)
+        try:
+            cancelled_ids = await MessageRepository.cancel_queued_bot_handoffs(
+                run.chat_id
+            )
+        except Exception:
+            logger.exception(
+                "Failed to cancel pending bot handoffs for chat %s", run.chat_id
+            )
+            return
+        if not cancelled_ids:
+            return
+        if publish_chunks:
+            for msg_id in cancelled_ids:
+                run.broadcaster.publish(
+                    queued_message_chunk(
+                        message_id=msg_id,
+                        run_id=run.id,
+                        mode=QUEUE_MODE_QUEUE,
+                        status="cancelled",
+                    )
+                )
+        publish_chat_updated(user_id, run.chat_id)
+
     async def _finish(self, run: ActiveRun, job: RunJob, outcome: RunOutcome) -> None:
         run.ready.set()
         broadcaster = run.broadcaster
+        if run.abort_event.is_set():
+            await self._cancel_pending_bot_handoffs(
+                run, job.user_id, publish_chunks=broadcaster.last_chunk != DONE
+            )
         if broadcaster.last_chunk != DONE:
             broadcaster.publish(DONE)
         watched = broadcaster.subscriber_count > 0
@@ -943,6 +1049,10 @@ class RunEngine:
                 status = await ChatRunRepository.get_status(run.id)
             except Exception:
                 logger.exception("Failed to read final status of run %s", run.id)
+        if status == RUN_ABORTED:
+            await self._cancel_pending_bot_handoffs(
+                run, job.user_id, publish_chunks=False
+            )
 
         restored_failed_claim = False
         if job.from_queue and outcome.status == "rejected":

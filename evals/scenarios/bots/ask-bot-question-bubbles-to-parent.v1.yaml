@@ -1,0 +1,55 @@
+id: bots.ask-bot-question-bubbles-to-parent
+version: 1
+description: A consulted bot calls ask_parent instead of question; questions bubble back to the parent which asks the user, receives the answer, and resumes.
+tags: [critical, bots]
+prompt: Ask Designer to propose a color palette for our app.
+bots:
+  - id: bot-designer
+    name: Designer
+    description: Visual designer
+    avatar: "🎨"
+    persona: Always confirm brand tone before proposing colors.
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Designer
+          prompt: Propose a primary color palette.
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: "What brand tone do you want?"
+              header: "Brand tone"
+              options:
+                - label: "Calm minimal"
+                - label: "Bold vibrant"
+  - text: "Great — Designer will prepare a calm minimal palette."
+bot_turns:
+  - - tool_calls:
+        - name: ask_parent
+          args:
+            questions:
+              - question: "What brand tone do you want?"
+                header: "Brand tone"
+                options:
+                  - label: "Calm minimal"
+                  - label: "Bold vibrant"
+answers:
+  - "Calm minimal"
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_statuses: [needs_input]
+  child_questions_count: 1
+  bot_call_statuses: [running, needs_input]
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  tool_returns_contain:
+    - needs_input
+    - What brand tone do you want?
+    - Calm minimal
+  final_text_contains: calm minimal palette

@@ -85,7 +85,7 @@ class ChildRunReport:
 
     run_id: str
     parent_run_id: str | None
-    agent_type: SubagentType
+    agent_type: str | None
     description: str
     status: str
     stop_reason: str | None
@@ -93,6 +93,11 @@ class ChildRunReport:
     usage: tuple[dict[str, Any], ...]
     questions: tuple[dict[str, Any], ...] = ()
     error: str | None = None
+    trigger: str = "subagent"
+    bot_id: str | None = None
+    bot_name: str | None = None
+    model_name: str | None = None
+    answer: str | None = None
 
 
 def _is_read_only_metadata(metadata: dict[str, Any] | None) -> bool:

@@ -45,7 +45,7 @@ CHAT_RUN_STATUSES = (
 )
 # Statuses of a run that still owns its chat: at most one such run per chat.
 CHAT_RUN_ACTIVE_STATUSES = ("running", "waiting_input")
-CHAT_RUN_TRIGGERS = ("user", "scheduled", "subagent")
+CHAT_RUN_TRIGGERS = ("user", "scheduled", "subagent", "bot_consult")
 CHAT_RUN_STOP_REASONS = (
     "end_turn",
     "max_steps",
@@ -263,6 +263,7 @@ class ChatRun(TimestampsMixin, Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime())
 
     chat: Mapped[Chat | None] = relationship(back_populates="runs")
+    bot: Mapped[Bot | None] = relationship()
     messages: Mapped[list["Message"]] = relationship(back_populates="run")
     requests_made: Mapped[list["RunRequest"]] = relationship(back_populates="run")
 
@@ -363,6 +364,10 @@ class Message(TimestampsMixin, Base):
     # `starting` (claimed to launch its own run), `delivered` (injected or started).
     # Null for messages that started a run directly.
     queue_status: Mapped[str | None] = mapped_column(String)
+    # Target bot for a queued bot-to-bot handoff turn; null for human messages.
+    target_bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="SET NULL")
+    )
     run_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("chat_run.id", ondelete="SET NULL")
     )

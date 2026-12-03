@@ -320,6 +320,10 @@ async def run_step_loop(
             child_limits=getattr(deps, "child_limits", None),
             persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
             subagent_runner=getattr(deps, "subagent_runner", None),
+            bot_call_chain=tuple(getattr(deps, "bot_call_chain", ()) or ()),
+            stream_event_queue=getattr(deps, "stream_event_queue", None),
+            bot_consult_runner=getattr(deps, "bot_consult_runner", None),
+            enqueue_bot_handoff=getattr(deps, "enqueue_bot_handoff", None),
         ),
         **iter_kwargs,
     ) as agent_run:

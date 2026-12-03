@@ -86,10 +86,14 @@ class StopRunResponse(ApiModel):
 
 
 class ChildRunSummary(ApiModel):
-    """A child sub-agent run spawned by a parent run, shown in the run inspector."""
+    """A child sub-agent or bot-consultation run spawned by a parent run, shown in the run inspector."""
 
     id: str
     parent_run_id: str
+    trigger: Literal["user", "scheduled", "subagent", "bot_consult"] | None = None
+    bot_id: str | None = None
+    bot_name: str | None = None
+    bot_avatar: str | None = None
     agent_type: str | None = None
     description: str | None = None
     status: Literal[
@@ -119,11 +123,14 @@ class RunDetail(ApiModel):
     id: str
     chat_id: str | None
     parent_run_id: str | None = None
+    bot_id: str | None = None
+    bot_name: str | None = None
+    bot_avatar: str | None = None
     status: Literal[
         "running", "waiting_input", "completed", "aborted", "failed", "interrupted"
     ]
     stop_reason: str | None
-    trigger: Literal["user", "scheduled", "subagent"]
+    trigger: Literal["user", "scheduled", "subagent", "bot_consult"]
     agent_type: str | None = None
     description: str | None = None
     error: str | None

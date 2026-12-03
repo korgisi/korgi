@@ -58,6 +58,8 @@ class RunJob(BaseModel):
     model_id: str | None = None
     # Optional Korgi bot id when starting a new bot chat.
     bot_id: str | None = None
+    # Target bot override for a queued bot-to-bot handoff turn (`hand_off_to_bot`).
+    target_bot_id: str | None = None
     timezone: str | None = None
     # The client's view of the chat; either it or the chat row marking the
     # chat incognito is enough.
@@ -69,6 +71,17 @@ class RunJob(BaseModel):
     # (attachments were already claimed and processed when it was queued).
     from_queue: bool = False
     prompt: str | None = None
+
+
+@dataclass(frozen=True)
+class BotHandoffEnqueueResult:
+    """Outcome of queueing a visible `hand_off_to_bot` turn on `RunEngine`."""
+
+    success: bool
+    queued_message_id: str | None = None
+    created: bool = False
+    error_code: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)

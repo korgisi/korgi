@@ -26,6 +26,7 @@ STOP_ERROR = "error"
 TRIGGER_USER = "user"
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_SUBAGENT = "subagent"
+TRIGGER_BOT_CONSULT = "bot_consult"
 
 
 @dataclass(frozen=True)

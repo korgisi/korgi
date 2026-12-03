@@ -156,6 +156,7 @@ def build_queued_message(
     model_id: str | None = None,
     timezone: str | None = None,
     is_incognito: bool = False,
+    target_bot_id: str | None = None,
 ) -> QueuedMessageRecord:
     """Build a queued `message` row tied to `run_id` so it survives restarts."""
     ui_parts = [part for part in parts or [] if isinstance(part, dict)]
@@ -184,6 +185,7 @@ def build_queued_message(
         mode=mode,
         content=dump_model_message(request),
         file_keys=user_file_keys(ui_parts),
+        target_bot_id=target_bot_id,
     )
 
 

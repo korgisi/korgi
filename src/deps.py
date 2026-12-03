@@ -58,3 +58,15 @@ class RunDeps:
     subagent_runner: Callable[..., Awaitable[Any]] | None = None
     """Optional override for executing a child sub-agent (used by deterministic
     scenarios and unit tests to inject scripted models)."""
+    bot_call_chain: tuple[str, ...] = ()
+    """Bot ids already active in the current `ask_bot` call stack, used to
+    reject self-calls, cycles (A -> B -> A), and excessive nesting depth."""
+    stream_event_queue: asyncio.Queue[str | None] | None = None
+    """Top-level SSE event queue so nested `ask_bot` calls still stream live
+    `data-bot-call` cards without leaking child text/tool events."""
+    bot_consult_runner: Callable[..., Awaitable[Any]] | None = None
+    """Optional override for executing `ask_bot` consultations (used by
+    deterministic scenarios and unit tests to inject scripted models)."""
+    enqueue_bot_handoff: Callable[..., Awaitable[Any]] | None = None
+    """Callback wired by `RunEngine` (or scenario harness) to enqueue a visible
+    `hand_off_to_bot` turn onto the chat's queue and schedule draining."""

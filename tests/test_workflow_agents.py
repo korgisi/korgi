@@ -80,6 +80,9 @@ class TestWorkflowAgents(unittest.TestCase):
                 "task",
                 "todo_write",
                 "todo_read",
+                "list_bots",
+                "ask_bot",
+                "hand_off_to_bot",
             },
         )
         self.assertEqual(chat_kwargs["output_type"], [str, DeferredToolRequests])

@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -87,8 +88,48 @@ def user_parts_from_content(content: Mapping[str, Any] | None) -> list[dict[str,
     return parts
 
 
-def rows_to_model_messages(rows: Sequence[Any]) -> list[ModelMessage]:
-    """Rebuild pydantic-ai history from message rows (chat order)."""
+def attribute_bot_response(
+    message: ModelMessage, bot_name: str
+) -> ModelMessage:
+    """Prefix the first non-empty text part of a peer bot's `ModelResponse`
+    with `[Bot: <Name>]: ` so the current speaker distinguishes peer turns
+    from its own."""
+    if not isinstance(message, ModelResponse):
+        return message
+    cleaned_name = bot_name.strip()
+    if not cleaned_name:
+        return message
+    prefix = f"[Bot: {cleaned_name}]: "
+    prefixed = False
+    new_parts: list[Any] = []
+    for part in message.parts:
+        if not prefixed and isinstance(part, TextPart) and part.content:
+            content = (
+                part.content
+                if part.content.startswith(prefix)
+                else f"{prefix}{part.content}"
+            )
+            new_parts.append(replace(part, content=content))
+            prefixed = True
+        else:
+            new_parts.append(part)
+    if not prefixed:
+        return message
+    return replace(message, parts=new_parts)
+
+
+def rows_to_model_messages(
+    rows: Sequence[Any],
+    *,
+    speaker_bot_id: str | None = None,
+    attribute_other_bots: bool = False,
+) -> list[ModelMessage]:
+    """Rebuild pydantic-ai history from message rows (chat order).
+
+    When `attribute_other_bots=True`, assistant `ModelResponse` rows whose
+    loaded `row.run.bot_id` belongs to a different bot than `speaker_bot_id`
+    are prefixed with `[Bot: <Name>]: ` so each speaker tells peer turns apart.
+    """
     history: list[ModelMessage] = []
     for row in rows:
         if not row.content:
@@ -96,6 +137,14 @@ def rows_to_model_messages(rows: Sequence[Any]) -> list[ModelMessage]:
         message = load_model_message(row.content)
         if not message.parts:
             continue
+        if attribute_other_bots and isinstance(message, ModelResponse):
+            run = getattr(row, "run", None)
+            row_bot_id = getattr(run, "bot_id", None) if run is not None else None
+            if row_bot_id is not None and row_bot_id != speaker_bot_id:
+                bot = getattr(run, "bot", None)
+                row_bot_name = getattr(bot, "name", None) if bot is not None else None
+                if isinstance(row_bot_name, str) and row_bot_name.strip():
+                    message = attribute_bot_response(message, row_bot_name)
         history.append(message)
     return history
 

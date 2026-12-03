@@ -12,10 +12,17 @@ from typing import Any
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
 
-from src.domain.chat_run.models import TRIGGER_SUBAGENT, RunStart
+from src.domain.chat_run.models import (
+    TRIGGER_BOT_CONSULT,
+    TRIGGER_SUBAGENT,
+    RunStart,
+)
 from src.domain.chat_run.repository import ChatRunRepository
-from src.tools.task import SubagentType
-from src.workflow.events import collect_response_text, emit_subagent_status
+from src.workflow.events import (
+    collect_response_text,
+    emit_bot_call,
+    emit_subagent_status,
+)
 from src.workflow.run_record import run_cost_usd
 from src.workflow.step_decision import (
     DOOM_LOOP_NOTICE,
@@ -146,7 +153,7 @@ def schedule_child_finalization_recovery(
 
 class ChildRunLifecycle:
     """Manages DB persistence, active state, SSE status events, and observer
-    reporting for a single child sub-agent run."""
+    reporting for a single child run (`task` sub-agent or `ask_bot` consult)."""
 
     def __init__(
         self,
@@ -155,7 +162,7 @@ class ChildRunLifecycle:
         parent_run_id: str | None,
         thread_id: str,
         user_id: str | None,
-        agent_type: SubagentType,
+        agent_type: str | None,
         description: str,
         model_name: str,
         started_at: datetime,
@@ -163,6 +170,11 @@ class ChildRunLifecycle:
         event_queue: asyncio.Queue[str | None] | None,
         usage: list[dict[str, Any]],
         on_child_finished: Callable[[ChildRunReport], None] | None = None,
+        bot_id: str | None = None,
+        bot_name: str | None = None,
+        bot_avatar: str | None = None,
+        prompt: str | None = None,
+        trigger: str = TRIGGER_SUBAGENT,
     ) -> None:
         self.child_run_id = child_run_id
         self.parent_run_id = parent_run_id
@@ -176,6 +188,11 @@ class ChildRunLifecycle:
         self.event_queue = event_queue
         self.usage = usage
         self.on_child_finished = on_child_finished
+        self.bot_id = bot_id
+        self.bot_name = bot_name
+        self.bot_avatar = bot_avatar
+        self.prompt = prompt
+        self.trigger = trigger
         self.started_in_db = False
         self.recovery_scheduled = False
 
@@ -189,12 +206,13 @@ class ChildRunLifecycle:
                     id=self.child_run_id,
                     chat_id=self.thread_id,
                     user_id=self.user_id,
+                    bot_id=self.bot_id,
                     parent_run_id=self.parent_run_id,
                     agent_type=self.agent_type,
                     description=self.description,
                     model=self.model_name,
                     started_at=self.started_at,
-                    trigger=TRIGGER_SUBAGENT,
+                    trigger=self.trigger,
                 )
             )
             self.started_in_db = True
@@ -298,19 +316,34 @@ class ChildRunLifecycle:
         status: str,
         stop_reason: str | None = None,
         *,
+        answer: str | None = None,
         bounded: bool = False,
     ) -> None:
         if self.event_queue is None:
             return
-        coro = emit_subagent_status(
-            self.event_queue,
-            run_id=self.child_run_id,
-            parent_run_id=self.parent_run_id,
-            agent_type=self.agent_type,
-            description=self.description,
-            status=status,
-            stop_reason=stop_reason,
-        )
+        if self.trigger == TRIGGER_BOT_CONSULT and self.bot_id is not None:
+            coro = emit_bot_call(
+                self.event_queue,
+                run_id=self.child_run_id,
+                parent_run_id=self.parent_run_id,
+                bot_id=self.bot_id,
+                bot_name=self.bot_name or "",
+                bot_avatar=self.bot_avatar,
+                prompt=self.prompt if self.prompt is not None else self.description,
+                status=status,
+                answer=answer,
+                stop_reason=stop_reason,
+            )
+        else:
+            coro = emit_subagent_status(
+                self.event_queue,
+                run_id=self.child_run_id,
+                parent_run_id=self.parent_run_id,
+                agent_type=self.agent_type or "",
+                description=self.description,
+                status=status,
+                stop_reason=stop_reason,
+            )
         if bounded:
             with contextlib.suppress(TimeoutError, Exception):
                 await asyncio.wait_for(coro, timeout=_CANCEL_EMIT_TIMEOUT_SECONDS)
@@ -325,6 +358,7 @@ class ChildRunLifecycle:
         messages: Sequence[ModelMessage] = (),
         questions: Sequence[dict[str, Any]] = (),
         error: str | None = None,
+        answer: str | None = None,
     ) -> None:
         if self.on_child_finished is None:
             return
@@ -340,5 +374,10 @@ class ChildRunLifecycle:
                 usage=tuple(self.usage),
                 questions=tuple(questions),
                 error=error,
+                trigger=self.trigger,
+                bot_id=self.bot_id,
+                bot_name=self.bot_name,
+                model_name=self.model_name,
+                answer=answer,
             )
         )
