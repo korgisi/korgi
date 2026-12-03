@@ -222,12 +222,6 @@ class GoalsService:
                 ApiErrorCode.CONFLICT,
                 f"Cannot resume a goal in status '{goal.status}'",
             )
-        prior_pause_reason = goal.pause_reason
-        prior_last_error = goal.last_error
-        prior_max_cost = goal.max_cost_usd
-        prior_max_steps = goal.max_steps
-        prior_max_duration = goal.max_duration_seconds
-        prior_stagnant = goal.stagnant_runs
 
         req = body or ResumeGoalRequest()
         caps = await self._settings_service.resolve_goal_caps(user_id)
@@ -248,7 +242,7 @@ class GoalsService:
             + (req.add_duration_seconds or 0)
         )
         try:
-            updated = await GoalRepository.resume_paused(
+            resumed = await GoalRepository.resume_paused(
                 goal_id,
                 user_id,
                 add_cost_usd=add_cost,
@@ -260,11 +254,12 @@ class GoalsService:
                 ApiErrorCode.CONFLICT,
                 "Another active goal already owns this chat",
             ) from exc
-        if updated is None:
+        if resumed is None:
             raise ApiError(
                 ApiErrorCode.CONFLICT,
                 "Goal is no longer paused",
             )
+        updated, rollback_snapshot = resumed
         try:
             await defer_goal_segment(updated.id)
         except AlreadyEnqueued:
@@ -277,12 +272,7 @@ class GoalsService:
             await GoalRepository.restore_paused(
                 updated.id,
                 user_id,
-                pause_reason=prior_pause_reason,
-                last_error=prior_last_error,
-                max_cost_usd=prior_max_cost,
-                max_steps=prior_max_steps,
-                max_duration_seconds=prior_max_duration,
-                stagnant_runs=prior_stagnant,
+                **rollback_snapshot,  # type: ignore[arg-type]
             )
             raise ApiError(
                 ApiErrorCode.INTERNAL_ERROR,

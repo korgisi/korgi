@@ -1142,6 +1142,20 @@ class RunEngine:
                     "Failed to drain queued messages for chat %s", run.chat_id
                 )
         if (
+            outcome.status == "rejected"
+            and run.goal_id is not None
+            and outcome.reason != "goal_not_active"
+        ):
+            try:
+                if await GoalRepository.delete_unstarted(run.goal_id, job.user_id):
+                    publish_chat_updated(job.user_id, job.chat_id)
+            except Exception:
+                logger.exception(
+                    "Failed to remove unstarted goal %s after rejected run %s",
+                    run.goal_id,
+                    run.id,
+                )
+        if (
             run.goal_id is not None
             and not self._interrupt_event.is_set()
             and status == RUN_COMPLETED

@@ -35,6 +35,7 @@ from src.domain.chat_run.models import (
     RUN_WAITING_INPUT,
     STOP_DOOM_LOOP,
     STOP_ERROR,
+    STOP_USER_ABORT,
 )
 from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.goal.models import (
@@ -243,7 +244,9 @@ async def _settle_unsettled_latest_run(goal: Goal, *, incognito: bool) -> Goal |
         messages=messages,
         incognito=incognito,
         count_stagnation_on_interrupt=True,
-        keep_active_on_abort=True,
+        keep_active_on_abort=(
+            latest.status == RUN_ABORTED and latest.stop_reason != STOP_USER_ABORT
+        ),
     )
     return updated
 

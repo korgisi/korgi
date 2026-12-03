@@ -13,7 +13,6 @@ from src.api.schemas.runs import (
     SendMessageRequest,
 )
 from src.api.services.goals import GoalsService
-from src.background.queueing import try_defer_goal_segment
 from src.core.messages import AttachmentNotAllowed
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
@@ -87,6 +86,19 @@ class RunsService:
                 )
             if await MessageRepository.message_exists(message.id):
                 return RunStream(finished_frames())
+            active_other = self._engine.active_for_chat(chat_id)
+            if active_other is not None:
+                if active_other.user_id != user_id:
+                    raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "Another run is already active in this chat; wait for it to finish before starting a goal",
+                )
+            if await ChatRunRepository.get_waiting_for_chat(chat_id, user_id) is not None:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "A run in this chat is waiting for input; answer it before starting a goal",
+                )
             if self._settings is None:
                 raise ApiError(
                     ApiErrorCode.INTERNAL_ERROR, "Server settings unavailable"
@@ -122,16 +134,24 @@ class RunsService:
                 )
             )
         except AttachmentNotAllowed as exc:
+            if goal_id is not None:
+                await GoalRepository.delete_unstarted(goal_id, user_id)
             raise ApiError(
                 ApiErrorCode.BAD_REQUEST, ATTACHMENT_NOT_FOUND_TEXT
             ) from exc
         except AttachmentProcessingFailed as exc:
+            if goal_id is not None:
+                await GoalRepository.delete_unstarted(goal_id, user_id)
             raise ApiError(
                 ApiErrorCode.UPSTREAM_ERROR, ATTACHMENT_FAILED_TEXT
             ) from exc
 
         if goal_id is not None and result.kind == "busy":
-            await try_defer_goal_segment(goal_id)
+            await GoalRepository.delete_unstarted(goal_id, user_id)
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                "Another run is already active in this chat; wait for it to finish before starting a goal",
+            )
         if result.kind == "duplicate":
             if goal_id is not None:
                 await GoalRepository.delete_unstarted(goal_id, user_id)

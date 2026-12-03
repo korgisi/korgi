@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import case, delete, select, update
@@ -274,9 +274,14 @@ class GoalRepository:
         add_cost_usd: Decimal = Decimal(0),
         add_steps: int = 0,
         add_duration_seconds: int = 0,
-    ) -> Goal | None:
+    ) -> tuple[Goal, dict[str, object]] | None:
         """Transition a `paused` goal back to `active`, optionally extending
-        its snapshot caps and resetting stagnation counters."""
+        its snapshot caps and resetting stagnation counters.
+
+        Returns `(updated_goal, rollback_snapshot)` captured atomically under
+        the row lock, including `expected_updated_at` so `restore_paused` can
+        never overwrite a later lifecycle transition.
+        """
         try:
             async with session_scope() as session:
                 row = await session.scalar(
@@ -290,10 +295,27 @@ class GoalRepository:
                 )
                 if row is None:
                     return None
+                now = datetime.now(UTC).replace(tzinfo=None)
+                prev_updated = row.updated_at
+                next_updated = (
+                    max(now, prev_updated + timedelta(microseconds=1))
+                    if prev_updated is not None
+                    else now
+                )
+                snapshot: dict[str, object] = {
+                    "pause_reason": row.pause_reason,
+                    "last_error": row.last_error,
+                    "max_cost_usd": row.max_cost_usd,
+                    "max_steps": row.max_steps,
+                    "max_duration_seconds": row.max_duration_seconds,
+                    "stagnant_runs": row.stagnant_runs,
+                    "expected_updated_at": next_updated,
+                }
                 row.status = GOAL_ACTIVE
                 row.pause_reason = None
                 row.last_error = None
                 row.stagnant_runs = 0
+                row.updated_at = next_updated
                 if add_cost_usd > 0:
                     row.max_cost_usd = row.max_cost_usd + add_cost_usd
                 if add_steps > 0:
@@ -304,7 +326,7 @@ class GoalRepository:
                     )
                 await session.flush()
                 await session.refresh(row)
-                return row
+                return row, snapshot
         except IntegrityError as exc:
             raise GoalChatBusyError(
                 "Another active goal already owns this chat"
@@ -321,9 +343,11 @@ class GoalRepository:
         max_steps: int,
         max_duration_seconds: int,
         stagnant_runs: int,
+        expected_updated_at: datetime,
     ) -> Goal | None:
         """Roll back an `active` goal back to its prior `paused` snapshot if
-        scheduling its resumed segment failed."""
+        scheduling its resumed segment failed. Guards on `expected_updated_at`
+        so a concurrent pause/cancel/re-resume is never overwritten."""
         async with session_scope() as session:
             return await session.scalar(
                 update(Goal)
@@ -331,6 +355,7 @@ class GoalRepository:
                     Goal.id == goal_id,
                     Goal.user_id == user_id,
                     Goal.status == GOAL_ACTIVE,
+                    Goal.updated_at == expected_updated_at,
                 )
                 .values(
                     status=GOAL_PAUSED,

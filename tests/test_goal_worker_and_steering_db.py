@@ -406,6 +406,53 @@ class TestGoalSteeringAndWorkerDb(SharedDbTestCase):
             )
         self.assertEqual(len(notifs), 1)
 
+    async def test_recovery_preserves_user_stop_pause_on_unsettled_abort(
+        self,
+    ) -> None:
+        from sqlalchemy import update
+
+        from src.db.models import ChatRun
+        from src.domain.chat_run.models import RUN_ABORTED, STOP_USER_ABORT
+        from src.domain.goal.models import GOAL_PAUSE_USER
+
+        run_engine = RunEngine()
+        self.addAsyncCleanup(run_engine.shutdown)
+
+        goal = await GoalRepository.create(
+            goal_id="g-user-abort-rec",
+            user_id="u1",
+            chat_id="c1",
+            bot_id=None,
+            objective="Stoppable goal",
+            caps=GoalCaps(
+                max_cost_usd=Decimal("5.00"),
+                max_steps=20,
+                max_duration_seconds=3600,
+            ),
+        )
+        await ChatRunRepository.start(
+            RunStart(
+                id="r-user-abort-1",
+                chat_id="c1",
+                user_id="u1",
+                goal_id=goal.id,
+                trigger=TRIGGER_GOAL,
+            )
+        )
+        async with self.Session.begin() as session:
+            await session.execute(
+                update(ChatRun)
+                .where(ChatRun.id == "r-user-abort-1")
+                .values(status=RUN_ABORTED, stop_reason=STOP_USER_ABORT)
+            )
+
+        outcome = await run_goal_segment(goal.id, run_engine)
+        self.assertEqual(outcome["status"], GOAL_PAUSED)
+        refreshed = await GoalRepository.get(goal.id)
+        assert refreshed is not None
+        self.assertEqual(refreshed.status, GOAL_PAUSED)
+        self.assertEqual(refreshed.pause_reason, GOAL_PAUSE_USER)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -274,6 +274,72 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         self.assertEqual(dup_goal.status_code, 409)
         self.assertEqual((await self.client.get(f"{V1}/goals")).json(), [])
 
+    async def test_restore_paused_ignores_stale_rollback_after_newer_resume(
+        self,
+    ) -> None:
+        from src.domain.goal.repository import GoalRepository
+
+        async with self.Session.begin() as session:
+            session.add(
+                Goal(
+                    id="g-stale-rb",
+                    user_id="u1",
+                    chat_id="c1",
+                    objective="Race check",
+                    status="paused",
+                    pause_reason="budget_reached",
+                    max_cost_usd=Decimal("1.00"),
+                    max_steps=10,
+                    max_duration_seconds=600,
+                )
+            )
+        first = await GoalRepository.resume_paused(
+            "g-stale-rb", "u1", add_steps=5
+        )
+        assert first is not None
+        _, first_snapshot = first
+
+        # Simulate pause + second resume with newer extension
+        await GoalRepository.mark_paused(
+            "g-stale-rb", reason="user_paused", user_id="u1"
+        )
+        second = await GoalRepository.resume_paused(
+            "g-stale-rb", "u1", add_steps=50
+        )
+        assert second is not None
+
+        # Stale rollback from first resume must NOT overwrite the second resume
+        rolled = await GoalRepository.restore_paused(
+            "g-stale-rb", "u1", **first_snapshot  # type: ignore[arg-type]
+        )
+        self.assertIsNone(rolled)
+        current = await GoalRepository.get("g-stale-rb")
+        assert current is not None
+        self.assertEqual(current.status, "active")
+        self.assertEqual(current.max_steps, 65)
+
+    async def test_rejected_goal_message_removes_unstarted_goal(self) -> None:
+        resp = await self.client.post(
+            f"{V1}/chats/c1/messages",
+            json={
+                "message": {
+                    "id": "m-bad-attach",
+                    "parts": [
+                        {"type": "text", "text": "Analyze missing upload"},
+                        {
+                            "type": "file",
+                            "url": "uploads/nonexistent-key",
+                            "mediaType": "text/plain",
+                        },
+                    ],
+                },
+                "goal": True,
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        # Unstarted goal must be deleted once admission rejects the attachment
+        self.assertEqual((await self.client.get(f"{V1}/goals")).json(), [])
+
     async def test_send_message_with_goal_true_streams_and_sets_header(self) -> None:
         with (
             patch("src.runs.admission.defer_chat_title", AsyncMock()),
