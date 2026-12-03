@@ -20,6 +20,7 @@ from src.db.models import (
     ChatRun,
     DeviceToken,
     File,
+    Goal,
     Message,
     Notification,
     RunRequest,
@@ -34,6 +35,7 @@ EXPECTED_TABLES = {
     "session",
     "bot",
     "chat",
+    "goal",
     "message",
     "chat_run",
     "run_request",
@@ -258,6 +260,79 @@ class TestSchema(MigratedDbTestCase):
                 ]
             )
 
+    async def test_one_active_goal_per_chat(self):
+        await self._user()
+        async with self.Session() as session, session.begin():
+            session.add_all(
+                [
+                    Chat(id="c1", user_id="u1", title="A"),
+                    Chat(id="c2", user_id="u1", title="B"),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    Goal(
+                        id="g-done",
+                        user_id="u1",
+                        chat_id="c1",
+                        objective="Done",
+                        status="completed",
+                        max_cost_usd=Decimal("5.00"),
+                        max_steps=200,
+                        max_duration_seconds=3600,
+                    ),
+                    Goal(
+                        id="g-paused",
+                        user_id="u1",
+                        chat_id="c1",
+                        objective="Paused",
+                        status="paused",
+                        pause_reason="user_paused",
+                        max_cost_usd=Decimal("5.00"),
+                        max_steps=200,
+                        max_duration_seconds=3600,
+                    ),
+                    Goal(
+                        id="g-active",
+                        user_id="u1",
+                        chat_id="c1",
+                        objective="Active",
+                        status="active",
+                        max_cost_usd=Decimal("5.00"),
+                        max_steps=200,
+                        max_duration_seconds=3600,
+                    ),
+                    Goal(
+                        id="g-other",
+                        user_id="u1",
+                        chat_id="c2",
+                        objective="Other",
+                        status="active",
+                        max_cost_usd=Decimal("5.00"),
+                        max_steps=200,
+                        max_duration_seconds=3600,
+                    ),
+                ]
+            )
+
+        for status in ("active", "waiting_input"):
+            with self.subTest(status=status):
+                with self.assertRaises(IntegrityError):
+                    async with self.Session() as session, session.begin():
+                        session.add(
+                            Goal(
+                                id=f"g-dup-{status}",
+                                user_id="u1",
+                                chat_id="c1",
+                                objective="Dup",
+                                status=status,
+                                max_cost_usd=Decimal("5.00"),
+                                max_steps=200,
+                                max_duration_seconds=3600,
+                            )
+                        )
+
     async def test_status_values_are_constrained(self):
         with self.assertRaises(IntegrityError):
             async with self.Session() as session, session.begin():
@@ -283,8 +358,22 @@ class TestSchema(MigratedDbTestCase):
             self.assertEqual(len(list(rows)), 2)
 
     async def test_downgrade_base_and_upgrade_head(self):
+        await self._user()
+        async with self.Session() as session, session.begin():
+            session.add(Chat(id="c-goal-down", user_id="u1", title="Goal"))
+            await session.flush()
+            session.add(
+                ChatRun(
+                    id="r-goal-down",
+                    chat_id="c-goal-down",
+                    user_id="u1",
+                    trigger="goal",
+                    status="completed",
+                )
+            )
         cfg = alembic_config(self.url)
         try:
+            await asyncio.to_thread(command.downgrade, cfg, "b8e3a927da0e")
             await asyncio.to_thread(command.downgrade, cfg, "base")
             async with self.engine.connect() as conn:
                 tables = await conn.run_sync(

@@ -255,6 +255,39 @@ Rules:
 """
 
 
+_GOAL_VERIFIER_ROLE = """\
+## Role: Goal Completion Verifier
+
+You verify whether an autonomous assistant has genuinely completed a user's
+goal objective before the goal is marked finished.
+
+Rules:
+- Compare every requirement in the Objective against the Recorded evidence
+  (todos, tool outputs, results) and the Proposed completion summary.
+- Return `verified: true` with `missing: []` ONLY when the evidence actually
+  supports that every requested deliverable/requirement is done.
+- If anything requested in the objective is missing, unverified, failed, or
+  only promised rather than executed, return `verified: false` with a concise,
+  actionable list of specific `missing` items.
+- Be strict about concrete requirements, but do not invent extra requirements
+  that were not asked for in the objective.\
+"""
+
+GOAL_CONTINUE_NUDGE = (
+    "You are working in autonomous Goal Mode and have not completed the goal yet. "
+    "Do not stop with a plain-text status update: continue executing the next step "
+    "with your tools, call `question` if you are genuinely blocked on user input, "
+    "or call `goal_complete(summary)` once the objective and all todos are verified complete."
+)
+
+GOAL_SEGMENT_CONTINUE_PROMPT = (
+    "Continue working autonomously toward the active goal objective. "
+    "Review the conversation history and call `todo_read` if needed, execute the "
+    "next required steps, call `question` if blocked on user input, or call "
+    "`goal_complete(summary)` once everything is verified complete."
+)
+
+
 def _join(*parts: str) -> str:
     return "\n\n".join(p for p in parts if p)
 
@@ -314,3 +347,5 @@ COMPACTION = _join(
 ERROR_EXPLANATION = _join(_ERROR_EXPLANATION_ROLE, LANGUAGE_RULES)
 
 CHAT_TITLE = _CHAT_TITLE_ROLE
+
+GOAL_VERIFIER = _GOAL_VERIFIER_ROLE

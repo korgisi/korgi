@@ -20,6 +20,19 @@ DEFAULT_CHILD_MAX_COST_USD = Decimal("0.50")
 DEFAULT_CHILD_TIMEOUT_SECONDS = 120.0
 DEFAULT_CHILD_MAX_TOOL_FAILURES = 3
 
+DEFAULT_GOAL_MAX_COST_USD = Decimal("5.00")
+DEFAULT_GOAL_MAX_STEPS = 200
+DEFAULT_GOAL_MAX_DURATION_SECONDS = 3600
+
+
+@dataclass(frozen=True)
+class GoalLimits:
+    """Cumulative caps for an autonomous multi-segment goal."""
+
+    max_cost_usd: Decimal = DEFAULT_GOAL_MAX_COST_USD
+    max_steps: int = DEFAULT_GOAL_MAX_STEPS
+    max_duration_seconds: int = DEFAULT_GOAL_MAX_DURATION_SECONDS
+
 
 @dataclass(frozen=True)
 class RunLimits:
@@ -40,6 +53,7 @@ _default_child_limits = RunLimits(
     timeout_seconds=DEFAULT_CHILD_TIMEOUT_SECONDS,
     max_tool_failures=DEFAULT_CHILD_MAX_TOOL_FAILURES,
 )
+_default_goal_limits = GoalLimits()
 
 
 def configure_run_limits(limits: RunLimits) -> None:
@@ -58,3 +72,12 @@ def configure_child_run_limits(limits: RunLimits) -> None:
 
 def default_child_run_limits() -> RunLimits:
     return _default_child_limits
+
+
+def configure_goal_limits(limits: GoalLimits) -> None:
+    global _default_goal_limits
+    _default_goal_limits = limits
+
+
+def default_goal_limits() -> GoalLimits:
+    return _default_goal_limits

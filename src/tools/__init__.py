@@ -2,6 +2,7 @@ from src.tools.bots import ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.goal_complete import goal_complete
 from src.tools.memory import memory
 from src.tools.question import question
 from src.tools.retrieve_attachment import retrieve_attachment
@@ -25,4 +26,5 @@ CHAT_TOOLS = [
     list_bots,
     ask_bot,
     hand_off_to_bot,
+    goal_complete,
 ]

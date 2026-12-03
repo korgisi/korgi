@@ -45,6 +45,13 @@ class SendMessageRequest(ApiModel):
             "as the next run once the current one finishes."
         ),
     )
+    goal: bool = Field(
+        default=False,
+        description=(
+            "When true, starts a checkpointed autonomous goal using the user's "
+            "configured Settings caps and streams its first segment."
+        ),
+    )
 
 
 class PendingRunRequest(ApiModel):
@@ -90,7 +97,7 @@ class ChildRunSummary(ApiModel):
 
     id: str
     parent_run_id: str
-    trigger: Literal["user", "scheduled", "subagent", "bot_consult"] | None = None
+    trigger: Literal["user", "scheduled", "subagent", "bot_consult", "goal"] | None = None
     bot_id: str | None = None
     bot_name: str | None = None
     bot_avatar: str | None = None
@@ -126,11 +133,12 @@ class RunDetail(ApiModel):
     bot_id: str | None = None
     bot_name: str | None = None
     bot_avatar: str | None = None
+    goal_id: str | None = None
     status: Literal[
         "running", "waiting_input", "completed", "aborted", "failed", "interrupted"
     ]
     stop_reason: str | None
-    trigger: Literal["user", "scheduled", "subagent", "bot_consult"]
+    trigger: Literal["user", "scheduled", "subagent", "bot_consult", "goal"]
     agent_type: str | None = None
     description: str | None = None
     error: str | None

@@ -83,6 +83,7 @@ class TestWorkflowAgents(unittest.TestCase):
                 "list_bots",
                 "ask_bot",
                 "hand_off_to_bot",
+                "goal_complete",
             },
         )
         self.assertEqual(chat_kwargs["output_type"], [str, DeferredToolRequests])
@@ -117,6 +118,7 @@ class TestWorkflowAgents(unittest.TestCase):
                     "search_chats",
                     "todo_write",
                     "todo_read",
+                    "goal_complete",
                 }
             ),
         )
@@ -132,16 +134,23 @@ class TestWorkflowAgents(unittest.TestCase):
                 "todo_write",
                 "todo_read",
                 "question",
+                "goal_complete",
             )
         ]
         incognito_ctx = SimpleNamespace(deps=RunDeps(thread_id="c1", incognito=True))
         normal_ctx = SimpleNamespace(deps=RunDeps(thread_id="c1", incognito=False))
+        goal_ctx = SimpleNamespace(
+            deps=RunDeps(thread_id="c1", incognito=False, goal_id="g1")
+        )
 
         visible_incognito = asyncio.run(
             agents.hide_incognito_tools(incognito_ctx, tool_defs)  # type: ignore[arg-type]
         )
         visible_normal = asyncio.run(
             agents.hide_incognito_tools(normal_ctx, tool_defs)  # type: ignore[arg-type]
+        )
+        visible_goal = asyncio.run(
+            agents.hide_incognito_tools(goal_ctx, tool_defs)  # type: ignore[arg-type]
         )
 
         self.assertEqual(
@@ -160,3 +169,4 @@ class TestWorkflowAgents(unittest.TestCase):
                 "question",
             ],
         )
+        self.assertIn("goal_complete", [tool.name for tool in visible_goal])

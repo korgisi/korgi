@@ -9,6 +9,7 @@ from src.api.routers import (
     devices,
     events,
     files,
+    goals,
     mcp,
     me,
     memory,
@@ -17,6 +18,7 @@ from src.api.routers import (
     persona,
     runs,
     server,
+    settings,
     usage,
 )
 from src.api.schemas.errors import ErrorResponse
@@ -38,8 +40,10 @@ router = APIRouter(
 router.include_router(server.router)
 router.include_router(auth.router)
 router.include_router(me.router)
+router.include_router(settings.router)
 router.include_router(bots.router)
 router.include_router(chats.router)
+router.include_router(goals.router)
 router.include_router(runs.router)
 router.include_router(bookmarks.router)
 router.include_router(files.router)

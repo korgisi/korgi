@@ -1,11 +1,14 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import uuid4
 
 from sqlalchemy import delete, select, text
 
 from src.db.engine import session_scope
 from src.db.models import AuthSession, User
+
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -141,3 +144,46 @@ class UserRepository:
             row.persona = content or None
             row.persona_updated_at = now
             return content, now
+
+    @staticmethod
+    async def get_goal_settings(
+        user_id: str,
+    ) -> tuple[Decimal | None, int | None, int | None]:
+        """Return nullable per-user overrides `(goal_max_cost_usd, goal_max_steps,
+        goal_max_duration_seconds)`."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return None, None, None
+            return (
+                row.goal_max_cost_usd,
+                row.goal_max_steps,
+                row.goal_max_duration_seconds,
+            )
+
+    @staticmethod
+    async def update_goal_settings(
+        user_id: str,
+        *,
+        goal_max_cost_usd: Decimal | None | object = _UNSET,
+        goal_max_steps: int | None | object = _UNSET,
+        goal_max_duration_seconds: int | None | object = _UNSET,
+    ) -> tuple[Decimal | None, int | None, int | None] | None:
+        """Update nullable per-user goal cap overrides; omitted fields stay
+        unchanged and `None` clears the override back to the server default."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return None
+            if goal_max_cost_usd is not _UNSET:
+                row.goal_max_cost_usd = goal_max_cost_usd  # type: ignore[assignment]
+            if goal_max_steps is not _UNSET:
+                row.goal_max_steps = goal_max_steps  # type: ignore[assignment]
+            if goal_max_duration_seconds is not _UNSET:
+                row.goal_max_duration_seconds = goal_max_duration_seconds  # type: ignore[assignment]
+            await session.flush()
+            return (
+                row.goal_max_cost_usd,
+                row.goal_max_steps,
+                row.goal_max_duration_seconds,
+            )

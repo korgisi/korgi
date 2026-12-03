@@ -24,7 +24,7 @@ from src.domain.scheduled_job.repository import ScheduledJobRepository
 from src.domain.user.repository import UserRepository
 from src.jobs.payloads import ChatTriggerJob
 from src.runs.engine import RunEngine
-from src.runs.models import RunJob, UserMessage
+from src.runs.models import RunJob, ThreadBusy, UserMessage
 from src.workflow.push_notifications import notification_body, push_notification
 
 logger = logging.getLogger(__name__)
@@ -32,14 +32,6 @@ logger = logging.getLogger(__name__)
 # Message ids of a scheduled run; the app reads the same prefixes.
 TRIGGER_PREFIX = "scheduled-trigger"
 ASSISTANT_PREFIX = "scheduled-assistant"
-
-
-class ThreadBusy(Exception):
-    """Another run owns the chat; run this job again later."""
-
-    def __init__(self, active_run_id: str | None) -> None:
-        super().__init__(f"Thread busy (active run {active_run_id})")
-        self.active_run_id = active_run_id
 
 
 class ScheduledRunFailed(Exception):

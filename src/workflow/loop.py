@@ -37,11 +37,14 @@ from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_COMPLETED,
     RUN_WAITING_INPUT,
+    STOP_BUDGET,
     STOP_END_TURN,
     STOP_ERROR,
+    STOP_MAX_STEPS,
     STOP_TIMEOUT,
     STOP_USER_ABORT,
 )
+from src.workflow.prompts import GOAL_CONTINUE_NUDGE
 from src.workflow.compaction import (
     compact_messages,
     context_threshold_tokens,
@@ -90,6 +93,11 @@ from src.workflow.tool_guards import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Cap consecutive plain-text nudges inside a single goal segment so a model
+# that refuses to call tools ends the segment cleanly and triggers stagnation.
+MAX_GOAL_NUDGES_PER_SEGMENT = 3
+_GOAL_SEGMENT_BOUNDARY_STOPS = frozenset({STOP_MAX_STEPS, STOP_TIMEOUT, STOP_BUDGET})
 
 
 async def run_step_loop(
@@ -151,6 +159,10 @@ async def run_step_loop(
                 stop_reason=STOP_USER_ABORT,
                 messages=list(completed_steps),
             )
+        if deps.goal_active and stop_reason in _GOAL_SEGMENT_BOUNDARY_STOPS:
+            if deps.goal_verified:
+                stop_reason = STOP_END_TURN
+            notice = None
         if notice:
             rendered = await emit_text_notice(
                 notice,
@@ -300,6 +312,12 @@ async def run_step_loop(
     if deps.toolsets:
         iter_kwargs["toolsets"] = list(deps.toolsets)
 
+    def on_goal_verified(summary: str) -> None:
+        deps.goal_verified = True
+        deps.goal_completion_summary = summary
+
+    consecutive_goal_nudges = 0
+
     async with agent_factory().iter(
         None if deps.resuming else prompt,
         message_history=initial_history or None,
@@ -324,6 +342,10 @@ async def run_step_loop(
             stream_event_queue=getattr(deps, "stream_event_queue", None),
             bot_consult_runner=getattr(deps, "bot_consult_runner", None),
             enqueue_bot_handoff=getattr(deps, "enqueue_bot_handoff", None),
+            goal_id=getattr(deps, "goal_id", None),
+            goal_objective=getattr(deps, "goal_objective", None),
+            goal_verifier=getattr(deps, "goal_verifier", None),
+            on_goal_verified=on_goal_verified if getattr(deps, "goal_active", False) else None,
         ),
         **iter_kwargs,
     ) as agent_run:
@@ -451,6 +473,22 @@ async def run_step_loop(
                                     )
                                     node = ModelRequestNode(request=steered[-1])
                                     continue
+                                if (
+                                    deps.goal_active
+                                    and not deps.goal_verified
+                                    and consecutive_goal_nudges
+                                    < MAX_GOAL_NUDGES_PER_SEGMENT
+                                ):
+                                    consecutive_goal_nudges += 1
+                                    nudge_request = ModelRequest(
+                                        parts=[
+                                            UserPromptPart(content=GOAL_CONTINUE_NUDGE)
+                                        ]
+                                    )
+                                    completed_steps.append(nudge_request)
+                                    await persist_now()
+                                    node = ModelRequestNode(request=nudge_request)
+                                    continue
                             decision = decide_next_step(
                                 StepState(
                                     steps=steps,
@@ -503,6 +541,7 @@ async def run_step_loop(
                         node = after_validate
                         continue
 
+                    consecutive_goal_nudges = 0
                     hard_stop = check_tool_execution_limits(
                         total_tokens=total_tokens(deps.usage_collector),
                         cost_usd=run_cost_usd(deps.usage_collector),

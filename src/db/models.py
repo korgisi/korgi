@@ -45,7 +45,7 @@ CHAT_RUN_STATUSES = (
 )
 # Statuses of a run that still owns its chat: at most one such run per chat.
 CHAT_RUN_ACTIVE_STATUSES = ("running", "waiting_input")
-CHAT_RUN_TRIGGERS = ("user", "scheduled", "subagent", "bot_consult")
+CHAT_RUN_TRIGGERS = ("user", "scheduled", "subagent", "bot_consult", "goal")
 CHAT_RUN_STOP_REASONS = (
     "end_turn",
     "max_steps",
@@ -55,11 +55,26 @@ CHAT_RUN_STOP_REASONS = (
     "user_abort",
     "error",
 )
+GOAL_STATUSES = (
+    "active",
+    "waiting_input",
+    "paused",
+    "completed",
+    "cancelled",
+    "failed",
+)
+GOAL_ACTIVE_STATUSES = ("active", "waiting_input")
+GOAL_PAUSE_REASONS = ("budget_reached", "stagnant", "user_paused", "error")
 RUN_REQUEST_KINDS = ("question", "permission")
 RUN_REQUEST_STATUSES = ("pending", "answered", "cancelled")
 TODO_STATUSES = ("pending", "in_progress", "completed", "cancelled")
 TODO_PRIORITIES = ("high", "medium", "low")
-NOTIFICATION_KINDS = ("scheduled_follow_up_completed", "scheduled_follow_up_failed")
+NOTIFICATION_KINDS = (
+    "scheduled_follow_up_completed",
+    "scheduled_follow_up_failed",
+    "goal_completed",
+    "goal_paused",
+)
 DEVICE_PLATFORMS = ("ios",)
 PUSH_ENVIRONMENTS = ("sandbox", "production")
 MCP_TRANSPORTS = ("streamable_http",)
@@ -112,6 +127,25 @@ class User(TimestampsMixin, Base):
     # Editable instructions (`SOUL.md`-style) loaded into regular chats.
     persona: Mapped[str | None] = mapped_column(Text)
     persona_updated_at: Mapped[datetime | None] = mapped_column(DateTime())
+    # Nullable default goal cap overrides; null falls back to server Settings defaults.
+    goal_max_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8))
+    goal_max_steps: Mapped[int | None] = mapped_column(Integer)
+    goal_max_duration_seconds: Mapped[int | None] = mapped_column(Integer)
+
+    __table_args__ = (
+        CheckConstraint(
+            "goal_max_cost_usd IS NULL OR goal_max_cost_usd > 0",
+            name="goal_max_cost_usd_check",
+        ),
+        CheckConstraint(
+            "goal_max_steps IS NULL OR goal_max_steps >= 1",
+            name="goal_max_steps_check",
+        ),
+        CheckConstraint(
+            "goal_max_duration_seconds IS NULL OR goal_max_duration_seconds >= 1",
+            name="goal_max_duration_seconds_check",
+        ),
+    )
 
 
 class Bot(TimestampsMixin, Base):
@@ -185,6 +219,7 @@ class Chat(TimestampsMixin, Base):
     messages: Mapped[list["Message"]] = relationship(back_populates="chat")
     runs: Mapped[list["ChatRun"]] = relationship(back_populates="chat")
     todos: Mapped[list["Todo"]] = relationship(back_populates="chat")
+    goals: Mapped[list["Goal"]] = relationship(back_populates="chat")
 
     __table_args__ = (
         Index(
@@ -196,6 +231,79 @@ class Chat(TimestampsMixin, Base):
         Index("chat_is_incognito_updated_at_idx", "is_incognito", "updated_at"),
         Index("chat_user_id_bot_id_idx", "user_id", "bot_id"),
         Index("chat_model_id_idx", "model_id"),
+    )
+
+
+class Goal(TimestampsMixin, Base):
+    """A checkpointed multi-segment autonomous goal running in a chat."""
+
+    __tablename__ = "goal"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="SET NULL")
+    )
+    chat_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat.id", ondelete="CASCADE"), nullable=False
+    )
+    objective: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String, nullable=False, server_default="active"
+    )
+    pause_reason: Mapped[str | None] = mapped_column(String)
+    # Snapshot caps copied from user Settings at start; bumpable on resume.
+    max_cost_usd: Mapped[Decimal] = mapped_column(Numeric(14, 8), nullable=False)
+    max_steps: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Cumulative counters rolled up across completed segments.
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(14, 8), nullable=False, server_default="0"
+    )
+    total_steps: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    runs_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    stagnant_runs: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    elapsed_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    # Last segment `chat_run.id` whose stats were rolled up (prevents double-counting).
+    last_settled_run_id: Mapped[str | None] = mapped_column(Text)
+    summary: Mapped[str | None] = mapped_column(Text)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(), nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+    chat: Mapped[Chat] = relationship(back_populates="goals")
+    bot: Mapped[Bot | None] = relationship()
+    runs: Mapped[list["ChatRun"]] = relationship(back_populates="goal")
+
+    __table_args__ = (
+        CheckConstraint(_in_list("status", GOAL_STATUSES), name="status_check"),
+        CheckConstraint(
+            "pause_reason IS NULL OR " + _in_list("pause_reason", GOAL_PAUSE_REASONS),
+            name="pause_reason_check",
+        ),
+        CheckConstraint("max_cost_usd > 0", name="max_cost_usd_check"),
+        CheckConstraint("max_steps >= 1", name="max_steps_check"),
+        CheckConstraint(
+            "max_duration_seconds >= 1", name="max_duration_seconds_check"
+        ),
+        Index("goal_user_id_status_idx", "user_id", "status"),
+        Index("goal_chat_id_idx", "chat_id"),
+        Index("goal_bot_id_idx", "bot_id"),
+        Index(
+            "goal_one_active_per_chat_idx",
+            "chat_id",
+            unique=True,
+            postgresql_where=text(_in_list("status", GOAL_ACTIVE_STATUSES)),
+        ),
     )
 
 
@@ -220,6 +328,9 @@ class ChatRun(TimestampsMixin, Base):
     )
     bot_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("bot.id", ondelete="SET NULL")
+    )
+    goal_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("goal.id", ondelete="SET NULL")
     )
     status: Mapped[str] = mapped_column(
         String, nullable=False, server_default="running"
@@ -264,6 +375,7 @@ class ChatRun(TimestampsMixin, Base):
 
     chat: Mapped[Chat | None] = relationship(back_populates="runs")
     bot: Mapped[Bot | None] = relationship()
+    goal: Mapped[Goal | None] = relationship(back_populates="runs")
     messages: Mapped[list["Message"]] = relationship(back_populates="run")
     requests_made: Mapped[list["RunRequest"]] = relationship(back_populates="run")
 
@@ -277,6 +389,7 @@ class ChatRun(TimestampsMixin, Base):
         Index("chat_run_chat_id_idx", "chat_id"),
         Index("chat_run_user_id_idx", "user_id"),
         Index("chat_run_bot_id_idx", "bot_id"),
+        Index("chat_run_goal_id_idx", "goal_id"),
         Index("chat_run_parent_run_id_idx", "parent_run_id"),
         # One top-level run per chat may be running or waiting for the user;
         # child runs (`parent_run_id IS NOT NULL`) execute alongside their parent.

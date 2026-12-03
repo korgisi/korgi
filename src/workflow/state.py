@@ -135,3 +135,15 @@ class WorkflowDeps:
     """Per-run pydantic-ai toolsets (e.g. enabled user-configured MCP servers)."""
     faults: FaultInjector = NO_FAULTS
     """Called at named loop boundaries; production leaves the no-op default."""
+    goal_id: str | None = None
+    """Active goal id when running inside a Goal Mode segment."""
+    goal_objective: str | None = None
+    """Objective of the active goal."""
+    goal_active: bool = False
+    """True while running inside an autonomous Goal Mode segment."""
+    goal_verified: bool = False
+    """Set to True once `goal_complete` passes both todo and verifier gates."""
+    goal_completion_summary: str | None = None
+    """Verified summary passed to `goal_complete`."""
+    goal_verifier: Callable[..., Awaitable[Any]] | None = None
+    """Optional override for `goal_complete` verification (tests/scenarios)."""

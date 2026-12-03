@@ -1,0 +1,28 @@
+id: goal-premature-stop-nudged
+version: 1
+description: Premature plain-text reply in Goal Mode is nudged back into tool execution until goal_complete passes.
+tags: [critical, goals]
+prompt: Compute 6 * 7 and verify the result.
+goal_objective: Compute 6 * 7 and verify the result.
+goal_verifier_results:
+  - verified: true
+    missing: []
+turns:
+  - text: "I will start working on computing 6 * 7."
+  - tool_calls:
+      - name: calculate
+        args: { expression: "6 * 7" }
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "Computed 6 * 7 = 42." }
+  - text: "Done: 6 * 7 = 42."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [calculate, goal_complete]
+  tools_executed: [calculate, goal_complete]
+  goal_verified: true
+  goal_verifier_calls: 1
+  goal_completion_summary: "Computed 6 * 7 = 42."
+  final_text_contains: "42"

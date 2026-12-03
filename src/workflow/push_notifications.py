@@ -39,6 +39,8 @@ REPLY_READY_TITLE = "Your reply is ready"
 INPUT_NEEDED_TITLE = "Input needed"
 FOLLOW_UP_COMPLETED_TITLE = "Follow-up ready"
 FOLLOW_UP_FAILED_TITLE = "Follow-up failed"
+GOAL_COMPLETED_TITLE = "Goal completed"
+GOAL_PAUSED_TITLE = "Goal paused"
 
 _markdown = MarkdownIt("commonmark")
 
@@ -105,12 +107,14 @@ async def push_to_user(
 
 
 async def push_notification(row: Notification) -> int:
-    """Push a stored notification (follow-up completed/failed); a tap opens its chat."""
-    fallback = (
-        FOLLOW_UP_FAILED_TITLE
-        if row.kind == "scheduled_follow_up_failed"
-        else FOLLOW_UP_COMPLETED_TITLE
-    )
+    """Push a stored notification (follow-up or goal); a tap opens its chat."""
+    fallback_by_kind = {
+        "scheduled_follow_up_failed": FOLLOW_UP_FAILED_TITLE,
+        "scheduled_follow_up_completed": FOLLOW_UP_COMPLETED_TITLE,
+        "goal_completed": GOAL_COMPLETED_TITLE,
+        "goal_paused": GOAL_PAUSED_TITLE,
+    }
+    fallback = fallback_by_kind.get(row.kind, FOLLOW_UP_COMPLETED_TITLE)
     message = PushMessage(
         fallback_title=fallback,
         content=PushContent(title=row.title, body=row.body),

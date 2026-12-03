@@ -19,11 +19,15 @@ from src.core.run_limits import (
     DEFAULT_CHILD_MAX_TOKENS,
     DEFAULT_CHILD_MAX_TOOL_FAILURES,
     DEFAULT_CHILD_TIMEOUT_SECONDS,
+    DEFAULT_GOAL_MAX_COST_USD,
+    DEFAULT_GOAL_MAX_DURATION_SECONDS,
+    DEFAULT_GOAL_MAX_STEPS,
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MAX_TOOL_FAILURES,
     DEFAULT_TIMEOUT_SECONDS,
+    GoalLimits,
     RunLimits,
 )
 from src.core.secrets import validate_secret_key
@@ -73,6 +77,11 @@ class Settings(BaseSettings):
     )
     child_run_max_tool_failures: int = Field(
         default=DEFAULT_CHILD_MAX_TOOL_FAILURES, ge=1
+    )
+    goal_max_cost_usd: Decimal = Field(default=DEFAULT_GOAL_MAX_COST_USD, gt=0)
+    goal_max_steps: int = Field(default=DEFAULT_GOAL_MAX_STEPS, ge=1)
+    goal_max_duration_seconds: int = Field(
+        default=DEFAULT_GOAL_MAX_DURATION_SECONDS, ge=1
     )
     admin_username: str = Field(min_length=1)
     admin_password: SecretStr | None = None
@@ -278,6 +287,9 @@ class Settings(BaseSettings):
         "child_run_max_cost_usd",
         "child_run_timeout_seconds",
         "child_run_max_tool_failures",
+        "goal_max_cost_usd",
+        "goal_max_steps",
+        "goal_max_duration_seconds",
         mode="before",
     )
     @classmethod
@@ -294,6 +306,9 @@ class Settings(BaseSettings):
                 "child_run_max_cost_usd": DEFAULT_CHILD_MAX_COST_USD,
                 "child_run_timeout_seconds": DEFAULT_CHILD_TIMEOUT_SECONDS,
                 "child_run_max_tool_failures": DEFAULT_CHILD_MAX_TOOL_FAILURES,
+                "goal_max_cost_usd": DEFAULT_GOAL_MAX_COST_USD,
+                "goal_max_steps": DEFAULT_GOAL_MAX_STEPS,
+                "goal_max_duration_seconds": DEFAULT_GOAL_MAX_DURATION_SECONDS,
             }
             return defaults[info.field_name]
         return value.strip() if isinstance(value, str) else value
@@ -316,4 +331,12 @@ class Settings(BaseSettings):
             max_cost_usd=self.child_run_max_cost_usd,
             timeout_seconds=self.child_run_timeout_seconds,
             max_tool_failures=self.child_run_max_tool_failures,
+        )
+
+    @property
+    def goal_limits(self) -> GoalLimits:
+        return GoalLimits(
+            max_cost_usd=self.goal_max_cost_usd,
+            max_steps=self.goal_max_steps,
+            max_duration_seconds=self.goal_max_duration_seconds,
         )

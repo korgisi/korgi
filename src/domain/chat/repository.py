@@ -1,11 +1,12 @@
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import case, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from src.db.engine import session_scope
-from src.db.models import Chat, ChatRun, Notification
+from src.db.models import Chat, ChatRun, Goal, Notification
 from src.domain.chat_run.models import RUN_WAITING_INPUT
+from src.domain.goal.models import GOAL_ACTIVE_STATUSES, GOAL_NON_TERMINAL_STATUSES
 
 # Copies the chat's messages up to and including the branch point's whole
 # agent turn. `grp` numbers the UI messages the same way `starts_ui_message`
@@ -97,10 +98,10 @@ class ChatRepository:
     @staticmethod
     async def list_for_user(
         user_id: str, *, bot_filter: str | None = None
-    ) -> list[tuple[Chat, int, str | None]]:
-        """The user's chats with their unread notification count and any
-        `waiting_input` run id, pinned first, then newest first. Incognito
-        chats are never listed.
+    ) -> list[tuple[Chat, int, str | None, str | None]]:
+        """The user's chats with their unread notification count, any
+        `waiting_input` run id, and any active/waiting/paused goal status,
+        pinned first, then newest first. Incognito chats are never listed.
 
         `bot_filter`:
         - `None`: all chats (regular + bot chats)
@@ -122,6 +123,29 @@ class ChatRepository:
             )
             .subquery()
         )
+        goal_priority = case((Goal.status.in_(GOAL_ACTIVE_STATUSES), 0), else_=1)
+        ranked_goals = (
+            select(
+                Goal.chat_id,
+                Goal.status.label("goal_status"),
+                func.row_number()
+                .over(
+                    partition_by=Goal.chat_id,
+                    order_by=(goal_priority, Goal.updated_at.desc(), Goal.id.desc()),
+                )
+                .label("rn"),
+            )
+            .where(
+                Goal.user_id == user_id,
+                Goal.status.in_(GOAL_NON_TERMINAL_STATUSES),
+            )
+            .subquery()
+        )
+        active_goal = (
+            select(ranked_goals.c.chat_id, ranked_goals.c.goal_status)
+            .where(ranked_goals.c.rn == 1)
+            .subquery()
+        )
         filters = [Chat.user_id == user_id, Chat.is_incognito.is_(False)]
         if bot_filter == "none":
             filters.append(Chat.bot_id.is_(None))
@@ -129,13 +153,22 @@ class ChatRepository:
             filters.append(Chat.bot_id == bot_filter)
         async with session_scope() as session:
             rows = await session.execute(
-                select(Chat, func.coalesce(unread.c.count, 0), waiting.c.run_id)
+                select(
+                    Chat,
+                    func.coalesce(unread.c.count, 0),
+                    waiting.c.run_id,
+                    active_goal.c.goal_status,
+                )
                 .outerjoin(unread, unread.c.chat_id == Chat.id)
                 .outerjoin(waiting, waiting.c.chat_id == Chat.id)
+                .outerjoin(active_goal, active_goal.c.chat_id == Chat.id)
                 .where(*filters)
                 .order_by(Chat.pinned_at.desc().nulls_last(), Chat.updated_at.desc())
             )
-            return [(chat, int(count), waiting_id) for chat, count, waiting_id in rows]
+            return [
+                (chat, int(count), waiting_id, goal_status)
+                for chat, count, waiting_id, goal_status in rows
+            ]
 
     @staticmethod
     async def rename(chat_id: str, user_id: str, title: str) -> Chat | None:

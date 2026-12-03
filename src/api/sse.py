@@ -37,4 +37,6 @@ def run_stream_response(stream: RunStream) -> StreamingResponse:
         headers["x-queued-message-id"] = stream.queued_message_id
     if stream.queue_mode:
         headers["x-queue-mode"] = stream.queue_mode
+    if stream.goal_id:
+        headers["x-goal-id"] = stream.goal_id
     return sse_response(stream.frames, headers)

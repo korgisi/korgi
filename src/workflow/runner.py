@@ -43,12 +43,16 @@ from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 from src.core.observability import record_run_usage, record_span_error
 from src.core.run_limits import RunLimits
 from src.domain.bot.repository import BotRepository
+from src.domain.goal.models import GOAL_ACTIVE
+from src.domain.goal.repository import GoalRepository
+from src.domain.todo.repository import TodoRepository
 from src.mcp.pool import get_mcp_pool
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_FAILED,
     RUN_RUNNING,
     RUN_WAITING_INPUT,
+    STOP_BUDGET,
     STOP_END_TURN,
     STOP_ERROR,
     STOP_USER_ABORT,
@@ -67,12 +71,20 @@ from src.workflow.chat import run_chat_turn
 from src.workflow.context import build_chat_instructions
 from src.workflow.error_utils import stream_error_explanation
 from src.workflow.events import (
+    emit_goal_status,
     emit_permission_request,
     emit_question_request,
     emit_queued_message,
     emit_run_status,
     jsonable_tool_output,
 )
+from src.workflow.goal_progress import (
+    compute_segment_limits,
+    serialize_goal,
+    todo_snapshot,
+)
+from src.workflow.goal_run import settle_goal_segment
+from src.workflow.payloads import extract_generated_files
 from src.workflow.history import (
     dump_model_message,
     load_model_message,
@@ -149,6 +161,7 @@ async def workflow_sse_source(
     bot_id: str | None = None,
     bot_name: str | None = None,
     bot_persona: str | None = None,
+    goal_id: str | None = None,
     timezone: str | None = None,
     chat_model: str | None = None,
     trigger: str = TRIGGER_USER,
@@ -203,6 +216,8 @@ async def workflow_sse_source(
                 chat_model = run_row.model
             if bot_id is None and getattr(run_row, "bot_id", None) is not None:
                 bot_id = run_row.bot_id
+            if goal_id is None and getattr(run_row, "goal_id", None) is not None:
+                goal_id = run_row.goal_id
             trigger = run_row.trigger
             prior_calls = (run_row.usage or {}).get("calls")
             if isinstance(prior_calls, list):
@@ -302,10 +317,37 @@ async def workflow_sse_source(
                 exc_info=True,
             )
 
+    goal_row = await GoalRepository.get(goal_id) if goal_id is not None else None
+    todos_before: tuple[tuple[str, str, str], ...] = ()
+    if goal_row is not None and not incognito:
+        try:
+            todos_before = todo_snapshot(await TodoRepository.list_for_chat(thread_id))
+        except Exception:
+            logger.warning(
+                "Failed to snapshot todos for goal_id=%s run_id=%s",
+                goal_id,
+                run_id,
+                exc_info=True,
+            )
+    effective_limits = limits
+    goal_budget_exhausted = False
+    goal_stopped_before_turn = False
+    if goal_row is not None:
+        if goal_row.status != GOAL_ACTIVE:
+            goal_stopped_before_turn = True
+        else:
+            clamped = compute_segment_limits(goal_row, limits)
+            if clamped is None:
+                goal_budget_exhausted = True
+            else:
+                effective_limits = clamped
+
     context_instructions = build_chat_instructions(
         persona=persona_content,
         memories=user_memories,
         bot_name=bot_name,
+        goal_objective=goal_row.objective if goal_row is not None else None,
+        goal_segment=(goal_row.runs_count or 0) + 1 if goal_row is not None else None,
     )
 
     if not resume:
@@ -322,6 +364,7 @@ async def workflow_sse_source(
                     chat_id=thread_id,
                     user_id=user_id,
                     bot_id=bot_id,
+                    goal_id=goal_id,
                     model=chat_model,
                     started_at=started_at,
                     trigger=trigger,
@@ -511,7 +554,7 @@ async def workflow_sse_source(
             persist_steps=persist_steps,
             persist_compaction=persist_compaction,
             drain_steering=drain_steering,
-            limits=limits,
+            limits=effective_limits,
             persist_child_runs=True,
             bot_call_chain=(bot_id,) if bot_id is not None else (),
             stream_event_queue=queue,
@@ -522,6 +565,9 @@ async def workflow_sse_source(
             tool_metadata=tool_metadata,
             toolsets=list(toolsets) if toolsets is not None else [],
             faults=faults,
+            goal_id=goal_id if goal_row is not None else None,
+            goal_objective=goal_row.objective if goal_row is not None else None,
+            goal_active=goal_row is not None,
         )
 
         async def persist_run() -> tuple[RunRecord, list[Any]] | None:
@@ -604,6 +650,10 @@ async def workflow_sse_source(
                     json.dumps({"type": "start", "messageId": model_msg_id})
                 )
                 await send_run_status(RUN_RUNNING)
+                if goal_row is not None:
+                    await emit_goal_status(
+                        queue, goal=serialize_goal(goal_row), run_id=run_id
+                    )
                 for event_payload in initial_events:
                     await queue.put(event_payload)
 
@@ -629,7 +679,18 @@ async def workflow_sse_source(
                                 deps.tool_metadata = tool_metadata
 
                 should_run_turn = True
-                if resume:
+                if goal_stopped_before_turn:
+                    should_run_turn = False
+                    finish_reason = "aborted"
+                    stop_reason = STOP_USER_ABORT
+                elif goal_budget_exhausted:
+                    should_run_turn = False
+                    new_messages[:] = stored_run_messages or [
+                        ModelRequest(parts=[UserPromptPart(content=prompt)])
+                    ]
+                    finish_reason = "stop"
+                    stop_reason = STOP_BUDGET
+                elif resume:
                     deferred_ids = (
                         {*deferred_tool_results.calls, *deferred_tool_results.approvals}
                         if deferred_tool_results is not None
@@ -712,6 +773,31 @@ async def workflow_sse_source(
                     if stored_requests:
                         await emit_pending_requests(stored_requests)
                     await send_run_status(record.status, record.stop_reason)
+                    if goal_row is not None:
+                        updated_goal, _ = await settle_goal_segment(
+                            goal_row.id,
+                            run_id,
+                            run_status=record.status,
+                            stop_reason=record.stop_reason,
+                            error=record.error,
+                            messages=list(completed_steps),
+                            todos_before=todos_before,
+                            files_after=len(
+                                extract_generated_files(list(tool_calls.values()))
+                            ),
+                            verified_summary=(
+                                deps.goal_completion_summary
+                                if deps.goal_verified
+                                else None
+                            ),
+                            incognito=incognito,
+                        )
+                        if updated_goal is not None:
+                            await emit_goal_status(
+                                queue,
+                                goal=serialize_goal(updated_goal),
+                                run_id=run_id,
+                            )
 
                 stream_finish_reason = (
                     "stop" if finish_reason == "waiting_input" else finish_reason
@@ -732,6 +818,30 @@ async def workflow_sse_source(
                 # The turn finished but could not be stored: the run is marked
                 # failed. Tell the client instead of pretending
                 # the answer was saved.
+                if goal_row is not None:
+                    try:
+                        updated_goal, _ = await settle_goal_segment(
+                            goal_row.id,
+                            run_id,
+                            run_status=RUN_FAILED,
+                            stop_reason=STOP_ERROR,
+                            error=f"persist failed: {type(e).__name__}: {e}",
+                            messages=list(completed_steps),
+                            todos_before=todos_before,
+                            incognito=incognito,
+                        )
+                        if updated_goal is not None:
+                            await emit_goal_status(
+                                queue,
+                                goal=serialize_goal(updated_goal),
+                                run_id=run_id,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "Failed to settle goal %s after persist error on run %s",
+                            goal_row.id,
+                            run_id,
+                        )
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 await queue.put(
                     json.dumps({"type": "error", "errorText": RUN_PERSIST_FAILED_TEXT})
@@ -746,13 +856,30 @@ async def workflow_sse_source(
                 logger.exception("Chat workflow run failed for stream_id=%s", stream_id)
                 record_span_error(e)
                 try:
-                    await persist_run()
+                    failed_result = await persist_run()
                 except RunPersistError:
+                    failed_result = None
                     await queue.put(
                         json.dumps(
                             {"type": "error", "errorText": RUN_PERSIST_FAILED_TEXT}
                         )
                     )
+                if goal_row is not None and failed_result is not None:
+                    failed_record, _ = failed_result
+                    updated_goal, _ = await settle_goal_segment(
+                        goal_row.id,
+                        run_id,
+                        run_status=failed_record.status,
+                        stop_reason=failed_record.stop_reason,
+                        error=failed_record.error,
+                        messages=list(completed_steps),
+                        todos_before=todos_before,
+                        incognito=incognito,
+                    )
+                    if updated_goal is not None:
+                        await emit_goal_status(
+                            queue, goal=serialize_goal(updated_goal), run_id=run_id
+                        )
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 # Stream a friendly explanation as `text-*` deltas. The
                 # failed run is stored without it.
@@ -800,11 +927,30 @@ async def workflow_sse_source(
 
             if not persisted:
                 try:
-                    await persist_run()
+                    cancelled_result = await persist_run()
                 except RunPersistError:
                     # No client is left to tell; the run is already marked
                     # failed and the error logged by `persist_run`.
-                    pass
+                    cancelled_result = None
+                if goal_row is not None and cancelled_result is not None:
+                    cancelled_record, _ = cancelled_result
+                    try:
+                        await settle_goal_segment(
+                            goal_row.id,
+                            run_id,
+                            run_status=cancelled_record.status,
+                            stop_reason=cancelled_record.stop_reason,
+                            error=cancelled_record.error,
+                            messages=list(completed_steps),
+                            todos_before=todos_before,
+                            incognito=incognito,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to settle goal %s after cancellation of run %s",
+                            goal_row.id,
+                            run_id,
+                        )
     finally:
         if not persisted:
             # The run ended before it could be finalised (e.g. the abort

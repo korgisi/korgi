@@ -17,12 +17,14 @@ from src.api.services.chats import ChatsService
 from src.api.services.devices import DevicesService
 from src.api.services.events import EventsService
 from src.api.services.files import FilesService
+from src.api.services.goals import GoalsService
 from src.api.services.mcp import McpServersService
 from src.api.services.memory import MemoryService
 from src.api.services.models import ModelsService
 from src.api.services.notifications import NotificationsService
 from src.api.services.persona import PersonaService
 from src.api.services.runs import RunsService
+from src.api.services.settings import UserSettingsService
 from src.api.services.usage import UsageService
 from src.core.app_version import APP_VERSION_HEADER, is_app_outdated
 from src.core.auth import SESSION_RENEW_AFTER, SESSION_TTL
@@ -77,7 +79,15 @@ def get_user_events(request: Request) -> UserEventHub:
 
 
 def get_runs_service(request: Request) -> RunsService:
-    return RunsService(get_run_engine(request))
+    return RunsService(get_run_engine(request), get_settings(request))
+
+
+def get_goals_service(request: Request) -> GoalsService:
+    return GoalsService(get_run_engine(request), get_settings(request))
+
+
+def get_user_settings_service(request: Request) -> UserSettingsService:
+    return UserSettingsService(get_settings(request))
 
 
 def get_chats_service(request: Request) -> ChatsService:

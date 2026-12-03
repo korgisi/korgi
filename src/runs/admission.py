@@ -17,6 +17,8 @@ from src.core.messages import (
 from src.db.models import Bot
 from src.domain.bot.repository import BotRepository
 from src.domain.chat.repository import ChatRepository
+from src.domain.goal.models import GOAL_ACTIVE
+from src.domain.goal.repository import GoalRepository
 from src.runs.models import RunJob
 from src.workflow.chat_title import NEW_CHAT_TITLE, message_text
 
@@ -24,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 CHAT_NOT_FOUND_TEXT = "Chat not found"
 BOT_NOT_FOUND_TEXT = "Bot not found"
+GOAL_NOT_ACTIVE_TEXT = "Goal is no longer active"
 ATTACHMENT_NOT_FOUND_TEXT = "Attachment not found"
 ATTACHMENT_FAILED_TEXT = "Attachment processing failed for this request."
 
@@ -95,6 +98,11 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
     if chat is None or chat.user_id != job.user_id:
         return Rejected("chat_not_found", CHAT_NOT_FOUND_TEXT)
 
+    if job.goal_id is not None:
+        goal = await GoalRepository.get(job.goal_id)
+        if goal is None or goal.chat_id != chat.id or goal.status != GOAL_ACTIVE:
+            return Rejected("goal_not_active", GOAL_NOT_ACTIVE_TEXT)
+
     bot: Bot | None
     effective_bot_id: str | None
     if job.target_bot_id is not None:
@@ -142,7 +150,7 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
             bot_persona=bot.persona if bot is not None else None,
         )
 
-    if job.kind == "chat":
+    if job.kind in ("chat", "goal"):
         if not created and explicit_model is not None and chat.model_id != explicit_model:
             await ChatRepository.set_model(chat.id, explicit_model)
         if job.target_bot_id is not None and bot is not None:
@@ -156,7 +164,12 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
                 or (bot.default_model_id if bot is not None else None)
             )
         # Incognito chats never show up in a listing, so no title.
-        if created and not incognito:
+        should_title = created or (
+            job.kind == "goal"
+            and chat.title == NEW_CHAT_TITLE
+            and (user_parts or job.messages)
+        )
+        if should_title and not incognito:
             await defer_chat_title(
                 chat_id=chat.id,
                 user_id=job.user_id,

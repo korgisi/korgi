@@ -28,6 +28,7 @@ from src.core.chat_model import default_chat_model, small_model
 from src.core.config import SKILLS_DIR
 from src.deps import RunDeps
 from src.workflow import prompts
+from src.workflow.goal_verifier import GoalVerification
 from src.workflow.tool_errors import ToolErrorRepair
 
 
@@ -43,8 +44,18 @@ async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> st
 # Tools that need the chat history or write data; hidden in incognito chats,
 # which send only the last message and must leave nothing behind.
 INCOGNITO_DISABLED_TOOLS = frozenset(
-    {"schedule_follow_up", "memory", "search_chats", "todo_write", "todo_read"}
+    {
+        "schedule_follow_up",
+        "memory",
+        "search_chats",
+        "todo_write",
+        "todo_read",
+        "goal_complete",
+    }
 )
+
+# Tools exposed only while an autonomous goal is active in the current run.
+GOAL_ONLY_TOOLS = frozenset({"goal_complete"})
 
 
 async def _context_instructions(ctx: RunContext[RunDeps]) -> str:
@@ -55,12 +66,13 @@ async def hide_incognito_tools(
     ctx: RunContext[RunDeps],
     tool_defs: list[ToolDefinition],
 ) -> list[ToolDefinition]:
+    hidden: set[str] = set()
     if ctx.deps.incognito:
-        return [
-            tool_def
-            for tool_def in tool_defs
-            if tool_def.name not in INCOGNITO_DISABLED_TOOLS
-        ]
+        hidden.update(INCOGNITO_DISABLED_TOOLS)
+    if not ctx.deps.goal_id:
+        hidden.update(GOAL_ONLY_TOOLS)
+    if hidden:
+        return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
     return tool_defs
 
 
@@ -133,4 +145,15 @@ def chat_title_agent() -> Agent[None, str]:
         small_model(),
         name="chat_title",
         system_prompt=prompts.CHAT_TITLE,
+    )
+
+
+@cache
+def goal_verifier_agent() -> Agent[None, GoalVerification]:
+    """Structured verifier that checks whether a goal objective is complete."""
+    return Agent(
+        small_model(),
+        name="goal_verifier",
+        output_type=GoalVerification,
+        system_prompt=prompts.GOAL_VERIFIER,
     )

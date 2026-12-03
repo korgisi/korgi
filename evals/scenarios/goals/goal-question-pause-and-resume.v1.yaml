@@ -1,0 +1,40 @@
+id: goal-question-pause-and-resume
+version: 1
+description: Calling question during Goal Mode pauses in waiting_input without nudging, then resumes and completes after answered.
+tags: [critical, goals]
+prompt: Calculate the total price after confirming the tax rate.
+goal_objective: Confirm the tax rate with the user and calculate the final price for $100.
+goal_verifier_results:
+  - verified: true
+    missing: []
+answers:
+  - "10%"
+turns:
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - header: Tax rate
+              question: What tax rate should I apply?
+              options:
+                - label: "10%"
+                  description: Ten percent
+                - label: "20%"
+                  description: Twenty percent
+  - tool_calls:
+      - name: calculate
+        args: { expression: "100 * 1.10" }
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "Applied 10% tax rate to $100 for a total of $110." }
+  - text: "The total with 10% tax is $110."
+expect:
+  status: completed
+  stop_reason: end_turn
+  interrupted_status: waiting_input
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  tool_calls: [question, calculate, goal_complete]
+  goal_verified: true
+  goal_verifier_calls: 1
+  final_text_contains: "110"

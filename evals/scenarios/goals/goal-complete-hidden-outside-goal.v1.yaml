@@ -1,0 +1,18 @@
+id: goal-complete-hidden-outside-goal
+version: 1
+description: Outside Goal Mode, goal_complete is hidden from the agent toolset and rejected as an unknown tool.
+tags: [goals]
+prompt: What is 2 + 2?
+turns:
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "Done" }
+  - text: "2 + 2 is 4."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  retry_tools: [goal_complete]
+  tools_executed: []
+  goal_verified: false
+  final_text_contains: "4"

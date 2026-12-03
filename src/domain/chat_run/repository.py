@@ -23,11 +23,13 @@ from sqlalchemy.orm import joinedload
 from src.db.engine import session_scope
 from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob
 from src.domain.chat_run.models import (
+    RUN_ABORTED,
     RUN_FAILED,
     RUN_INTERRUPTED,
     RUN_RUNNING,
     RUN_WAITING_INPUT,
     STOP_ERROR,
+    STOP_USER_ABORT,
     ChatBusyError,
     DuplicateMessageIdError,
     MessageRecord,
@@ -44,6 +46,7 @@ from src.domain.message.models import (
 from src.domain.run_request.models import (
     REQUEST_KIND_QUESTION,
     REQUEST_STATUS_ANSWERED,
+    REQUEST_STATUS_CANCELLED,
     REQUEST_STATUS_PENDING,
 )
 
@@ -68,6 +71,7 @@ class ChatRunRepository:
                     parent_run_id=run.parent_run_id,
                     user_id=run.user_id,
                     bot_id=run.bot_id,
+                    goal_id=run.goal_id,
                     status=RUN_RUNNING,
                     trigger=run.trigger,
                     agent_type=run.agent_type,
@@ -101,6 +105,53 @@ class ChatRunRepository:
                 .options(joinedload(ChatRun.bot))
                 .where(ChatRun.id == run_id, ChatRun.user_id == user_id)
             )
+
+    @staticmethod
+    async def get_by_id(run_id: str) -> ChatRun | None:
+        async with session_scope() as session:
+            return await session.get(ChatRun, run_id)
+
+    @staticmethod
+    async def get_latest_for_goal(goal_id: str) -> ChatRun | None:
+        """Most recent top-level segment run recorded for `goal_id`."""
+        async with session_scope() as session:
+            return await session.scalar(
+                select(ChatRun)
+                .where(ChatRun.goal_id == goal_id, ChatRun.parent_run_id.is_(None))
+                .order_by(ChatRun.started_at.desc(), ChatRun.created_at.desc(), ChatRun.id.desc())
+                .limit(1)
+            )
+
+    @staticmethod
+    async def abort_waiting_for_goal(goal_id: str) -> str | None:
+        """Abort any `waiting_input` run owned by `goal_id` and cancel its
+        pending `run_request` rows so the chat's active-run slot is released."""
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            run_id = await session.scalar(
+                update(ChatRun)
+                .where(
+                    ChatRun.goal_id == goal_id,
+                    ChatRun.parent_run_id.is_(None),
+                    ChatRun.status == RUN_WAITING_INPUT,
+                )
+                .values(
+                    status=RUN_ABORTED,
+                    stop_reason=STOP_USER_ABORT,
+                    completed_at=now,
+                )
+                .returning(ChatRun.id)
+            )
+            if run_id is not None:
+                await session.execute(
+                    update(RunRequest)
+                    .where(
+                        RunRequest.run_id == run_id,
+                        RunRequest.status == REQUEST_STATUS_PENDING,
+                    )
+                    .values(status=REQUEST_STATUS_CANCELLED)
+                )
+            return run_id
 
     @staticmethod
     async def list_children_for_user(parent_run_id: str, user_id: str) -> list[ChatRun]:

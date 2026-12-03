@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from src.api.errors import ApiError, ApiErrorCode
+from src.api.goal_mapping import goal_to_detail
 from src.api.schemas.chats import (
     ChatDetail,
     ChatList,
@@ -23,6 +24,7 @@ from src.core.ui_messages import to_chat_messages, to_queued_messages
 from src.db.models import Chat
 from src.domain.bookmark.repository import BookmarkRepository
 from src.domain.chat.repository import ChatRepository
+from src.domain.goal.repository import GoalRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.run_request.repository import RunRequestRepository
 from src.domain.todo.repository import TodoRepository
@@ -40,13 +42,14 @@ class ChatsService:
         groups: dict[str, list[ChatListItem]] = {
             name: [] for name in ChatList.model_fields
         }
-        for chat, unread, waiting_run_id in await ChatRepository.list_for_user(
+        for chat, unread, waiting_run_id, active_goal_status in await ChatRepository.list_for_user(
             user_id, bot_filter=bot_filter
         ):
             item = ChatListItem(
                 **ChatSummary.model_validate(chat).model_dump(),
                 unread_notification_count=unread,
                 waiting_run_id=waiting_run_id,
+                active_goal_status=active_goal_status,
             )
             groups[chat_group(chat.pinned_at, chat.updated_at, now)].append(item)
         return ChatList(**groups)
@@ -61,6 +64,7 @@ class ChatsService:
             chat_id, user_id
         )
         todos = await TodoRepository.list_for_user_chat(chat_id, user_id)
+        active_goal_row = await GoalRepository.get_active_for_chat(chat_id, user_id)
         return ChatDetail(
             **ChatSummary.model_validate(chat).model_dump(),
             messages=[
@@ -75,6 +79,9 @@ class ChatsService:
                 PendingRunRequest.model_validate(item) for item in pending_requests
             ],
             todos=[TodoItem.model_validate(item) for item in todos],
+            active_goal=goal_to_detail(active_goal_row)
+            if active_goal_row is not None
+            else None,
         )
 
     async def rename(self, chat_id: str, user_id: str, title: str) -> RenameChatResponse:
