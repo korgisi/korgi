@@ -8,6 +8,8 @@ import json
 import unittest
 from types import SimpleNamespace
 
+from unittest.mock import MagicMock, patch
+
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
@@ -19,6 +21,7 @@ from pydantic_ai.messages import (
 from src.core.ui_messages import run_message_metadata
 from src.domain.bot.models import MAX_BOT_CALL_DEPTH
 from src.tools.bots import next_bot_call_chain
+from src.workflow import bot_consult
 from src.workflow.bot_consult import BOT_CONSULT_TOOLS, bot_consult_agent
 from src.workflow.events import emit_bot_call
 from src.workflow.history import (
@@ -233,5 +236,22 @@ class TestUiMetadataAndEvents(unittest.TestCase):
         self.assertNotIn("question", tool_names)
         self.assertNotIn("hand_off_to_bot", tool_names)
         self.assertNotIn("task", tool_names)
-        agent = bot_consult_agent()
-        self.assertEqual(agent.name, "bot_consult")
+        captured: dict[str, object] = {}
+
+        def fake_agent(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return MagicMock(name=kwargs.get("name"))
+
+        previous = bot_consult._bot_consult_agent_singleton
+        bot_consult._bot_consult_agent_singleton = None
+        try:
+            with patch("src.workflow.bot_consult.Agent", side_effect=fake_agent):
+                bot_consult_agent()
+        finally:
+            bot_consult._bot_consult_agent_singleton = previous
+        self.assertEqual(captured["kwargs"]["name"], "bot_consult")
+        self.assertEqual(
+            {fn.__name__ for fn in captured["kwargs"]["tools"]},
+            tool_names,
+        )
