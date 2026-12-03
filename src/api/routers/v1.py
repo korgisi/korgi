@@ -4,6 +4,7 @@ from src.api.dependencies import require_supported_app_version
 from src.api.routers import (
     auth,
     bookmarks,
+    bots,
     chats,
     devices,
     events,
@@ -37,6 +38,7 @@ router = APIRouter(
 router.include_router(server.router)
 router.include_router(auth.router)
 router.include_router(me.router)
+router.include_router(bots.router)
 router.include_router(chats.router)
 router.include_router(runs.router)
 router.include_router(bookmarks.router)

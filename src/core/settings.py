@@ -80,7 +80,6 @@ class Settings(BaseSettings):
     push_relay_url: str | None = None
     push_relay_secret: SecretStr | None = None
     public_url: str | None = None
-    persona_path: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -188,7 +187,7 @@ class Settings(BaseSettings):
         return self
 
     @field_validator(
-        "s3_endpoint", "s3_public_endpoint", "persona_path", "log_file", mode="before"
+        "s3_endpoint", "s3_public_endpoint", "log_file", mode="before"
     )
     @classmethod
     def _blank_endpoint_is_none(cls, value: object) -> object:

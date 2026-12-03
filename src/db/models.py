@@ -109,10 +109,36 @@ class User(TimestampsMixin, Base):
     # password replaces `password_hash` and signs every session out; an
     # unchanged one leaves a password changed in the app alone.
     env_password_hash: Mapped[str | None] = mapped_column(Text)
-    # Editable instructions (`SOUL.md`-style) loaded into every run when no
-    # external persona file is configured via `PERSONA_PATH`.
+    # Editable instructions (`SOUL.md`-style) loaded into regular chats.
     persona: Mapped[str | None] = mapped_column(Text)
     persona_updated_at: Mapped[datetime | None] = mapped_column(DateTime())
+
+
+class Bot(TimestampsMixin, Base):
+    """A user-created Korgi bot with its own unique name, persona, isolated
+    memory, conversations, and preferred OpenRouter model."""
+
+    __tablename__ = "bot"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    avatar: Mapped[str | None] = mapped_column(Text)
+    persona: Mapped[str | None] = mapped_column(Text)
+    default_model_id: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        Index(
+            "bot_user_id_lower_name_key",
+            "user_id",
+            func.lower(name),
+            unique=True,
+        ),
+        Index("bot_user_id_idx", "user_id"),
+    )
 
 
 class AuthSession(TimestampsMixin, Base):
@@ -142,9 +168,13 @@ class Chat(TimestampsMixin, Base):
     user_id: Mapped[str] = mapped_column(
         Text, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
     )
+    # Null for regular chats; set when the chat belongs to a user-created bot.
+    bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="CASCADE")
+    )
     title: Mapped[str] = mapped_column(Text, nullable=False)
     pinned_at: Mapped[datetime | None] = mapped_column(DateTime())
-    # OpenRouter model id of the chat's main agent; null = the default model.
+    # OpenRouter model id override for this chat; null falls back to bot/server default.
     model_id: Mapped[str | None] = mapped_column(Text)
     # Incognito chats get no history, memory or write tools, are hidden from
     # lists and are deleted by the maintenance job.
@@ -164,6 +194,7 @@ class Chat(TimestampsMixin, Base):
             "updated_at",
         ),
         Index("chat_is_incognito_updated_at_idx", "is_incognito", "updated_at"),
+        Index("chat_user_id_bot_id_idx", "user_id", "bot_id"),
         Index("chat_model_id_idx", "model_id"),
     )
 
@@ -186,6 +217,9 @@ class ChatRun(TimestampsMixin, Base):
     )
     user_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("user.id", ondelete="SET NULL")
+    )
+    bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="SET NULL")
     )
     status: Mapped[str] = mapped_column(
         String, nullable=False, server_default="running"
@@ -241,6 +275,7 @@ class ChatRun(TimestampsMixin, Base):
         ),
         Index("chat_run_chat_id_idx", "chat_id"),
         Index("chat_run_user_id_idx", "user_id"),
+        Index("chat_run_bot_id_idx", "bot_id"),
         Index("chat_run_parent_run_id_idx", "parent_run_id"),
         # One top-level run per chat may be running or waiting for the user;
         # child runs (`parent_run_id IS NOT NULL`) execute alongside their parent.
@@ -526,13 +561,20 @@ class UserMemory(TimestampsMixin, Base):
     user_id: Mapped[str] = mapped_column(
         Text, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
     )
+    # Null for regular-chat memories; set for a bot's isolated memories.
+    bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="CASCADE")
+    )
     content: Mapped[str] = mapped_column(Text, nullable=False)
     # The chat the fact was learned in; null once it is deleted.
     source_chat_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("chat.id", ondelete="SET NULL")
     )
 
-    __table_args__ = (Index("user_memory_user_id_idx", "user_id"),)
+    __table_args__ = (
+        Index("user_memory_user_id_idx", "user_id"),
+        Index("user_memory_user_id_bot_id_idx", "user_id", "bot_id"),
+    )
 
 
 class Todo(TimestampsMixin, Base):

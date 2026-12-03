@@ -8,6 +8,8 @@ from src.api.schemas.base import ApiModel
 class UsageEntry(ApiModel):
     date: date
     model: str
+    bot_id: str | None = None
+    bot_name: str | None = None
     runs: int
     requests: int
     input_tokens: int

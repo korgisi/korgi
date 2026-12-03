@@ -158,6 +158,8 @@ class Scenario:
     child_limits: dict[str, Any] = field(default_factory=dict)
     child_turns: list[list[dict[str, Any]]] = field(default_factory=list)
     incognito: bool = False
+    bot_id: str | None = None
+    bot_name: str | None = None
     persona: str | None = None
     memories: list[dict[str, Any]] = field(default_factory=list)
     memory_limit: int | None = None
@@ -243,6 +245,10 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                     for child in raw.get("child_turns", [])
                 ],
                 incognito=bool(raw.get("incognito", False)),
+                bot_id=str(raw["bot_id"]) if raw.get("bot_id") is not None else None,
+                bot_name=(
+                    str(raw["bot_name"]) if raw.get("bot_name") is not None else None
+                ),
                 persona=str(raw["persona"]) if raw.get("persona") is not None else None,
                 memories=[dict(item) for item in raw.get("memories", [])],
                 memory_limit=(
@@ -390,6 +396,7 @@ class _ScenarioMemoryRow:
     id: str
     user_id: str
     content: str
+    bot_id: str | None = None
     source_chat_id: str | None = None
 
 
@@ -402,26 +409,45 @@ class _ScenarioMemoryStore:
                 id=str(item.get("id") or f"mem-{idx}"),
                 user_id=user_id,
                 content=str(item["content"]),
+                bot_id=str(item["bot_id"]) if item.get("bot_id") is not None else None,
                 source_chat_id=item.get("source_chat_id"),
             )
             for idx, item in enumerate(items, start=1)
         ]
 
     async def list_for_user(
-        self, user_id: str, *, newest_first: bool = False
+        self,
+        user_id: str,
+        *,
+        bot_id: str | None = None,
+        newest_first: bool = False,
     ) -> list[_ScenarioMemoryRow]:
-        matching = [row for row in self.rows if row.user_id == user_id]
+        matching = [
+            row
+            for row in self.rows
+            if row.user_id == user_id and row.bot_id == bot_id
+        ]
         return list(reversed(matching)) if newest_first else matching
 
-    async def count_for_user(self, user_id: str) -> int:
-        return sum(1 for row in self.rows if row.user_id == user_id)
+    async def count_for_user(
+        self, user_id: str, *, bot_id: str | None = None
+    ) -> int:
+        return sum(
+            1
+            for row in self.rows
+            if row.user_id == user_id and row.bot_id == bot_id
+        )
 
     async def find_by_normalized_content(
-        self, user_id: str, content: str
+        self, user_id: str, content: str, *, bot_id: str | None = None
     ) -> _ScenarioMemoryRow | None:
         needle = content.strip().lower()
         for row in self.rows:
-            if row.user_id == user_id and row.content.strip().lower() == needle:
+            if (
+                row.user_id == user_id
+                and row.bot_id == bot_id
+                and row.content.strip().lower() == needle
+            ):
                 return row
         return None
 
@@ -430,6 +456,7 @@ class _ScenarioMemoryStore:
         *,
         user_id: str,
         content: str,
+        bot_id: str | None = None,
         source_chat_id: str | None = None,
         memory_id: str | None = None,
     ) -> _ScenarioMemoryRow:
@@ -441,6 +468,7 @@ class _ScenarioMemoryStore:
             id=row_id,
             user_id=user_id,
             content=content,
+            bot_id=bot_id,
             source_chat_id=source_chat_id,
         )
         self.rows.append(row)
@@ -452,39 +480,62 @@ class _ScenarioMemoryStore:
         user_id: str,
         content: str,
         max_memories: int,
+        bot_id: str | None = None,
         source_chat_id: str | None = None,
         memory_id: str | None = None,
     ) -> AddMemoryResult:
         cleaned = content.strip()
-        existing = await self.find_by_normalized_content(user_id, cleaned)
+        existing = await self.find_by_normalized_content(
+            user_id, cleaned, bot_id=bot_id
+        )
         if existing is not None:
             return AddMemoryResult(memory=existing, created=False)  # type: ignore[arg-type]
         if memory_id is not None:
             for row in self.rows:
-                if row.id == memory_id and row.user_id == user_id:
+                if (
+                    row.id == memory_id
+                    and row.user_id == user_id
+                    and row.bot_id == bot_id
+                ):
                     return AddMemoryResult(memory=row, created=False)  # type: ignore[arg-type]
-        if await self.count_for_user(user_id) >= max_memories:
+        if await self.count_for_user(user_id, bot_id=bot_id) >= max_memories:
             return AddMemoryResult(memory=None, limit_reached=True)
         created = await self.create(
             user_id=user_id,
             content=cleaned,
+            bot_id=bot_id,
             source_chat_id=source_chat_id,
             memory_id=memory_id,
         )
         return AddMemoryResult(memory=created, created=True)  # type: ignore[arg-type]
 
     async def update_owned(
-        self, *, memory_id: str, user_id: str, content: str
+        self,
+        *,
+        memory_id: str,
+        user_id: str,
+        content: str,
+        bot_id: str | None = None,
     ) -> _ScenarioMemoryRow | None:
         for row in self.rows:
-            if row.id == memory_id and row.user_id == user_id:
+            if (
+                row.id == memory_id
+                and row.user_id == user_id
+                and row.bot_id == bot_id
+            ):
                 row.content = content
                 return row
         return None
 
-    async def delete_owned(self, memory_id: str, user_id: str) -> bool:
+    async def delete_owned(
+        self, memory_id: str, user_id: str, *, bot_id: str | None = None
+    ) -> bool:
         for idx, row in enumerate(self.rows):
-            if row.id == memory_id and row.user_id == user_id:
+            if (
+                row.id == memory_id
+                and row.user_id == user_id
+                and row.bot_id == bot_id
+            ):
                 self.rows.pop(idx)
                 return True
         return False
@@ -497,6 +548,7 @@ def _scenario_search_chats(
         user_id: str,
         query: str,
         *,
+        bot_id: str | None = None,
         exclude_chat_id: str | None = None,
         limit: int = 5,
         snippets_per_chat: int = 2,
@@ -508,6 +560,11 @@ def _scenario_search_chats(
         results: list[ChatSearchResult] = []
         for raw_chat in chats:
             if raw_chat.get("incognito"):
+                continue
+            raw_bot_id = (
+                str(raw_chat["bot_id"]) if raw_chat.get("bot_id") is not None else None
+            )
+            if raw_bot_id != bot_id:
                 continue
             chat_id = str(raw_chat["chat_id"])
             if exclude_chat_id and chat_id == exclude_chat_id:
@@ -749,6 +806,8 @@ def _deps(
         usage_collector=usage,
         message_history=history,
         incognito=scenario.incognito,
+        bot_id=scenario.bot_id,
+        bot_name=scenario.bot_name,
         persist_steps=persist_steps,
         limits=_limits(scenario.limits),
         child_limits=child_limits,
@@ -880,12 +939,16 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         )
 
     memory_store = _ScenarioMemoryStore(scenario.memories)
+    scoped_memories = [
+        row for row in memory_store.rows if row.bot_id == scenario.bot_id
+    ]
     context_instructions = (
         build_chat_instructions(
             persona=scenario.persona,
-            memories=[] if scenario.incognito else memory_store.rows,
+            memories=[] if scenario.incognito else scoped_memories,
+            bot_name=scenario.bot_name,
         )
-        if (scenario.persona or scenario.memories)
+        if (scenario.persona or scenario.memories or scenario.bot_name)
         else ""
     )
     todo_store = _ScenarioTodoStore(
@@ -1172,7 +1235,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     agent, model_for(resumed_turns), deps, lambda: snapshot["stored"]
                 )
 
-    run.memories = [row.content for row in memory_store.rows]
+    run.memories = [
+        row.content for row in memory_store.rows if row.bot_id == scenario.bot_id
+    ]
     run.instructions_seen = list(seen_instructions)
 
     run.model_calls = calls["total"]

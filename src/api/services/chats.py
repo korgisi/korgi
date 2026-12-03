@@ -35,12 +35,14 @@ class ChatsService:
     def __init__(self, engine: RunEngine) -> None:
         self._engine = engine
 
-    async def list(self, user_id: str) -> ChatList:
+    async def list(self, user_id: str, *, bot_filter: str | None = None) -> ChatList:
         now = datetime.now(UTC).replace(tzinfo=None)
         groups: dict[str, list[ChatListItem]] = {
             name: [] for name in ChatList.model_fields
         }
-        for chat, unread, waiting_run_id in await ChatRepository.list_for_user(user_id):
+        for chat, unread, waiting_run_id in await ChatRepository.list_for_user(
+            user_id, bot_filter=bot_filter
+        ):
             item = ChatListItem(
                 **ChatSummary.model_validate(chat).model_dump(),
                 unread_notification_count=unread,

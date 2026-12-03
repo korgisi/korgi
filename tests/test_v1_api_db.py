@@ -866,6 +866,8 @@ class TestUsage(V1ApiCase):
                     {
                         "date": "2026-11-21",
                         "model": "~x-ai/grok-latest",
+                        "botId": None,
+                        "botName": None,
                         "runs": 2,
                         "requests": 3,
                         "inputTokens": 150,
@@ -876,6 +878,8 @@ class TestUsage(V1ApiCase):
                     {
                         "date": "2026-11-21",
                         "model": "~deepseek/deepseek-flash-latest",
+                        "botId": None,
+                        "botName": None,
                         "runs": 1,
                         "requests": 1,
                         "inputTokens": 10,
@@ -886,6 +890,8 @@ class TestUsage(V1ApiCase):
                     {
                         "date": "2026-11-20",
                         "model": "~x-ai/grok-latest",
+                        "botId": None,
+                        "botName": None,
                         "runs": 1,
                         "requests": 1,
                         "inputTokens": 7,

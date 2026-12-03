@@ -32,6 +32,7 @@ from src.db.models import (
 EXPECTED_TABLES = {
     "user",
     "session",
+    "bot",
     "chat",
     "message",
     "chat_run",

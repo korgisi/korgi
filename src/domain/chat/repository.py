@@ -95,10 +95,18 @@ class ChatRepository:
             )
 
     @staticmethod
-    async def list_for_user(user_id: str) -> list[tuple[Chat, int, str | None]]:
+    async def list_for_user(
+        user_id: str, *, bot_filter: str | None = None
+    ) -> list[tuple[Chat, int, str | None]]:
         """The user's chats with their unread notification count and any
         `waiting_input` run id, pinned first, then newest first. Incognito
-        chats are never listed."""
+        chats are never listed.
+
+        `bot_filter`:
+        - `None`: all chats (regular + bot chats)
+        - `"none"`: regular chats only (`bot_id IS NULL`)
+        - any other string: chats belonging to that bot id
+        """
         unread = (
             select(Notification.chat_id, func.count().label("count"))
             .where(Notification.user_id == user_id, Notification.read_at.is_(None))
@@ -114,12 +122,17 @@ class ChatRepository:
             )
             .subquery()
         )
+        filters = [Chat.user_id == user_id, Chat.is_incognito.is_(False)]
+        if bot_filter == "none":
+            filters.append(Chat.bot_id.is_(None))
+        elif bot_filter is not None:
+            filters.append(Chat.bot_id == bot_filter)
         async with session_scope() as session:
             rows = await session.execute(
                 select(Chat, func.coalesce(unread.c.count, 0), waiting.c.run_id)
                 .outerjoin(unread, unread.c.chat_id == Chat.id)
                 .outerjoin(waiting, waiting.c.chat_id == Chat.id)
-                .where(Chat.user_id == user_id, Chat.is_incognito.is_(False))
+                .where(*filters)
                 .order_by(Chat.pinned_at.desc().nulls_last(), Chat.updated_at.desc())
             )
             return [(chat, int(count), waiting_id) for chat, count, waiting_id in rows]
@@ -198,6 +211,7 @@ class ChatRepository:
             chat = Chat(
                 id=new_chat_id,
                 user_id=source.user_id,
+                bot_id=source.bot_id,
                 title=source.title,
                 model_id=source.model_id,
             )
@@ -218,6 +232,7 @@ class ChatRepository:
         title: str,
         model_id: str | None,
         is_incognito: bool,
+        bot_id: str | None = None,
     ) -> tuple[Chat, bool]:
         """Insert the chat unless a row with `chat_id` exists (whoever owns it).
 
@@ -230,6 +245,7 @@ class ChatRepository:
                 .values(
                     id=chat_id,
                     user_id=user_id,
+                    bot_id=bot_id,
                     title=title,
                     model_id=model_id,
                     is_incognito=is_incognito,

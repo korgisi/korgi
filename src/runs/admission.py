@@ -1,5 +1,5 @@
 """Admission of a run: the chat exists and belongs to the user, the model is
-set, uploads are claimed and attachments processed."""
+resolved dynamically, uploads are claimed and attachments processed."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from src.core.messages import (
     extract_last_user_message,
     process_attachments,
 )
+from src.db.models import Bot
+from src.domain.bot.repository import BotRepository
 from src.domain.chat.repository import ChatRepository
 from src.runs.models import RunJob
 from src.workflow.chat_title import NEW_CHAT_TITLE, message_text
@@ -21,6 +23,7 @@ from src.workflow.chat_title import NEW_CHAT_TITLE, message_text
 logger = logging.getLogger(__name__)
 
 CHAT_NOT_FOUND_TEXT = "Chat not found"
+BOT_NOT_FOUND_TEXT = "Bot not found"
 ATTACHMENT_NOT_FOUND_TEXT = "Attachment not found"
 ATTACHMENT_FAILED_TEXT = "Attachment processing failed for this request."
 
@@ -30,6 +33,9 @@ class Admitted:
     prompt: str
     chat_model: str
     incognito: bool
+    bot_id: str | None = None
+    bot_name: str | None = None
+    bot_persona: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,30 +65,55 @@ async def prepare_user_prompt(
     return extract_last_user_message(processed)
 
 
+async def _load_bot(bot_id: str | None, user_id: str) -> Bot | None:
+    if not bot_id:
+        return None
+    return await BotRepository.get_owned(bot_id, user_id)
+
+
 async def admit_run(job: RunJob) -> Admitted | Rejected:
     user_parts = job.user_message.parts if job.user_message else None
 
+    requested_bot: Bot | None = None
     # A user's turn creates the chat on first use; scheduled and queued runs need it.
     created = False
     if job.kind == "chat" and not job.from_queue:
-        model_id = chat_model_id(job.model_id)
+        if job.bot_id is not None:
+            requested_bot = await _load_bot(job.bot_id, job.user_id)
+            if requested_bot is None:
+                return Rejected("bot_not_found", BOT_NOT_FOUND_TEXT)
         chat, created = await ChatRepository.create_if_missing(
             chat_id=job.chat_id,
             user_id=job.user_id,
             title=NEW_CHAT_TITLE,
-            model_id=model_id,
+            model_id=job.model_id,
             is_incognito=job.is_incognito,
+            bot_id=job.bot_id,
         )
     else:
         chat = await ChatRepository.get_chat(job.chat_id)
     if chat is None or chat.user_id != job.user_id:
         return Rejected("chat_not_found", CHAT_NOT_FOUND_TEXT)
 
+    bot: Bot | None
+    if chat.bot_id is None:
+        bot = None
+    elif requested_bot is not None and requested_bot.id == chat.bot_id:
+        bot = requested_bot
+    else:
+        bot = await _load_bot(chat.bot_id, job.user_id)
+
     incognito = chat.is_incognito or job.is_incognito
+    explicit_model = job.model_id.strip() if isinstance(job.model_id, str) and job.model_id.strip() else None
+
     if job.from_queue:
-        model_id = chat_model_id(job.model_id or chat.model_id)
-        if job.model_id is not None and chat.model_id != model_id:
-            await ChatRepository.set_model(chat.id, model_id)
+        if explicit_model is not None and chat.model_id != explicit_model:
+            await ChatRepository.set_model(chat.id, explicit_model)
+        resolved_model = chat_model_id(
+            explicit_model
+            or chat.model_id
+            or (bot.default_model_id if bot is not None else None)
+        )
         prompt = (
             job.prompt
             if job.prompt is not None
@@ -90,13 +121,21 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         )
         return Admitted(
             prompt=prompt,
-            chat_model=to_openrouter_model(model_id),
+            chat_model=to_openrouter_model(resolved_model),
             incognito=incognito,
+            bot_id=chat.bot_id,
+            bot_name=bot.name if bot is not None else None,
+            bot_persona=bot.persona if bot is not None else None,
         )
 
     if job.kind == "chat":
-        if not created and chat.model_id != model_id:
-            await ChatRepository.set_model(chat.id, model_id)
+        if not created and explicit_model is not None and chat.model_id != explicit_model:
+            await ChatRepository.set_model(chat.id, explicit_model)
+        resolved_model = chat_model_id(
+            explicit_model
+            or chat.model_id
+            or (bot.default_model_id if bot is not None else None)
+        )
         # Incognito chats never show up in a listing, so no title.
         if created and not incognito:
             await defer_chat_title(
@@ -106,7 +145,9 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
                 or extract_last_user_message(job.messages),
             )
     else:
-        model_id = chat_model_id(chat.model_id)
+        resolved_model = chat_model_id(
+            chat.model_id or (bot.default_model_id if bot is not None else None)
+        )
 
     try:
         messages = await claim_uploads(job.messages, chat.id, job.user_id)
@@ -125,6 +166,9 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
 
     return Admitted(
         prompt=extract_last_user_message(processed),
-        chat_model=to_openrouter_model(model_id),
+        chat_model=to_openrouter_model(resolved_model),
         incognito=incognito,
+        bot_id=chat.bot_id,
+        bot_name=bot.name if bot is not None else None,
+        bot_persona=bot.persona if bot is not None else None,
     )

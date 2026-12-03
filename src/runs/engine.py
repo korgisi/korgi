@@ -34,6 +34,7 @@ from src.core.observability import run_span
 from src.core.realtime import publish_chat_updated, publish_run_status
 from src.core.run_limits import RunLimits
 from src.db.models import Chat, ChatRun, Message, RunRequest
+from src.domain.bot.repository import BotRepository
 from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import (
     RUN_ABORTED,
@@ -798,6 +799,10 @@ class RunEngine:
         }
         if job.limits is not None:
             extra_kwargs["limits"] = job.limits
+        if admitted.bot_id is not None:
+            extra_kwargs["bot_id"] = admitted.bot_id
+            extra_kwargs["bot_name"] = admitted.bot_name
+            extra_kwargs["bot_persona"] = admitted.bot_persona
         async for chunk in self._source(
             stream_id=run.id,
             prompt=admitted.prompt,
@@ -875,12 +880,25 @@ class RunEngine:
         deferred_tool_results: DeferredToolResults | None = None,
     ) -> RunOutcome:
         publish_run_status(run.user_id, run.chat_id, run.id, "running")
-        model = chat_run.model or to_openrouter_model(chat_model_id(chat.model_id))
+        bot = (
+            await BotRepository.get_owned(chat.bot_id, run.user_id)
+            if chat.bot_id is not None
+            else None
+        )
+        model = chat_run.model or to_openrouter_model(
+            chat_model_id(
+                chat.model_id or (bot.default_model_id if bot is not None else None)
+            )
+        )
         extra_kwargs: dict = {
             "resume": True,
             "steer_event": run.steer_event,
             "on_run_started": run.ready.set,
         }
+        if chat.bot_id is not None:
+            extra_kwargs["bot_id"] = chat.bot_id
+            extra_kwargs["bot_name"] = bot.name if bot is not None else None
+            extra_kwargs["bot_persona"] = bot.persona if bot is not None else None
         if initial_events:
             extra_kwargs["initial_events"] = initial_events
         if deferred_tool_results is not None:

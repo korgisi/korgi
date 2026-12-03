@@ -306,6 +306,8 @@ async def run_step_loop(
         deps=RunDeps(
             thread_id=deps.thread_id,
             resource_id=getattr(deps, "resource_id", None),
+            bot_id=getattr(deps, "bot_id", None),
+            bot_name=getattr(deps, "bot_name", None),
             incognito=getattr(deps, "incognito", False),
             run_id=getattr(deps, "run_id", None),
             context_instructions=getattr(deps, "context_instructions", None),

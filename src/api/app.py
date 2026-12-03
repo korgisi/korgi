@@ -18,7 +18,6 @@ from src.api.routers import health, v1
 from src.core.login_throttle import LoginThrottle
 from src.core.observability import setup_telemetry, shutdown_telemetry
 from src.core.openrouter import OpenRouterClient, configure_openrouter
-from src.core.persona import PersonaStore, configure_persona_store
 from src.core.push import close_push_client, configure_push_relay
 from src.core.realtime import UserEventHub, user_events
 from src.core.scheduler import Scheduler
@@ -42,7 +41,6 @@ def create_app(
     openrouter: OpenRouterClient | None = None,
     mcp_pool: McpConnectionPool | None = None,
     mcp_oauth: McpOAuthManager | None = None,
-    persona_store: PersonaStore | None = None,
     on_startup: Callable[[], Awaitable[object]] | None = None,
 ) -> FastAPI:
     scheduler = scheduler or Scheduler()
@@ -55,7 +53,6 @@ def create_app(
     secrets = SecretStore(settings.secret_key.get_secret_value())
     mcp_pool = mcp_pool or McpConnectionPool()
     mcp_oauth = mcp_oauth or McpOAuthManager()
-    persona_store = persona_store or PersonaStore(settings.persona_path)
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -63,7 +60,6 @@ def create_app(
         configure_secrets(settings.secret_key.get_secret_value())
         configure_openrouter(openrouter)
         configure_mcp_pool(mcp_pool)
-        configure_persona_store(persona_store)
         configure_push_relay(
             settings.push_relay_url,
             settings.push_relay_secret.get_secret_value()
@@ -85,7 +81,6 @@ def create_app(
             await run_engine.shutdown()
             await mcp_pool.close_all()
             configure_mcp_pool(None)
-            configure_persona_store(None)
             configure_push_relay(None, None)
             await close_push_client()
             configure_openrouter(None)
@@ -110,7 +105,6 @@ def create_app(
     app.state.secrets = secrets
     app.state.mcp_pool = mcp_pool
     app.state.mcp_oauth = mcp_oauth
-    app.state.persona_store = persona_store
     app.state.login_throttle = login_throttle or LoginThrottle()
 
     app.add_middleware(UploadSizeLimitMiddleware)

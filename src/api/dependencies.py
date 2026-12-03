@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from src.api.errors import ApiError, ApiErrorCode
 from src.api.services.auth import AuthService
 from src.api.services.bookmarks import BookmarksService
+from src.api.services.bots import BotsService
 from src.api.services.chats import ChatsService
 from src.api.services.devices import DevicesService
 from src.api.services.events import EventsService
@@ -27,7 +28,6 @@ from src.core.app_version import APP_VERSION_HEADER, is_app_outdated
 from src.core.auth import SESSION_RENEW_AFTER, SESSION_TTL
 from src.core.login_throttle import LoginThrottle
 from src.core.openrouter import OpenRouterClient
-from src.core.persona import PersonaStore
 from src.core.realtime import UserEventHub
 from src.core.scheduler import Scheduler
 from src.core.settings import Settings
@@ -139,12 +139,12 @@ def get_mcp_service(request: Request) -> McpServersService:
     )
 
 
-def get_persona_store(request: Request) -> PersonaStore:
-    return request.app.state.persona_store
+def get_persona_service() -> PersonaService:
+    return PersonaService()
 
 
-def get_persona_service(request: Request) -> PersonaService:
-    return PersonaService(get_persona_store(request))
+def get_bots_service(request: Request) -> BotsService:
+    return BotsService(get_run_engine(request))
 
 
 def get_memory_service() -> MemoryService:

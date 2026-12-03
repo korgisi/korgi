@@ -111,6 +111,7 @@ async def search_chats(
     hits = await MessageRepository.search_chats(
         user_id,
         cleaned_query,
+        bot_id=ctx.deps.bot_id,
         exclude_chat_id=None if include_current_chat else (ctx.deps.thread_id or None),
         limit=limit,
     )

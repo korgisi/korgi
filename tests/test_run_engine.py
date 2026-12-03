@@ -27,9 +27,19 @@ def _job(run_id: str = "m1", **overrides) -> RunJob:
     return RunJob(**data)
 
 
-def _chat(user_id: str = "r1", *, is_incognito: bool = False, model_id="~x/stored"):
+def _chat(
+    user_id: str = "r1",
+    *,
+    is_incognito: bool = False,
+    model_id="~x/stored",
+    bot_id: str | None = None,
+):
     return SimpleNamespace(
-        id="th1", user_id=user_id, is_incognito=is_incognito, model_id=model_id
+        id="th1",
+        user_id=user_id,
+        is_incognito=is_incognito,
+        model_id=model_id,
+        bot_id=bot_id,
     )
 
 
@@ -384,11 +394,36 @@ class TestAdmission(EngineCase):
         )
 
     async def test_omitted_model_falls_back_to_the_default(self) -> None:
+        self.chat = _chat(model_id=None)
         await self.run_to_end(_job("m1"))
         self.assertEqual(
             self.source_kwargs[-1]["chat_model"],
             f"openrouter:{DEFAULT_CHAT_MODEL_ID}",
         )
+
+    async def test_omitted_model_uses_bot_default_model_when_chat_not_overridden(
+        self,
+    ) -> None:
+        self.chat = _chat(model_id=None, bot_id="bot-1")
+        bot = SimpleNamespace(
+            id="bot-1",
+            user_id="r1",
+            name="Coder",
+            persona="Write clean code.",
+            default_model_id="~vendor/bot-model",
+        )
+        with patch.object(
+            admission_mod.BotRepository,
+            "get_owned",
+            AsyncMock(return_value=bot),
+        ):
+            await self.run_to_end(_job("m1", bot_id="bot-1"))
+        self.assertEqual(
+            self.source_kwargs[-1]["chat_model"], "openrouter:~vendor/bot-model"
+        )
+        self.assertEqual(self.source_kwargs[-1]["bot_id"], "bot-1")
+        self.assertEqual(self.source_kwargs[-1]["bot_name"], "Coder")
+        admission_mod.ChatRepository.set_model.assert_not_awaited()
 
     async def test_scheduled_run_uses_stored_model_and_chat_incognito(self) -> None:
         self.chat = _chat(is_incognito=True)

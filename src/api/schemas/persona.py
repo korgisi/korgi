@@ -2,7 +2,7 @@ from pydantic import Field
 
 from src.api.schemas.base import ApiModel
 from src.api.serialization import UtcDateTime
-from src.core.persona import MAX_PERSONA_CHARS
+from src.domain.user.models import MAX_PERSONA_CHARS
 
 
 class PersonaResponse(ApiModel):

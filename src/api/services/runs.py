@@ -71,6 +71,7 @@ class RunsService:
                     messages=[message.model_dump()],
                     user_message=UserMessage(parts=message.parts),
                     model_id=body.model_id,
+                    bot_id=body.bot_id,
                     timezone=timezone,
                     is_incognito=body.is_incognito,
                     mode=body.mode,

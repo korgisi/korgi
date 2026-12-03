@@ -44,12 +44,21 @@ def build_chat_instructions(
     today: str | None = None,
     persona: str | None = None,
     memories: Sequence[Any] | None = None,
+    bot_name: str | None = None,
 ) -> str:
     """Build per-run instructions sent alongside message history."""
     date_label = today or datetime.now(UTC).strftime("%-d %B %Y")
+    cleaned_bot_name = (bot_name or "").strip()
+    bot_identity = (
+        f"You are {cleaned_bot_name}, a user-created Korgi bot. Stay in character "
+        "and follow your persona instructions below."
+        if cleaned_bot_name
+        else ""
+    )
     cleaned_persona = (persona or "").strip()
     formatted_memories = _format_memories(memories)
     return _join_sections(
+        ("Bot identity", bot_identity),
         ("Persona", cleaned_persona),
         ("User memory", formatted_memories),
         ("Today's date", date_label),

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from src.api.dependencies import CurrentUser, get_chats_service, require_user
 from src.api.schemas.base import OkResponse
@@ -33,10 +33,20 @@ ChatsServiceDep = Annotated[ChatsService, Depends(get_chats_service)]
 @router.get(
     "/chats", operation_id="listChats", summary="The user's chats", responses=UNAUTHORIZED
 )
-async def list_chats(user: CurrentUserDep, service: ChatsServiceDep) -> ChatList:
+async def list_chats(
+    user: CurrentUserDep,
+    service: ChatsServiceDep,
+    bot_id: Annotated[
+        str | None,
+        Query(
+            alias="botId",
+            description="Optional filter: omit for all chats, `none` for regular chats only, or a bot id.",
+        ),
+    ] = None,
+) -> ChatList:
     """Grouped by recency: pinned, today, this week, this month, older.
     Incognito chats are never listed."""
-    return await service.list(user.id)
+    return await service.list(user.id, bot_filter=bot_id)
 
 
 @router.get(

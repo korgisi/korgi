@@ -17,6 +17,10 @@ class RunDeps:
     """App-side user / API-side resource identifier for the current request.
     Tools that need to schedule or correlate work back to the owning user use
     this instead of asking the model to supply it."""
+    bot_id: str | None = None
+    """Optional Korgi bot id; None for regular chats."""
+    bot_name: str | None = None
+    """Optional Korgi bot display name when running inside a bot chat."""
     incognito: bool = False
     """Incognito chat: tools that need history or write data are hidden."""
     run_id: str | None = None

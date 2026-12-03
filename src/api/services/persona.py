@@ -2,22 +2,19 @@ from __future__ import annotations
 
 from src.api.errors import ApiError, ApiErrorCode
 from src.api.schemas.persona import PersonaResponse
-from src.core.persona import PersonaStore
+from src.domain.user.repository import UserRepository
 
 
 class PersonaService:
-    """Reads and writes the assistant's editable persona instructions."""
-
-    def __init__(self, store: PersonaStore) -> None:
-        self._store = store
+    """Reads and writes the regular-chat editable persona stored on `user`."""
 
     async def get(self, user_id: str) -> PersonaResponse:
-        doc = await self._store.get(user_id)
-        return PersonaResponse(content=doc.content, updated_at=doc.updated_at)
+        content, updated_at = await UserRepository.get_persona(user_id)
+        return PersonaResponse(content=content, updated_at=updated_at)
 
     async def update(self, user_id: str, content: str) -> PersonaResponse:
-        try:
-            doc = await self._store.put(user_id, content)
-        except LookupError as error:
-            raise ApiError(ApiErrorCode.NOT_FOUND, "User not found") from error
-        return PersonaResponse(content=doc.content, updated_at=doc.updated_at)
+        saved = await UserRepository.set_persona(user_id, content)
+        if saved is None:
+            raise ApiError(ApiErrorCode.NOT_FOUND, "User not found")
+        saved_content, updated_at = saved
+        return PersonaResponse(content=saved_content, updated_at=updated_at)

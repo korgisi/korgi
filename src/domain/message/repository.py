@@ -495,6 +495,7 @@ class MessageRepository:
         *,
         config: str,
         user_id: str,
+        bot_id: str | None,
         cleaned_query: str,
         exclude_chat_id: str | None,
         limit: int,
@@ -519,6 +520,7 @@ class MessageRepository:
 
         filters: list[Any] = [
             Chat.user_id == user_id,
+            Chat.bot_id.is_not_distinct_from(bot_id),
             Chat.is_incognito.is_(False),
             Message.role.in_(SEARCHABLE_ROLES),
             DELIVERED_FILTER,
@@ -603,12 +605,14 @@ class MessageRepository:
         user_id: str,
         query: str,
         *,
+        bot_id: str | None = None,
         exclude_chat_id: str | None = None,
         limit: int = 5,
         snippets_per_chat: int = 2,
     ) -> list[ChatSearchResult]:
         """Postgres full-text search across the user's non-incognito chats and
-        delivered user/assistant messages.
+        delivered user/assistant messages, scoped to `bot_id` (`None` = regular
+        chats only; non-null = that bot's chats only).
 
         Tries the `english` dictionary first (stemming + stop words) and falls
         back to `simple` when `english` yields no hits (for stop-word-only or
@@ -623,6 +627,7 @@ class MessageRepository:
                 session,
                 config="english",
                 user_id=user_id,
+                bot_id=bot_id,
                 cleaned_query=cleaned,
                 exclude_chat_id=exclude_chat_id,
                 limit=limit,
@@ -633,6 +638,7 @@ class MessageRepository:
                     session,
                     config="simple",
                     user_id=user_id,
+                    bot_id=bot_id,
                     cleaned_query=cleaned,
                     exclude_chat_id=exclude_chat_id,
                     limit=limit,
