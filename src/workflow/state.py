@@ -74,6 +74,10 @@ class WorkflowDeps:
     new_messages: list = field(default_factory=list)
     """Filled with the chat agent's `new_messages()` once the run finishes."""
     incognito: bool = False
+    bot_id: str | None = None
+    """Optional Korgi bot id; None for regular chats."""
+    bot_name: str | None = None
+    """Optional Korgi bot display name when running inside a bot chat."""
     run_id: str | None = None
     """`chat_run.id` of this turn (the resumable stream id)."""
     chat_model: str | None = None

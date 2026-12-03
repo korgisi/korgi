@@ -55,6 +55,7 @@ class RunStart:
     id: str
     chat_id: str | None
     user_id: str | None
+    bot_id: str | None = None
     model: str | None = None
     started_at: datetime | None = None
     trigger: str = TRIGGER_USER
@@ -116,7 +117,7 @@ class DuplicateMessageIdError(RuntimeError):
 
 @dataclass(frozen=True)
 class UsageRow:
-    """What the model calls of one model used on one UTC day add up to."""
+    """What the model calls of one model (and optional bot) used on one UTC day add up to."""
 
     day: date
     model: str
@@ -125,3 +126,5 @@ class UsageRow:
     input_tokens: int
     output_tokens: int
     cost_usd: Decimal
+    bot_id: str | None = None
+    bot_name: str | None = None

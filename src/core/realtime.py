@@ -18,6 +18,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 CHAT_UPDATED = "chat.updated"
+BOT_UPDATED = "bot.updated"
 NOTIFICATION_CREATED = "notification.created"
 RUN_STATUS = "run.status"
 
@@ -71,6 +72,11 @@ user_events = UserEventHub()
 def publish_chat_updated(user_id: str, chat_id: str) -> None:
     """Tell the user's clients to refetch `chat_id`."""
     user_events.publish(user_id, CHAT_UPDATED, {"chatId": chat_id})
+
+
+def publish_bot_updated(user_id: str, bot_id: str) -> None:
+    """Tell the user's clients to refetch bots after create/update/delete."""
+    user_events.publish(user_id, BOT_UPDATED, {"botId": bot_id})
 
 
 def publish_notification_created(user_id: str, notification: dict[str, Any]) -> None:

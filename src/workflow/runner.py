@@ -41,8 +41,8 @@ from pydantic_ai import DeferredToolResults
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from src.core.observability import record_run_usage, record_span_error
-from src.core.persona import get_persona_store
 from src.core.run_limits import RunLimits
+from src.domain.bot.repository import BotRepository
 from src.mcp.pool import get_mcp_pool
 from src.domain.chat_run.models import (
     RUN_ABORTED,
@@ -61,6 +61,7 @@ from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.message.models import QUEUE_MODE_STEER
 from src.domain.message.repository import MessageRepository
 from src.domain.run_request.models import REQUEST_KIND_QUESTION, RunRequestRecord
+from src.domain.user.repository import UserRepository
 from src.domain.user_memory.repository import UserMemoryRepository
 from src.workflow.chat import run_chat_turn
 from src.workflow.context import build_chat_instructions
@@ -145,6 +146,9 @@ async def workflow_sse_source(
     user_message_role: str = "user",
     assistant_message_id: str | None = None,
     incognito: bool = False,
+    bot_id: str | None = None,
+    bot_name: str | None = None,
+    bot_persona: str | None = None,
     timezone: str | None = None,
     chat_model: str | None = None,
     trigger: str = TRIGGER_USER,
@@ -247,10 +251,27 @@ async def workflow_sse_source(
         )
 
     persona_content: str | None = None
-    if user_id:
+    if bot_id is not None:
+        if bot_persona is not None:
+            persona_content = bot_persona
+        elif user_id:
+            try:
+                bot = await BotRepository.get_owned(bot_id, user_id)
+                if bot is not None:
+                    persona_content = bot.persona
+                    if bot_name is None:
+                        bot_name = bot.name
+            except Exception:
+                logger.warning(
+                    "Failed to load bot persona for bot_id=%s user_id=%s run_id=%s",
+                    bot_id,
+                    user_id,
+                    run_id,
+                    exc_info=True,
+                )
+    elif user_id:
         try:
-            persona_doc = await get_persona_store().get(user_id)
-            persona_content = persona_doc.content
+            persona_content, _ = await UserRepository.get_persona(user_id)
         except Exception:
             logger.warning(
                 "Failed to load persona for user_id=%s run_id=%s",
@@ -262,11 +283,14 @@ async def workflow_sse_source(
     user_memories: list[Any] = []
     if not incognito and user_id:
         try:
-            user_memories = await UserMemoryRepository.list_for_user(user_id)
+            user_memories = await UserMemoryRepository.list_for_user(
+                user_id, bot_id=bot_id
+            )
         except Exception:
             logger.warning(
-                "Failed to load user memory for user_id=%s run_id=%s",
+                "Failed to load user memory for user_id=%s bot_id=%s run_id=%s",
                 user_id,
+                bot_id,
                 run_id,
                 exc_info=True,
             )
@@ -274,6 +298,7 @@ async def workflow_sse_source(
     context_instructions = build_chat_instructions(
         persona=persona_content,
         memories=user_memories,
+        bot_name=bot_name,
     )
 
     if not resume:
@@ -289,6 +314,7 @@ async def workflow_sse_source(
                     id=run_id,
                     chat_id=thread_id,
                     user_id=user_id,
+                    bot_id=bot_id,
                     model=chat_model,
                     started_at=started_at,
                     trigger=trigger,
@@ -470,6 +496,8 @@ async def workflow_sse_source(
             message_history=message_history,
             new_messages=new_messages,
             incognito=incognito,
+            bot_id=bot_id,
+            bot_name=bot_name,
             run_id=run_id,
             timezone=timezone,
             chat_model=chat_model,

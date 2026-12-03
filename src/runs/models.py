@@ -54,8 +54,10 @@ class RunJob(BaseModel):
     assistant_message_id: str | None = None
     kind: RunKind = "chat"
     # OpenRouter model id picked for a `chat` turn, stored on the chat.
-    # Omitted -> default. Scheduled runs use the stored model.
+    # Omitted -> keeps chat.model_id (null falls back to bot/server default).
     model_id: str | None = None
+    # Optional Korgi bot id when starting a new bot chat.
+    bot_id: str | None = None
     timezone: str | None = None
     # The client's view of the chat; either it or the chat row marking the
     # chat incognito is enough.

@@ -1,19 +1,10 @@
 from __future__ import annotations
 
-import tempfile
 import unittest
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
-from auth_fakes import ADMIN_SETTINGS
-from openrouter_fakes import OPENROUTER_SETTINGS
-from secret_fakes import SECRET_SETTINGS
-from storage_fakes import S3_SETTINGS
-
-from src.core.persona import PersonaDocument, PersonaStore
-from src.core.settings import Settings
 from src.deps import RunDeps
 from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
 from src.domain.user_memory.models import MAX_MEMORY_CONTENT_CHARS, AddMemoryResult
@@ -30,6 +21,7 @@ def _ctx(
     *,
     thread_id: str = "chat-1",
     resource_id: str | None = "user-1",
+    bot_id: str | None = None,
     incognito: bool = False,
     run_id: str | None = "run-1",
     tool_call_id: str | None = "tc-1",
@@ -38,70 +30,12 @@ def _ctx(
         deps=RunDeps(
             thread_id=thread_id,
             resource_id=resource_id,
+            bot_id=bot_id,
             incognito=incognito,
             run_id=run_id,
         ),
         tool_call_id=tool_call_id,
     )
-
-
-class TestPersonaStoreFileMode(unittest.IsolatedAsyncioTestCase):
-    async def test_missing_file_returns_empty_document(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            store = PersonaStore(Path(tmp) / "nested" / "SOUL.md")
-            doc = await store.get("user-1")
-            self.assertEqual(doc.content, "")
-            self.assertIsNone(doc.updated_at)
-
-    async def test_put_creates_parents_writes_atomically_and_reads_back(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "nested" / "SOUL.md"
-            store = PersonaStore(target)
-            written = await store.put("user-1", "# Persona\nBe concise.\n")
-            self.assertEqual(written.content, "# Persona\nBe concise.\n")
-            self.assertIsNotNone(written.updated_at)
-            self.assertEqual(target.read_text(encoding="utf-8"), "# Persona\nBe concise.\n")
-
-            loaded = await store.get("user-1")
-            self.assertEqual(loaded.content, "# Persona\nBe concise.\n")
-            self.assertIsNotNone(loaded.updated_at)
-
-    async def test_put_fsyncs_parent_directories_and_propagates_sync_errors(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "nested" / "deep" / "SOUL.md"
-            store = PersonaStore(target)
-            synced: list[Path] = []
-            with patch(
-                "src.core.persona._fsync_dir",
-                side_effect=lambda directory: synced.append(directory),
-            ):
-                await store.put("user-1", "Be brief.")
-            self.assertIn(root, synced)
-            self.assertIn(root / "nested", synced)
-            self.assertIn(target.parent, synced)
-            # Final fsync is on target.parent after os.replace.
-            self.assertEqual(synced[-1], target.parent)
-
-            with (
-                patch("src.core.persona._fsync_dir", side_effect=OSError("fsync failed")),
-                self.assertRaises(OSError),
-            ):
-                await store.put("user-1", "Should fail")
-
-    def test_settings_normalizes_persona_path(self) -> None:
-        base = dict(
-            _env_file=None,
-            database_url="postgres://db/app",
-            **S3_SETTINGS,
-            **OPENROUTER_SETTINGS,
-            **SECRET_SETTINGS,
-            **ADMIN_SETTINGS,
-        )
-        blank = Settings(**base, persona_path="   ")  # type: ignore[call-arg]
-        self.assertIsNone(blank.persona_path)
-        configured = Settings(**base, persona_path="  /data/SOUL.md  ")  # type: ignore[call-arg]
-        self.assertEqual(configured.persona_path, "/data/SOUL.md")
 
 
 class TestMemoryToolUnit(unittest.IsolatedAsyncioTestCase):
@@ -219,7 +153,7 @@ class TestSearchChatsToolUnit(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsInstance(result, SearchChatsSuccess)
         search_mock.assert_awaited_once_with(
-            "user-1", "budget", exclude_chat_id="chat-current", limit=3
+            "user-1", "budget", bot_id=None, exclude_chat_id="chat-current", limit=3
         )
         self.assertEqual(len(result.results), 1)
         self.assertEqual(
@@ -239,7 +173,7 @@ class TestSearchChatsToolUnit(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsInstance(result, SearchChatsSuccess)
         search_mock.assert_awaited_once_with(
-            "user-1", "budget", exclude_chat_id=None, limit=5
+            "user-1", "budget", bot_id=None, exclude_chat_id=None, limit=5
         )
 
 
@@ -248,7 +182,7 @@ class TestRunnerPersonaAndMemoryLoading(unittest.IsolatedAsyncioTestCase):
         self,
         *,
         incognito: bool,
-        persona_store: MagicMock,
+        persona_mock: AsyncMock,
         memories_mock: AsyncMock,
     ) -> str:
         seen: dict[str, str] = {}
@@ -262,7 +196,7 @@ class TestRunnerPersonaAndMemoryLoading(unittest.IsolatedAsyncioTestCase):
                 "src.workflow.runner.MessageRepository.list_history_rows",
                 AsyncMock(return_value=[]),
             ),
-            patch("src.workflow.runner.get_persona_store", return_value=persona_store),
+            patch("src.workflow.runner.UserRepository.get_persona", persona_mock),
             patch(
                 "src.workflow.runner.UserMemoryRepository.list_for_user",
                 memories_mock,
@@ -283,41 +217,34 @@ class TestRunnerPersonaAndMemoryLoading(unittest.IsolatedAsyncioTestCase):
         return seen["instructions"]
 
     async def test_normal_run_loads_persona_and_user_memory(self) -> None:
-        persona_store = MagicMock()
-        persona_store.get = AsyncMock(
-            return_value=PersonaDocument(content="Always be direct.", updated_at=None)
-        )
+        persona = AsyncMock(return_value=("Always be direct.", None))
         memories = AsyncMock(
             return_value=[SimpleNamespace(id="m1", content="Works in Berlin")]
         )
         instructions = await self._run_and_capture_instructions(
-            incognito=False, persona_store=persona_store, memories_mock=memories
+            incognito=False, persona_mock=persona, memories_mock=memories
         )
         self.assertIn("Persona:\nAlways be direct.", instructions)
         self.assertIn("[m1] Works in Berlin", instructions)
-        memories.assert_awaited_once_with("u-1")
+        memories.assert_awaited_once_with("u-1", bot_id=None)
 
     async def test_incognito_run_loads_persona_but_skips_user_memory(self) -> None:
-        persona_store = MagicMock()
-        persona_store.get = AsyncMock(
-            return_value=PersonaDocument(content="Always be direct.", updated_at=None)
-        )
+        persona = AsyncMock(return_value=("Always be direct.", None))
         memories = AsyncMock(
             return_value=[SimpleNamespace(id="m1", content="Works in Berlin")]
         )
         instructions = await self._run_and_capture_instructions(
-            incognito=True, persona_store=persona_store, memories_mock=memories
+            incognito=True, persona_mock=persona, memories_mock=memories
         )
         self.assertIn("Persona:\nAlways be direct.", instructions)
         self.assertNotIn("Works in Berlin", instructions)
         memories.assert_not_awaited()
 
     async def test_persona_and_memory_failures_do_not_break_run(self) -> None:
-        persona_store = MagicMock()
-        persona_store.get = AsyncMock(side_effect=OSError("disk error"))
+        persona = AsyncMock(side_effect=OSError("db error"))
         memories = AsyncMock(side_effect=RuntimeError("db hiccup"))
         instructions = await self._run_and_capture_instructions(
-            incognito=False, persona_store=persona_store, memories_mock=memories
+            incognito=False, persona_mock=persona, memories_mock=memories
         )
         self.assertIn("Today's date:", instructions)
         self.assertNotIn("Persona:", instructions)

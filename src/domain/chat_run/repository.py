@@ -20,7 +20,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 
 from src.db.engine import session_scope
-from src.db.models import ChatRun, File, Message, RunRequest, ScheduledJob
+from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob
 from src.domain.chat_run.models import (
     RUN_FAILED,
     RUN_INTERRUPTED,
@@ -66,6 +66,7 @@ class ChatRunRepository:
                     chat_id=run.chat_id,
                     parent_run_id=run.parent_run_id,
                     user_id=run.user_id,
+                    bot_id=run.bot_id,
                     status=RUN_RUNNING,
                     trigger=run.trigger,
                     agent_type=run.agent_type,
@@ -818,10 +819,14 @@ class ChatRunRepository:
         cost_usd = func.sum(
             func.coalesce(call.c.value["costUsd"].astext.cast(Numeric), 0)
         ).label("cost_usd")
+        bot_id = ChatRun.bot_id.label("bot_id")
+        bot_name = Bot.name.label("bot_name")
         by_day_and_model = (
             select(
                 day,
                 model,
+                bot_id,
+                bot_name,
                 func.count(distinct(ChatRun.id)).label("runs"),
                 ChatRunRepository._sum_int(call.c.value["requests"]).label("requests"),
                 ChatRunRepository._sum_int(call.c.value["tokens"]["input"]).label("input_tokens"),
@@ -829,10 +834,11 @@ class ChatRunRepository:
                 cost_usd,
             )
             .select_from(ChatRun)
+            .outerjoin(Bot, Bot.id == ChatRun.bot_id)
             .join(call, true())
             .where(*in_window)
-            .group_by(day, model)
-            .order_by(day.desc(), cost_usd.desc(), model)
+            .group_by(day, model, bot_id, bot_name)
+            .order_by(day.desc(), cost_usd.desc(), model, bot_id.nulls_first())
         )
         run_count = (
             select(func.count())
@@ -855,6 +861,8 @@ class ChatRunRepository:
                     input_tokens=row.input_tokens,
                     output_tokens=row.output_tokens,
                     cost_usd=row.cost_usd,
+                    bot_id=row.bot_id,
+                    bot_name=row.bot_name,
                 )
                 for row in rows
             ],

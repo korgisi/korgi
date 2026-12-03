@@ -29,6 +29,10 @@ class SendMessageRequest(ApiModel):
         default=None,
         description="OpenRouter model id for this chat; omitted keeps the chat's model.",
     )
+    bot_id: str | None = Field(
+        default=None,
+        description="Optional Korgi bot id; only honoured when the message creates a new chat.",
+    )
     is_incognito: bool = Field(
         default=False,
         description="Only honoured when the message creates the chat.",

@@ -13,6 +13,10 @@ class ChatSummary(ApiModel):
     """A chat without its messages."""
 
     id: str
+    bot_id: str | None = Field(
+        default=None,
+        description="Korgi bot id; null for regular chats.",
+    )
     title: str
     model_id: str | None = Field(description="OpenRouter model id; null = the default.")
     is_incognito: bool

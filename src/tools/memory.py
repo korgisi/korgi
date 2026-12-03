@@ -103,6 +103,7 @@ async def memory(
             user_id=user_id,
             content=cleaned,
             max_memories=MAX_MEMORIES_PER_USER,
+            bot_id=ctx.deps.bot_id,
             source_chat_id=ctx.deps.thread_id or None,
             memory_id=row_id,
         )
@@ -143,7 +144,10 @@ async def memory(
                 ),
             )
         updated = await UserMemoryRepository.update_owned(
-            memory_id=cleaned_id, user_id=user_id, content=cleaned
+            memory_id=cleaned_id,
+            user_id=user_id,
+            content=cleaned,
+            bot_id=ctx.deps.bot_id,
         )
         if updated is None:
             return MemoryError(
@@ -156,7 +160,9 @@ async def memory(
             content=updated.content,
         )
 
-    deleted = await UserMemoryRepository.delete_owned(cleaned_id, user_id)
+    deleted = await UserMemoryRepository.delete_owned(
+        cleaned_id, user_id, bot_id=ctx.deps.bot_id
+    )
     if not deleted:
         return MemoryError(
             error="memory_not_found",

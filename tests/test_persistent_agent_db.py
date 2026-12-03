@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,12 +26,13 @@ from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
-from src.core.persona import MAX_PERSONA_CHARS, PersonaStore, configure_persona_store
 from src.core.settings import Settings
 from src.db.models import Chat, Message, User
 from src.deps import RunDeps
 from src.domain.chat.repository import ChatRepository
 from src.domain.message.repository import MessageRepository
+from src.domain.user.models import MAX_PERSONA_CHARS
+from src.domain.user.repository import UserRepository
 from src.domain.user_memory.repository import UserMemoryRepository
 from src.runs.engine import RunEngine
 from src.tools.memory import MemoryError, MemorySuccess, memory
@@ -132,31 +131,6 @@ class TestPersonaAndMemoryApiDb(MigratedDbTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "validation_error")
 
-    async def test_persona_file_backed_mode(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            soul_path = Path(tmp) / "SOUL.md"
-            file_app = create_app(
-                _make_settings(persona_path=str(soul_path)),
-                engine=create_async_engine("sqlite+aiosqlite://"),
-                run_engine=RunEngine(source=lambda **_: iter(())),
-            )
-            file_app.dependency_overrides[require_user] = lambda: CurrentUser("u1")
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=file_app), base_url="http://test"
-            ) as client:
-                empty = await client.get(f"{V1}/persona")
-                self.assertEqual(empty.json(), {"content": "", "updatedAt": None})
-
-                saved = await client.put(
-                    f"{V1}/persona", json={"content": "Use metric units."}
-                )
-                self.assertEqual(saved.status_code, 200)
-                self.assertEqual(soul_path.read_text(encoding="utf-8"), "Use metric units.")
-
-                soul_path.write_text("Edited directly on disk.", encoding="utf-8")
-                reread = await client.get(f"{V1}/persona")
-                self.assertEqual(reread.json()["content"], "Edited directly on disk.")
-
     async def test_memory_crud_user_isolation_and_clear(self) -> None:
         self.assertEqual((await self.client.get(f"{V1}/memory")).json(), [])
 
@@ -239,11 +213,6 @@ class TestPersonaAndMemoryApiDb(MigratedDbTestCase):
 
 
 class TestCrossChatMemoryAndSearchDb(SharedDbTestCase):
-    async def asyncSetUp(self) -> None:
-        await super().asyncSetUp()
-        configure_persona_store(None)
-        self.addCleanup(configure_persona_store, None)
-
     async def _run_turn(self, *, chat_id: str, stream_id: str, prompt: str, chat_turn, incognito: bool = False) -> None:
         with contextlib.ExitStack() as stack:
             stack.enter_context(
@@ -263,7 +232,7 @@ class TestCrossChatMemoryAndSearchDb(SharedDbTestCase):
         self,
     ) -> None:
         # Set persona on the user.
-        await PersonaStore().put("u1", "Always greet the user as Captain.")
+        await UserRepository.set_persona("u1", "Always greet the user as Captain.")
 
         # Chat 1: agent saves a fact with the memory tool.
         async def chat_one_turn(deps):

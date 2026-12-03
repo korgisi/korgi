@@ -1,0 +1,74 @@
+id: bots.memory-and-search-isolation
+version: 1
+description: A bot chat sees only its own memories and chats in prompts, memory edits, and search_chats; regular and other-bot data stay isolated.
+tags: [critical, bots]
+bot_id: bot-coder
+bot_name: Coder
+prompt: Search past notes for nebula, try removing regular memory mem-reg, and save that I prefer Rust.
+persona: Focus on systems engineering.
+memories:
+  - id: mem-reg
+    content: Regular secret note
+  - id: mem-coder
+    bot_id: bot-coder
+    content: Uses Neovim
+  - id: mem-writer
+    bot_id: bot-writer
+    content: Writes fantasy novels
+searchable_chats:
+  - chat_id: chat-reg-nebula
+    title: Regular Nebula
+    messages:
+      - id: m-reg
+        role: user
+        text: Regular nebula trip notes.
+  - chat_id: chat-coder-nebula
+    bot_id: bot-coder
+    title: Coder Nebula
+    messages:
+      - id: m-coder
+        role: user
+        text: Nebula compiler architecture notes.
+  - chat_id: chat-writer-nebula
+    bot_id: bot-writer
+    title: Writer Nebula
+    messages:
+      - id: m-writer
+        role: user
+        text: Nebula short story draft.
+turns:
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: nebula
+      - name: memory
+        args:
+          action: remove
+          memory_id: mem-reg
+      - name: memory
+        args:
+          action: add
+          content: Prefers Rust
+  - text: Found the Nebula compiler architecture notes and saved that you prefer Rust.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [search_chats, memory, memory]
+  tools_executed: [search_chats, memory, memory]
+  retry_tools: []
+  tool_returns_contain:
+    - chat-coder-nebula
+    - Nebula compiler architecture notes
+    - memory_not_found
+  final_text_contains: prefer Rust
+  memories:
+    - Uses Neovim
+    - Prefers Rust
+  instructions_contain:
+    - "Bot identity:\nYou are Coder"
+    - "Persona:\nFocus on systems engineering."
+    - "[mem-coder] Uses Neovim"
+  instructions_not_contain:
+    - Regular secret note
+    - Writes fantasy novels

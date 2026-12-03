@@ -22,7 +22,6 @@ from src.core.openrouter import (
     OpenRouterError,
     OpenRouterKeyRejectedError,
 )
-from src.core.persona import PersonaStore, configure_persona_store
 from src.core.push import configure_push_relay
 from src.core.run_limits import configure_child_run_limits, configure_run_limits
 from src.core.scheduler import Scheduler
@@ -81,7 +80,6 @@ def main() -> None:
     configure_run_limits(settings.run_limits)
     configure_child_run_limits(settings.child_run_limits)
     configure_secrets(settings.secret_key.get_secret_value())
-    configure_persona_store(PersonaStore(settings.persona_path))
     configure_push_relay(
         settings.push_relay_url,
         settings.push_relay_secret.get_secret_value()

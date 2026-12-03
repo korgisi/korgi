@@ -1,0 +1,45 @@
+id: bots.regular-chat-zero-bots
+version: 1
+description: Regular chat with no bot configured uses regular persona, memory, and chat search cleanly.
+tags: [critical, bots]
+prompt: What did we decide earlier about the deploy region, and remember I use dark mode.
+persona: Be concise and practical.
+memories:
+  - id: mem-reg-1
+    content: Lives in Ljubljana
+searchable_chats:
+  - chat_id: chat-reg-deploy
+    title: Deploy notes
+    messages:
+      - id: m-1
+        role: user
+        text: Let's deploy in the fra region.
+turns:
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: deploy region
+      - name: memory
+        args:
+          action: add
+          content: Uses dark mode
+  - text: You decided on the fra region, and I remembered that you use dark mode.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [search_chats, memory]
+  tools_executed: [search_chats, memory]
+  retry_tools: []
+  tool_returns_contain:
+    - chat-reg-deploy
+    - fra region
+  final_text_contains: fra region
+  memories:
+    - Lives in Ljubljana
+    - Uses dark mode
+  instructions_contain:
+    - "Persona:\nBe concise and practical."
+    - "[mem-reg-1] Lives in Ljubljana"
+  instructions_not_contain:
+    - "Bot identity:"

@@ -16,7 +16,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from src.core.persona import PersonaDocument
 from src.workflow.runner import workflow_sse_source
 
 
@@ -38,13 +37,10 @@ class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
         self.record_compaction = AsyncMock(return_value=None)
         self.abort_event = asyncio.Event()
         self.history_rows = AsyncMock(return_value=[])
-        self.persona_store = MagicMock()
-        self.persona_store.get = AsyncMock(
-            return_value=PersonaDocument(content="", updated_at=None)
-        )
+        self.user_persona = AsyncMock(return_value=("", None))
         self.user_memories = AsyncMock(return_value=[])
         for p in (
-            patch("src.workflow.runner.get_persona_store", return_value=self.persona_store),
+            patch("src.workflow.runner.UserRepository.get_persona", self.user_persona),
             patch(
                 "src.workflow.runner.UserMemoryRepository.list_for_user",
                 self.user_memories,
@@ -477,9 +473,7 @@ class TestWorkflowRunnerPersistence(RunnerTestCase):
     async def test_incognito_omits_user_memory_from_instructions(self) -> None:
         from types import SimpleNamespace
 
-        self.persona_store.get.return_value = PersonaDocument(
-            content="Stay direct.", updated_at=None
-        )
+        self.user_persona.return_value = ("Stay direct.", None)
         self.user_memories.return_value = [
             SimpleNamespace(id="mem-secret", content="Lives in Berlin")
         ]

@@ -31,6 +31,8 @@ class UsageService:
             UsageEntry(
                 date=row.day,
                 model=row.model,
+                bot_id=row.bot_id,
+                bot_name=row.bot_name,
                 runs=row.runs,
                 requests=row.requests,
                 input_tokens=row.input_tokens,
