@@ -96,12 +96,21 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         return Rejected("chat_not_found", CHAT_NOT_FOUND_TEXT)
 
     bot: Bot | None
-    if chat.bot_id is None:
+    effective_bot_id: str | None
+    if job.target_bot_id is not None:
+        bot = await _load_bot(job.target_bot_id, job.user_id)
+        if bot is None:
+            return Rejected("bot_not_found", BOT_NOT_FOUND_TEXT)
+        effective_bot_id = bot.id
+    elif chat.bot_id is None:
         bot = None
+        effective_bot_id = None
     elif requested_bot is not None and requested_bot.id == chat.bot_id:
         bot = requested_bot
+        effective_bot_id = chat.bot_id
     else:
         bot = await _load_bot(chat.bot_id, job.user_id)
+        effective_bot_id = chat.bot_id
 
     incognito = chat.is_incognito or job.is_incognito
     explicit_model = job.model_id.strip() if isinstance(job.model_id, str) and job.model_id.strip() else None
@@ -109,11 +118,16 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
     if job.from_queue:
         if explicit_model is not None and chat.model_id != explicit_model:
             await ChatRepository.set_model(chat.id, explicit_model)
-        resolved_model = chat_model_id(
-            explicit_model
-            or chat.model_id
-            or (bot.default_model_id if bot is not None else None)
-        )
+        if job.target_bot_id is not None and bot is not None:
+            resolved_model = chat_model_id(
+                explicit_model or bot.default_model_id or chat.model_id
+            )
+        else:
+            resolved_model = chat_model_id(
+                explicit_model
+                or chat.model_id
+                or (bot.default_model_id if bot is not None else None)
+            )
         prompt = (
             job.prompt
             if job.prompt is not None
@@ -123,7 +137,7 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
             prompt=prompt,
             chat_model=to_openrouter_model(resolved_model),
             incognito=incognito,
-            bot_id=chat.bot_id,
+            bot_id=effective_bot_id,
             bot_name=bot.name if bot is not None else None,
             bot_persona=bot.persona if bot is not None else None,
         )
@@ -131,11 +145,16 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
     if job.kind == "chat":
         if not created and explicit_model is not None and chat.model_id != explicit_model:
             await ChatRepository.set_model(chat.id, explicit_model)
-        resolved_model = chat_model_id(
-            explicit_model
-            or chat.model_id
-            or (bot.default_model_id if bot is not None else None)
-        )
+        if job.target_bot_id is not None and bot is not None:
+            resolved_model = chat_model_id(
+                explicit_model or bot.default_model_id or chat.model_id
+            )
+        else:
+            resolved_model = chat_model_id(
+                explicit_model
+                or chat.model_id
+                or (bot.default_model_id if bot is not None else None)
+            )
         # Incognito chats never show up in a listing, so no title.
         if created and not incognito:
             await defer_chat_title(
@@ -168,7 +187,7 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         prompt=extract_last_user_message(processed),
         chat_model=to_openrouter_model(resolved_model),
         incognito=incognito,
-        bot_id=chat.bot_id,
+        bot_id=effective_bot_id,
         bot_name=bot.name if bot is not None else None,
         bot_persona=bot.persona if bot is not None else None,
     )

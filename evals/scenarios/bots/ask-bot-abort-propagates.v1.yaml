@@ -1,0 +1,32 @@
+id: bots.ask-bot-abort-propagates
+version: 1
+description: Setting abort_event while ask_bot is running aborts the consulted bot, emits aborted data-bot-call, and stops the parent run.
+tags: [critical, bots]
+prompt: Ask Researcher for a deep report.
+bots:
+  - id: bot-researcher
+    name: Researcher
+    description: Deep researcher
+    persona: Be thorough.
+abort_after_bot_calls: 1
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Researcher
+          prompt: Investigate every detail.
+  - text: "Should never run after abort."
+bot_turns:
+  - - tool_calls:
+        - name: calculate
+          args:
+            expression: "2 + 2"
+    - text: "Should never run after abort."
+expect:
+  status: aborted
+  stop_reason: user_abort
+  model_calls: 1
+  child_runs_count: 1
+  child_statuses: [aborted]
+  child_stop_reasons: [user_abort]
+  bot_call_statuses: [running, aborted]

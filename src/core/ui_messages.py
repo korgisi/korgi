@@ -70,6 +70,13 @@ def run_message_metadata(run: ChatRun | None) -> dict[str, Any] | None:
         metadata["stopReason"] = run.stop_reason
     if run.provider_cost_usd is not None:
         metadata["cost"] = float(run.provider_cost_usd)
+    bot_id = getattr(run, "bot_id", None)
+    if bot_id is not None:
+        metadata["botId"] = bot_id
+        bot = getattr(run, "bot", None)
+        if bot is not None:
+            metadata["botName"] = bot.name
+            metadata["botAvatar"] = bot.avatar
     return metadata
 
 

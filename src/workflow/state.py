@@ -106,6 +106,14 @@ class WorkflowDeps:
     """True when child runs spawned by `task` should be persisted to `chat_run`."""
     subagent_runner: Callable[..., Awaitable[Any]] | None = None
     """Optional override for executing child sub-agent runs (used in tests/scenarios)."""
+    bot_call_chain: tuple[str, ...] = ()
+    """Bot ids already active in the current `ask_bot` call chain."""
+    stream_event_queue: asyncio.Queue[str | None] | None = None
+    """Top-level SSE event queue for nested `ask_bot` `data-bot-call` cards."""
+    bot_consult_runner: Callable[..., Awaitable[Any]] | None = None
+    """Optional override for executing `ask_bot` consultations (used in tests/scenarios)."""
+    enqueue_bot_handoff: Callable[..., Awaitable[Any]] | None = None
+    """Callback for `hand_off_to_bot` to enqueue a visible follow-on turn."""
     resuming: bool = False
     """True when continuing an interrupted run from stored steps (`message_history`
     already includes this run's stored messages)."""

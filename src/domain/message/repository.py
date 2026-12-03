@@ -16,6 +16,7 @@ from src.domain.message.models import (
     CancelQueuedOutcome,
     ChatSearchResult,
     ChatSearchSnippet,
+    EnqueueHandoffResult,
     QueuedMessageRecord,
 )
 
@@ -67,6 +68,7 @@ class MessageRepository:
                     seq=0,
                     queue_mode=record.mode,
                     queue_status=QUEUE_STATUS_QUEUED,
+                    target_bot_id=record.target_bot_id,
                     run_id=record.run_id,
                     created_at=now,
                 )
@@ -87,6 +89,105 @@ class MessageRepository:
             if row is None:
                 raise LookupError(f"Queued message '{record.id}' vanished right after insert")
             return row, inserted_id is not None
+
+    @staticmethod
+    async def enqueue_bot_handoff(
+        record: QueuedMessageRecord, *, max_consecutive: int
+    ) -> EnqueueHandoffResult:
+        """Atomically enqueue a bot-to-bot handoff turn if fewer than
+        `max_consecutive` consecutive handoffs have occurred since the last
+        human user message in `record.chat_id`."""
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            chat_id = await session.scalar(
+                select(Chat.id).where(Chat.id == record.chat_id).with_for_update()
+            )
+            if chat_id is None:
+                raise LookupError(f"Chat '{record.chat_id}' not found")
+
+            existing = await session.get(Message, record.id)
+            if existing is not None:
+                return EnqueueHandoffResult(row=existing, created=False)
+
+            recent_target_bots = list(
+                await session.scalars(
+                    select(Message.target_bot_id)
+                    .where(
+                        Message.chat_id == record.chat_id,
+                        Message.role == "user",
+                    )
+                    .order_by(
+                        Message.created_at.desc(),
+                        Message.seq.desc(),
+                        Message.id.desc(),
+                    )
+                    .limit(max_consecutive + 1)
+                )
+            )
+            consecutive = 0
+            for target_bot_id in recent_target_bots:
+                if target_bot_id is None:
+                    break
+                consecutive += 1
+            if consecutive >= max_consecutive:
+                return EnqueueHandoffResult(row=None, created=False, limit_reached=True)
+
+            latest_ts = await session.scalar(
+                select(func.max(Message.created_at)).where(
+                    Message.chat_id == record.chat_id
+                )
+            )
+            stamp = (
+                max(now, latest_ts + timedelta(microseconds=1))
+                if latest_ts is not None
+                else now
+            )
+            row = Message(
+                id=record.id,
+                chat_id=record.chat_id,
+                user_id=record.user_id,
+                role="user",
+                content=record.content,
+                kind=record.kind,
+                seq=0,
+                queue_mode=record.mode,
+                queue_status=QUEUE_STATUS_QUEUED,
+                target_bot_id=record.target_bot_id,
+                run_id=record.run_id,
+                created_at=stamp,
+            )
+            session.add(row)
+            await session.flush()
+            return EnqueueHandoffResult(row=row, created=True)
+
+    @staticmethod
+    async def list_handoff_queued_chat_ids() -> list[str]:
+        """Distinct chat ids that currently have pending queued bot handoffs."""
+        async with session_scope() as session:
+            ids = await session.scalars(
+                select(Message.chat_id)
+                .where(
+                    Message.queue_status == QUEUE_STATUS_QUEUED,
+                    Message.target_bot_id.is_not(None),
+                )
+                .distinct()
+            )
+            return list(ids)
+
+    @staticmethod
+    async def cancel_queued_bot_handoffs(chat_id: str) -> list[str]:
+        """Delete all pending queued bot handoffs for `chat_id` (e.g. on Stop)."""
+        async with session_scope() as session:
+            ids = await session.scalars(
+                delete(Message)
+                .where(
+                    Message.chat_id == chat_id,
+                    Message.queue_status == QUEUE_STATUS_QUEUED,
+                    Message.target_bot_id.is_not(None),
+                )
+                .returning(Message.id)
+            )
+            return list(ids)
 
     @staticmethod
     async def list_queued(
@@ -213,6 +314,28 @@ class MessageRepository:
             return row
 
     @staticmethod
+    async def claim_next_queued_human(chat_id: str) -> Message | None:
+        """Atomically claim the oldest pending human-authored queued message
+        (`target_bot_id IS NULL`) for `chat_id`, skipping bot handoffs."""
+        async with session_scope() as session:
+            row = await session.scalar(
+                select(Message)
+                .where(
+                    Message.chat_id == chat_id,
+                    Message.queue_status == QUEUE_STATUS_QUEUED,
+                    Message.target_bot_id.is_(None),
+                )
+                .order_by(Message.created_at, Message.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            if row is None:
+                return None
+            row.queue_status = QUEUE_STATUS_STARTING
+            await session.flush()
+            return row
+
+    @staticmethod
     async def cancel_queued(
         chat_id: str, message_id: str, user_id: str
     ) -> tuple[CancelQueuedOutcome, str | None]:
@@ -275,6 +398,7 @@ class MessageRepository:
 
             latest_summary = await session.scalar(
                 select(Message)
+                .options(joinedload(Message.run).joinedload(ChatRun.bot))
                 .where(*filters, Message.is_summary.is_(True))
                 .order_by(
                     Message.created_at.desc(), Message.seq.desc(), Message.id.desc()
@@ -283,12 +407,16 @@ class MessageRepository:
             )
             if latest_summary is None:
                 rows = await session.scalars(
-                    select(Message).where(*filters).order_by(*CHAT_ORDER)
+                    select(Message)
+                    .options(joinedload(Message.run).joinedload(ChatRun.bot))
+                    .where(*filters)
+                    .order_by(*CHAT_ORDER)
                 )
                 return list(rows)
 
             tail = await session.scalars(
                 select(Message)
+                .options(joinedload(Message.run).joinedload(ChatRun.bot))
                 .where(
                     *filters,
                     Message.compacted.is_(False),
@@ -413,11 +541,11 @@ class MessageRepository:
 
     @staticmethod
     async def list_chat_rows(chat_id: str) -> list[Message]:
-        """Every delivered row of the chat in chat order, each with its run loaded."""
+        """Every delivered row of the chat in chat order, each with its run and bot loaded."""
         async with session_scope() as session:
             rows = await session.scalars(
                 select(Message)
-                .options(joinedload(Message.run))
+                .options(joinedload(Message.run).joinedload(ChatRun.bot))
                 .where(Message.chat_id == chat_id, DELIVERED_FILTER)
                 .order_by(*CHAT_ORDER)
             )
@@ -434,7 +562,7 @@ class MessageRepository:
             all_rows = list(
                 await session.scalars(
                     select(Message)
-                    .options(joinedload(Message.run))
+                    .options(joinedload(Message.run).joinedload(ChatRun.bot))
                     .where(Message.chat_id == chat_id)
                     .order_by(*CHAT_ORDER)
                 )
@@ -479,7 +607,11 @@ class MessageRepository:
             ).first()
             if target is None or target.run_id is None:
                 return None
-            run = await session.get(ChatRun, target.run_id)
+            run = await session.scalar(
+                select(ChatRun)
+                .options(joinedload(ChatRun.bot))
+                .where(ChatRun.id == target.run_id)
+            )
             rows = await session.scalars(
                 select(Message)
                 .where(Message.run_id == target.run_id, Message.role == "assistant")

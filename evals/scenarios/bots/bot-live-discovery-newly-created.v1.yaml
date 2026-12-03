@@ -1,0 +1,71 @@
+id: bots.live-discovery-newly-created
+version: 1
+description: Bots created after a chat has already started are immediately discovered via list_bots and callable via ask_bot by name.
+tags: [critical, bots]
+prompt: Check which bots exist, then consult Coder once new bots are created.
+bots: []
+add_bots_before_call:
+  - call: 2
+    bots:
+      - id: bot-1
+        name: Coder
+        description: Reviews code and architecture
+        avatar: "💻"
+        persona: Be terse and focus on bugs.
+        default_model_id: anthropic/claude-sonnet-4
+      - id: bot-2
+        name: Researcher
+        description: Gathers and verifies facts
+      - id: bot-3
+        name: Critic
+        description: Challenges weak assumptions
+      - id: bot-4
+        name: Writer
+        description: Edits prose
+      - id: bot-5
+        name: Designer
+        description: Reviews UX flows
+turns:
+  - tool_calls:
+      - name: list_bots
+        args: {}
+  - tool_calls:
+      - name: list_bots
+        args: {}
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: coder
+          prompt: Review this function for off-by-one bugs.
+  - text: "Coder reviewed it and confirmed the boundary condition looks safe."
+bot_turns:
+  - - text: "Checked the loop bounds: no off-by-one bug found."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [list_bots, list_bots, ask_bot]
+  tools_executed: [list_bots, list_bots, ask_bot]
+  tool_call_returns_contain:
+    - tool: list_bots
+      call: 1
+      contains:
+        - '"bots":[]'
+    - tool: list_bots
+      call: 2
+      contains:
+        - Coder
+        - Researcher
+        - Critic
+        - Writer
+        - Designer
+    - tool: ask_bot
+      call: 1
+      contains:
+        - no off-by-one bug found
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_statuses: [completed]
+  bot_call_statuses: [running, completed]
+  bot_consult_models: [openrouter:anthropic/claude-sonnet-4]
+  final_text_contains: boundary condition looks safe

@@ -33,7 +33,7 @@ import contextvars
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -156,6 +156,7 @@ async def workflow_sse_source(
     interrupt_event: asyncio.Event | None = None,
     steer_event: asyncio.Event | None = None,
     on_run_started: Callable[[], None] | None = None,
+    enqueue_bot_handoff: Callable[..., Awaitable[Any]] | None = None,
     initial_events: Sequence[str] = (),
     limits: RunLimits | None = None,
     resume: bool = False,
@@ -200,6 +201,8 @@ async def workflow_sse_source(
             started_at = run_row.started_at
             if chat_model is None:
                 chat_model = run_row.model
+            if bot_id is None and getattr(run_row, "bot_id", None) is not None:
+                bot_id = run_row.bot_id
             trigger = run_row.trigger
             prior_calls = (run_row.usage or {}).get("calls")
             if isinstance(prior_calls, list):
@@ -245,7 +248,11 @@ async def workflow_sse_source(
         else:
             history_rows = await MessageRepository.list_history_rows(thread_id)
         message_history = prepare_chat_history(
-            rows_to_model_messages(history_rows),
+            rows_to_model_messages(
+                history_rows,
+                speaker_bot_id=bot_id,
+                attribute_other_bots=True,
+            ),
             resume=resume,
             run_compacted=run_compacted,
         )
@@ -506,6 +513,9 @@ async def workflow_sse_source(
             drain_steering=drain_steering,
             limits=limits,
             persist_child_runs=True,
+            bot_call_chain=(bot_id,) if bot_id is not None else (),
+            stream_event_queue=queue,
+            enqueue_bot_handoff=enqueue_bot_handoff,
             resuming=resume,
             existing_steps=list(completed_steps),
             deferred_tool_results=deferred_tool_results,

@@ -64,7 +64,10 @@ TOOL_GUIDANCE = """\
 - Use the `memory` tool to store durable, cross-chat facts about the user (preferences, background, recurring projects, names, location, communication style) when shared or when asked to remember something. Keep each fact concise, and update or remove outdated entries by their id rather than storing duplicates. Never save passwords, tokens, or transient one-off task details.
 - Use `search_chats` when the user refers to an earlier conversation or asks to recall something discussed in another chat.
 - For longer, multi-step requests (3+ distinct steps or multiple tool calls/deliverables), use `todo_write` to maintain a visible plan: mark the active step `in_progress`, update each item to `completed` (or `cancelled`) as it finishes, and leave every planned item resolved before giving the final answer. Use `todo_read` to inspect the existing list when continuing work across turns. Skip todos for simple single-step questions or quick reminders.
-- For focused multi-step research, isolated analysis, or independent parallel subtasks, you may delegate via the `task` tool with a self-contained prompt and an appropriate `agent_type` (`research`, `general`, or `analyst`). Child agents cannot see this conversation and cannot ask the user directly: if a `task` returns `status: "needs_input"` with `questions`, answer them yourself from the conversation context when you already know, or ask the user via the `question` tool.\
+- For focused multi-step research, isolated analysis, or independent parallel subtasks, you may delegate via the `task` tool with a self-contained prompt and an appropriate `agent_type` (`research`, `general`, or `analyst`). Child agents cannot see this conversation and cannot ask the user directly: if a `task` returns `status: "needs_input"` with `questions`, answer them yourself from the conversation context when you already know, or ask the user via the `question` tool.
+- User-created specialist bots can be created or renamed at any time. Whenever the user names another bot (in plain natural language) or a task benefits from a specialist bot, call `list_bots` first to discover the currently available bots by name and description — never assume which bots exist from earlier context.
+  - Use `ask_bot(bot_name, prompt)` for an in-turn consultation when you want a bot's expert input, review, or answer to fold into your own response. If `ask_bot` returns `status: "needs_input"` with `questions`, answer from conversation context when known or ask the user via `question`.
+  - Use `hand_off_to_bot(bot_name, message)` when the user wants another bot to speak directly as a visible turn in this conversation (for example, handing off to a specialist or having bots debate openly). Messages from other bots in conversation history are prefixed with `[Bot: <Name>]: `.\
 """
 
 DEFERRED_TASK_RULES = """\
@@ -231,6 +234,26 @@ processing using local tools only (no external network or MCP calls). Show key
 numbers and conclusions clearly for the parent assistant.\
 """
 
+_BOT_CONSULT_BASE = """\
+## Role: Consulted Korgi Bot
+
+Another assistant or bot in this workspace is consulting you for your
+expertise. Stay in character, follow your Bot identity, Persona, and User
+memory instructions, and return a clear, self-contained answer for the caller.
+
+Rules:
+- Focus directly on the consultation prompt and give a practical, complete answer.
+- Never fabricate facts, URLs, numbers, or tool outputs.
+- Use your own `memory` and `search_chats` tools when your personal notes or past
+  conversations help answer the prompt, and use `list_bots` / `ask_bot` only if
+  you genuinely need another specialist bot (never call yourself or a bot that
+  consulted you).
+- You CANNOT ask the user directly. If you are blocked on essential missing
+  context or a user decision that your tools cannot determine, call `ask_parent`
+  with concise structured questions so the caller can answer from conversation
+  context or ask the user.\
+"""
+
 
 def _join(*parts: str) -> str:
     return "\n\n".join(p for p in parts if p)
@@ -269,6 +292,14 @@ SUBAGENT_RESEARCH = _join(
 SUBAGENT_ANALYST = _join(
     _SUBAGENT_BASE,
     _SUBAGENT_ANALYST_ROLE,
+    SAFETY,
+    RESPONSE_STANDARDS,
+    ATTACHMENT_HANDLING,
+)
+
+BOT_CONSULT = _join(
+    _BOT_CONSULT_BASE,
+    LANGUAGE_RULES,
     SAFETY,
     RESPONSE_STANDARDS,
     ATTACHMENT_HANDLING,

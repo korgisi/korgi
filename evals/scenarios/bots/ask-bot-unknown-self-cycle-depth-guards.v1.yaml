@@ -1,0 +1,82 @@
+id: bots.ask-bot-unknown-self-cycle-depth-guards
+version: 1
+description: Unknown bot names return a helpful error suggesting list_bots; self-calls, cycles (A -> B -> A), and depth > 3 (A -> B -> C -> D) are blocked deterministically.
+tags: [critical, bots]
+prompt: Try consulting an unknown bot, then test nested bot calls with self-call, cycle, and depth limit.
+bots:
+  - id: bot-a
+    name: Alpha
+    persona: You are Alpha.
+  - id: bot-b
+    name: Beta
+    persona: You are Beta.
+  - id: bot-c
+    name: Gamma
+    persona: You are Gamma.
+  - id: bot-d
+    name: Delta
+    persona: You are Delta.
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Ghost
+          prompt: Hello?
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Alpha
+          prompt: Run the chain check.
+  - text: "Verified unknown bot, self-call, cycle, and depth > 3 were all blocked."
+bot_turns:
+  # Alpha (depth 1): tries self-call (blocked), then calls Beta (depth 2)
+  - - tool_calls:
+        - name: ask_bot
+          args:
+            bot_name: Alpha
+            prompt: Self call
+    - tool_calls:
+        - name: ask_bot
+          args:
+            bot_name: Beta
+            prompt: Continue chain
+    - text: "Alpha done: self-call blocked and Beta reported cycle + depth guards."
+  # Beta (depth 2): tries cycle back to Alpha (blocked), then calls Gamma (depth 3)
+  - - tool_calls:
+        - name: ask_bot
+          args:
+            bot_name: Alpha
+            prompt: Cycle back
+    - tool_calls:
+        - name: ask_bot
+          args:
+            bot_name: Gamma
+            prompt: Try depth 4
+    - text: "Beta done: cycle to Alpha blocked and Gamma hit max depth."
+  # Gamma (depth 3): tries calling Delta (depth 4 > 3 -> blocked)
+  - - tool_calls:
+        - name: ask_bot
+          args:
+            bot_name: Delta
+            prompt: Too deep
+    - text: "Gamma done: Delta blocked by max_bot_call_depth_exceeded."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [ask_bot, ask_bot]
+  tools_executed: [ask_bot, ask_bot]
+  tool_call_returns_contain:
+    - tool: ask_bot
+      call: 1
+      contains:
+        - bot_not_found
+        - list_bots
+    - tool: ask_bot
+      call: 2
+      contains:
+        - Alpha done
+  child_runs_count: 3
+  child_statuses: [completed, completed, completed]
+  bot_call_events_count: 6
+  final_text_contains: depth > 3 were all blocked

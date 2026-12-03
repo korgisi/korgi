@@ -1,0 +1,62 @@
+id: bots.hand-off-to-bot-and-limit
+version: 1
+description: hand_off_to_bot validates unknown bot names and self-handoffs, queues visible turns up to MAX_BOT_HANDOFFS (4), and deterministically blocks the 5th consecutive handoff.
+tags: [critical, bots]
+bot_id: bot-researcher
+bot_name: Researcher
+prompt: Hand off to Critic after checking invalid targets, and stop once the autonomous handoff cap is reached.
+bots:
+  - id: bot-researcher
+    name: Researcher
+    description: Fact finder
+  - id: bot-critic
+    name: Critic
+    description: Skeptical reviewer
+initial_consecutive_handoffs: 3
+turns:
+  - tool_calls:
+      - name: hand_off_to_bot
+        args:
+          bot_name: MissingBot
+          message: Please respond.
+      - name: hand_off_to_bot
+        args:
+          bot_name: Researcher
+          message: Self handoff should fail.
+      - name: hand_off_to_bot
+        args:
+          bot_name: critic
+          message: Please critique my findings.
+  - tool_calls:
+      - name: hand_off_to_bot
+        args:
+          bot_name: Critic
+          message: One more handoff over the cap.
+  - text: "Handed off to Critic once; further autonomous handoffs wait for the user."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [hand_off_to_bot, hand_off_to_bot, hand_off_to_bot, hand_off_to_bot]
+  tools_executed: [hand_off_to_bot, hand_off_to_bot, hand_off_to_bot, hand_off_to_bot]
+  handoffs_queued_bots: [Critic]
+  tool_call_returns_contain:
+    - tool: hand_off_to_bot
+      call: 1
+      contains:
+        - bot_not_found
+        - list_bots
+    - tool: hand_off_to_bot
+      call: 2
+      contains:
+        - self_handoff_not_allowed
+    - tool: hand_off_to_bot
+      call: 3
+      contains:
+        - '"status":"queued"'
+        - Critic
+    - tool: hand_off_to_bot
+      call: 4
+      contains:
+        - max_bot_handoffs_exceeded
+  final_text_contains: Handed off to Critic

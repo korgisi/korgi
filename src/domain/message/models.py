@@ -26,10 +26,20 @@ class QueuedMessageRecord:
     mode: QueueMode
     content: dict[str, Any]
     file_keys: tuple[str, ...] = ()
+    target_bot_id: str | None = None
 
     @property
     def kind(self) -> str:
         return self.content["kind"]
+
+
+@dataclass(frozen=True)
+class EnqueueHandoffResult:
+    """Outcome of atomically queueing a bot-to-bot visible handoff turn."""
+
+    row: Message | None
+    created: bool = False
+    limit_reached: bool = False
 
 
 @dataclass(frozen=True)

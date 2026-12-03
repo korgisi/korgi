@@ -1,0 +1,95 @@
+id: bots.ask-bot-consult-persona-memory-model
+version: 1
+description: ask_bot runs the target bot with its own persona, isolated memory, bot-scoped search_chats, preferred model, and shared MCP tools while streaming data-bot-call.
+tags: [critical, bots]
+prompt: Ask Coder to check our compiler notes and suggest a fix.
+persona: You are regular Korgi.
+bots:
+  - id: bot-coder
+    name: Coder
+    description: Systems engineer
+    avatar: "🦀"
+    persona: Always recommend memory-safe Rust patterns.
+    default_model_id: anthropic/claude-sonnet-4
+  - id: bot-writer
+    name: Writer
+    description: Fiction author
+    persona: Write poetic prose.
+memories:
+  - id: mem-reg
+    content: Regular user secret
+  - id: mem-coder
+    bot_id: bot-coder
+    content: Target toolchain is Rust 1.85
+  - id: mem-writer
+    bot_id: bot-writer
+    content: Novel takes place on Mars
+searchable_chats:
+  - chat_id: chat-reg-1
+    title: Regular Notes
+    messages:
+      - id: m-reg
+        role: user
+        text: Regular allocator discussion.
+  - chat_id: chat-coder-1
+    title: Coder Compiler Notes
+    messages:
+      - id: m-coder
+        role: user
+        text: Allocator arena needs explicit lifetimes.
+mcp_servers:
+  - slug: docs
+    tools:
+      - name: lookup
+        description: Look up docs
+        read_only: true
+        result:
+          doc: "Use Pin<&mut T> for self-referential structs."
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: CODER
+          prompt: Search your notes on allocator and look up Pin docs.
+  - text: "Coder advises explicit lifetimes and Pin<&mut T> for Rust 1.85."
+bot_turns:
+  - - tool_calls:
+        - name: search_chats
+          args:
+            query: allocator
+        - name: mcp__docs__lookup
+          args:
+            topic: pin
+    - text: "Use explicit lifetimes for the arena and Pin<&mut T> on Rust 1.85."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [ask_bot]
+  tools_executed: [ask_bot, mcp__docs__lookup]
+  child_runs_count: 1
+  child_parent_run_ids_match: true
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_tools_executed: [search_chats]
+  bot_call_events_count: 2
+  bot_call_statuses: [running, completed]
+  bot_consult_models: [openrouter:anthropic/claude-sonnet-4]
+  bot_consult_instructions_contain:
+    - "Bot identity:\nYou are Coder"
+    - "Always recommend memory-safe Rust patterns."
+    - "[mem-coder] Target toolchain is Rust 1.85"
+  bot_consult_instructions_exclude:
+    - Regular user secret
+    - Novel takes place on Mars
+  stream_types:
+    - tool-input-available
+    - data-bot-call
+    - data-bot-call
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end
+  tool_returns_contain:
+    - Use explicit lifetimes for the arena
+  final_text_contains: Rust 1.85

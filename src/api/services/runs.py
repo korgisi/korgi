@@ -158,6 +158,11 @@ class RunsService:
             id=run.id,
             chat_id=run.chat_id,
             parent_run_id=run.parent_run_id,
+            bot_id=run.bot_id,
+            bot_name=run.bot.name if getattr(run, "bot", None) is not None else None,
+            bot_avatar=run.bot.avatar
+            if getattr(run, "bot", None) is not None
+            else None,
             status=run.status,
             stop_reason=run.stop_reason,
             trigger=run.trigger,
@@ -187,6 +192,14 @@ class RunsService:
                 ChildRunSummary(
                     id=child.id,
                     parent_run_id=child.parent_run_id or run.id,
+                    trigger=child.trigger,
+                    bot_id=child.bot_id,
+                    bot_name=child.bot.name
+                    if getattr(child, "bot", None) is not None
+                    else None,
+                    bot_avatar=child.bot.avatar
+                    if getattr(child, "bot", None) is not None
+                    else None,
                     agent_type=child.agent_type,
                     description=child.description,
                     status=child.status,
