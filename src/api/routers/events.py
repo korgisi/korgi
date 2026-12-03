@@ -19,6 +19,7 @@ router = APIRouter(tags=["events"])
             "description": (
                 "Server-sent events: `chat.updated` (`{chatId}`), "
                 "`bot.updated` (`{botId}`), "
+                "`goal.updated` (`{goal}`), "
                 "`notification.created` (`{notification}`) and `run.status` "
                 "(`{runId, chatId, status}`), with `: keepalive` comments. "
                 "Events are not replayed: refetch after reconnecting."

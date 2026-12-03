@@ -70,3 +70,11 @@ class RunDeps:
     enqueue_bot_handoff: Callable[..., Awaitable[Any]] | None = None
     """Callback wired by `RunEngine` (or scenario harness) to enqueue a visible
     `hand_off_to_bot` turn onto the chat's queue and schedule draining."""
+    goal_id: str | None = None
+    """Active goal id when this run is executing a Goal Mode segment."""
+    goal_objective: str | None = None
+    """Objective of the active goal, checked by `goal_complete`."""
+    goal_verifier: Callable[..., Awaitable[Any]] | None = None
+    """Optional override for goal verification (used by tests/scenarios)."""
+    on_goal_verified: Callable[[str], None] | None = None
+    """Callback invoked by `goal_complete` once todo and verifier gates pass."""

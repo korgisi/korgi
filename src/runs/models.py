@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from src.core.run_limits import RunLimits
 from src.runs.broadcaster import RunBroadcaster
 
-RunKind = Literal["chat", "scheduled_job"]
+RunKind = Literal["chat", "scheduled_job", "goal"]
 QueueMode = Literal["steer", "queue"]
 StartKind = Literal[
     "started", "attached", "duplicate", "busy", "queued", "resumed", "answered"
@@ -58,6 +58,8 @@ class RunJob(BaseModel):
     model_id: str | None = None
     # Optional Korgi bot id when starting a new bot chat.
     bot_id: str | None = None
+    # Active goal id when this run is a Goal Mode segment.
+    goal_id: str | None = None
     # Target bot override for a queued bot-to-bot handoff turn (`hand_off_to_bot`).
     target_bot_id: str | None = None
     timezone: str | None = None
@@ -71,6 +73,14 @@ class RunJob(BaseModel):
     # (attachments were already claimed and processed when it was queued).
     from_queue: bool = False
     prompt: str | None = None
+
+
+class ThreadBusy(Exception):
+    """Another run owns the chat; retry the background turn later."""
+
+    def __init__(self, active_run_id: str | None) -> None:
+        super().__init__(f"Thread busy (active run {active_run_id})")
+        self.active_run_id = active_run_id
 
 
 @dataclass(frozen=True)
@@ -101,6 +111,7 @@ class ActiveRun:
     chat_id: str
     user_id: str
     kind: RunKind = "chat"
+    goal_id: str | None = None
     abort_event: asyncio.Event = field(default_factory=asyncio.Event)
     steer_event: asyncio.Event = field(default_factory=asyncio.Event)
     ready: asyncio.Event = field(default_factory=asyncio.Event)

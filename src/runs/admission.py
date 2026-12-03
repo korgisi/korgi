@@ -142,7 +142,7 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
             bot_persona=bot.persona if bot is not None else None,
         )
 
-    if job.kind == "chat":
+    if job.kind in ("chat", "goal"):
         if not created and explicit_model is not None and chat.model_id != explicit_model:
             await ChatRepository.set_model(chat.id, explicit_model)
         if job.target_bot_id is not None and bot is not None:
@@ -156,7 +156,12 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
                 or (bot.default_model_id if bot is not None else None)
             )
         # Incognito chats never show up in a listing, so no title.
-        if created and not incognito:
+        should_title = created or (
+            job.kind == "goal"
+            and chat.title == NEW_CHAT_TITLE
+            and (user_parts or job.messages)
+        )
+        if should_title and not incognito:
             await defer_chat_title(
                 chat_id=chat.id,
                 user_id=job.user_id,

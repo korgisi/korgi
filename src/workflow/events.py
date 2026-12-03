@@ -271,6 +271,24 @@ async def emit_todo_list(
     await emit_data(queue, "todo", data)
 
 
+async def emit_goal_status(
+    queue,
+    *,
+    goal: dict[str, object],
+    run_id: str | None = None,
+) -> None:
+    """Stream a `data-goal` part (`id: "goal:<id>"`) carrying the latest goal state."""
+    goal_id = str(goal.get("id") or goal.get("goalId") or "")
+    data: dict[str, object] = {
+        **goal,
+        "id": f"goal:{goal_id}",
+        "goalId": goal_id,
+    }
+    if run_id is not None:
+        data["runId"] = run_id
+    await emit_data(queue, "goal", data)
+
+
 @contextlib.asynccontextmanager
 async def step_marker(
     queue,  # noqa: ANN001 — asyncio.Queue

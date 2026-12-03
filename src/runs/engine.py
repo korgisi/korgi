@@ -29,22 +29,31 @@ from typing import Any
 
 from pydantic_ai import DeferredToolResults
 
+from src.background.queueing import try_defer_goal_segment
 from src.core.chat_model import chat_model_id, to_openrouter_model
 from src.core.observability import run_span
-from src.core.realtime import publish_chat_updated, publish_run_status
+from src.core.realtime import (
+    publish_chat_updated,
+    publish_goal_updated,
+    publish_run_status,
+)
 from src.core.run_limits import RunLimits
 from src.db.models import Chat, ChatRun, Message, RunRequest
 from src.domain.bot.repository import BotRepository
 from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import (
     RUN_ABORTED,
+    RUN_COMPLETED,
     RUN_INTERRUPTED,
     RUN_WAITING_INPUT,
+    TRIGGER_GOAL,
     TRIGGER_SCHEDULED,
     ChatBusyError,
     DuplicateMessageIdError,
 )
 from src.domain.chat_run.repository import ChatRunRepository
+from src.domain.goal.models import GOAL_ACTIVE
+from src.domain.goal.repository import GoalRepository
 from src.domain.message.models import (
     QUEUE_MODE_QUEUE,
     QUEUE_MODE_STEER,
@@ -71,6 +80,7 @@ from src.runs.models import (
 )
 from src.workflow import workflow_sse_source
 from src.workflow.events import queued_message_chunk
+from src.workflow.goal_progress import serialize_goal
 from src.workflow.faults import (
     AFTER_ANSWER_COMMIT,
     AFTER_RESUME_COMMIT,
@@ -101,7 +111,7 @@ RUN_FAILED_TEXT = "The run failed. Please try again."
 INTERRUPTED_ERROR = "The server restarted while the run was in progress"
 
 # `chat_run.trigger` per run kind.
-RUN_TRIGGERS = {"chat": "user", "scheduled_job": "scheduled"}
+RUN_TRIGGERS = {"chat": "user", "scheduled_job": "scheduled", "goal": "goal"}
 
 RunSource = Callable[..., AsyncIterator[str]]
 
@@ -181,7 +191,11 @@ class RunEngine:
                     continue
 
             run = ActiveRun(
-                id=job.id, chat_id=job.chat_id, user_id=job.user_id, kind=job.kind
+                id=job.id,
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                kind=job.kind,
+                goal_id=job.goal_id,
             )
             self._register(run)
             if not job.from_queue:
@@ -233,9 +247,19 @@ class RunEngine:
             return ResumeResult("not_found")
 
         kind: RunKind = (
-            "scheduled_job" if chat_run.trigger == TRIGGER_SCHEDULED else "chat"
+            "goal"
+            if chat_run.trigger == TRIGGER_GOAL
+            else "scheduled_job"
+            if chat_run.trigger == TRIGGER_SCHEDULED
+            else "chat"
         )
-        run = ActiveRun(id=run_id, chat_id=chat.id, user_id=user_id, kind=kind)
+        run = ActiveRun(
+            id=run_id,
+            chat_id=chat.id,
+            user_id=user_id,
+            kind=kind,
+            goal_id=getattr(chat_run, "goal_id", None),
+        )
         run.ready.set()
         run.steer_event.set()
         self._register(run)
@@ -357,9 +381,19 @@ class RunEngine:
                     return AnswerResult("busy", active)
 
                 kind: RunKind = (
-                    "scheduled_job" if chat_run.trigger == TRIGGER_SCHEDULED else "chat"
+                    "goal"
+                    if chat_run.trigger == TRIGGER_GOAL
+                    else "scheduled_job"
+                    if chat_run.trigger == TRIGGER_SCHEDULED
+                    else "chat"
                 )
-                run = ActiveRun(id=run_id, chat_id=chat.id, user_id=user_id, kind=kind)
+                run = ActiveRun(
+                    id=run_id,
+                    chat_id=chat.id,
+                    user_id=user_id,
+                    kind=kind,
+                    goal_id=getattr(chat_run, "goal_id", None),
+                )
                 run.ready.set()
                 run.steer_event.set()
                 self._register(run)
@@ -686,9 +720,19 @@ class RunEngine:
             return StartResult("attached", active)
 
         kind: RunKind = (
-            "scheduled_job" if waiting.trigger == TRIGGER_SCHEDULED else "chat"
+            "goal"
+            if waiting.trigger == TRIGGER_GOAL
+            else "scheduled_job"
+            if waiting.trigger == TRIGGER_SCHEDULED
+            else "chat"
         )
-        run = ActiveRun(id=waiting.id, chat_id=chat.id, user_id=job.user_id, kind=kind)
+        run = ActiveRun(
+            id=waiting.id,
+            chat_id=chat.id,
+            user_id=job.user_id,
+            kind=kind,
+            goal_id=getattr(waiting, "goal_id", None),
+        )
         run.ready.set()
         run.steer_event.set()
         self._register(run)
@@ -868,6 +912,8 @@ class RunEngine:
         }
         if job.limits is not None:
             extra_kwargs["limits"] = job.limits
+        if job.goal_id is not None:
+            extra_kwargs["goal_id"] = job.goal_id
         if admitted.bot_id is not None:
             extra_kwargs["bot_id"] = admitted.bot_id
             extra_kwargs["bot_name"] = admitted.bot_name
@@ -932,6 +978,7 @@ class RunEngine:
                     user_id=run.user_id,
                     messages=[],
                     kind=run.kind,
+                    goal_id=run.goal_id,
                     is_incognito=bool(chat.is_incognito),
                 ),
                 outcome,
@@ -949,6 +996,11 @@ class RunEngine:
         deferred_tool_results: DeferredToolResults | None = None,
     ) -> RunOutcome:
         publish_run_status(run.user_id, run.chat_id, run.id, "running")
+        goal_id = getattr(chat_run, "goal_id", None)
+        if goal_id is not None:
+            resumed_goal = await GoalRepository.mark_active_from_waiting(goal_id)
+            if resumed_goal is not None:
+                publish_goal_updated(run.user_id, serialize_goal(resumed_goal))
         effective_bot_id = (
             chat_run.bot_id if chat_run.bot_id is not None else chat.bot_id
         )
@@ -978,6 +1030,8 @@ class RunEngine:
             extra_kwargs["deferred_tool_results"] = deferred_tool_results
         if limits is not None:
             extra_kwargs["limits"] = limits
+        if goal_id is not None:
+            extra_kwargs["goal_id"] = goal_id
         async for chunk in self._source(
             stream_id=run.id,
             prompt="",
@@ -1086,6 +1140,19 @@ class RunEngine:
             except Exception:
                 logger.exception(
                     "Failed to drain queued messages for chat %s", run.chat_id
+                )
+        if (
+            run.goal_id is not None
+            and not self._interrupt_event.is_set()
+            and status == RUN_COMPLETED
+        ):
+            try:
+                goal = await GoalRepository.get(run.goal_id)
+                if goal is not None and goal.status == GOAL_ACTIVE:
+                    await try_defer_goal_segment(goal.id)
+            except Exception:
+                logger.exception(
+                    "Failed to queue next segment for goal %s", run.goal_id
                 )
         broadcaster.close()
         run.finished.set()

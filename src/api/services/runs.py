@@ -12,7 +12,9 @@ from src.api.schemas.runs import (
     RunDetail,
     SendMessageRequest,
 )
+from src.api.services.goals import GoalsService
 from src.core.messages import AttachmentNotAllowed
+from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
 from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import RUN_WAITING_INPUT
@@ -27,6 +29,8 @@ from src.runs.admission import (
 from src.runs.chunks import data_frames, finished_frames
 from src.runs.engine import RunEngine
 from src.runs.models import ActiveRun, RunJob, UserMessage
+from src.workflow.chat_title import message_text
+from src.workflow.goal_progress import compute_segment_limits
 from src.workflow.subagents import is_child_run_active
 
 HEARTBEAT_SECONDS = 10
@@ -44,11 +48,16 @@ class RunStream:
     # Set when the message was queued onto an active or waiting run.
     queued_message_id: str | None = None
     queue_mode: str | None = None
+    # Set when the request started a new Goal Mode run.
+    goal_id: str | None = None
 
 
 class RunsService:
-    def __init__(self, engine: RunEngine) -> None:
+    def __init__(
+        self, engine: RunEngine, settings: Settings | None = None
+    ) -> None:
         self._engine = engine
+        self._settings = settings
 
     async def send(
         self,
@@ -62,6 +71,25 @@ class RunsService:
         is returned; if a pending question is open it answers and resumes that
         run; a message id that already ran gets an empty stream."""
         message = body.message
+        goal_id: str | None = None
+        goal_limits = None
+        if body.goal:
+            if self._settings is None:
+                raise ApiError(
+                    ApiErrorCode.INTERNAL_ERROR, "Server settings unavailable"
+                )
+            goals_service = GoalsService(self._engine, self._settings)
+            objective = message_text(message.parts)
+            goal = await goals_service.create_for_message(
+                chat_id=chat_id,
+                user_id=user_id,
+                objective=objective,
+                model_id=body.model_id,
+                bot_id=body.bot_id,
+                is_incognito=body.is_incognito,
+            )
+            goal_id = goal.id
+            goal_limits = compute_segment_limits(goal)
         try:
             result = await self._engine.start(
                 RunJob(
@@ -70,10 +98,13 @@ class RunsService:
                     user_id=user_id,
                     messages=[message.model_dump()],
                     user_message=UserMessage(parts=message.parts),
+                    kind="goal" if goal_id is not None else "chat",
+                    goal_id=goal_id,
                     model_id=body.model_id,
                     bot_id=body.bot_id,
                     timezone=timezone,
                     is_incognito=body.is_incognito,
+                    limits=goal_limits,
                     mode=body.mode,
                 )
             )
@@ -88,7 +119,7 @@ class RunsService:
 
         run = result.run
         if result.kind == "duplicate":
-            return RunStream(finished_frames())
+            return RunStream(finished_frames(), goal_id=goal_id)
         if run is not None and run.user_id != user_id:
             raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
         if run is None:
@@ -97,6 +128,7 @@ class RunsService:
                 active_run_id=result.waiting_run_id,
                 queued_message_id=result.queued_message_id,
                 queue_mode=result.queue_mode,
+                goal_id=goal_id,
             )
         return RunStream(
             self._frames(run),
@@ -106,6 +138,7 @@ class RunsService:
             else None,
             queued_message_id=result.queued_message_id,
             queue_mode=result.queue_mode,
+            goal_id=goal_id,
         )
 
     async def list_queue(self, chat_id: str, user_id: str) -> list[QueuedMessage]:
@@ -163,6 +196,7 @@ class RunsService:
             bot_avatar=run.bot.avatar
             if getattr(run, "bot", None) is not None
             else None,
+            goal_id=getattr(run, "goal_id", None),
             status=run.status,
             stop_reason=run.stop_reason,
             trigger=run.trigger,

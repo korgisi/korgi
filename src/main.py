@@ -23,7 +23,11 @@ from src.core.openrouter import (
     OpenRouterKeyRejectedError,
 )
 from src.core.push import configure_push_relay
-from src.core.run_limits import configure_child_run_limits, configure_run_limits
+from src.core.run_limits import (
+    configure_child_run_limits,
+    configure_goal_limits,
+    configure_run_limits,
+)
 from src.core.scheduler import Scheduler
 from src.core.secrets import configure_secrets
 from src.core.settings import Settings
@@ -79,6 +83,7 @@ def main() -> None:
     )
     configure_run_limits(settings.run_limits)
     configure_child_run_limits(settings.child_run_limits)
+    configure_goal_limits(settings.goal_limits)
     configure_secrets(settings.secret_key.get_secret_value())
     configure_push_relay(
         settings.push_relay_url,

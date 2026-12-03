@@ -45,6 +45,8 @@ def build_chat_instructions(
     persona: str | None = None,
     memories: Sequence[Any] | None = None,
     bot_name: str | None = None,
+    goal_objective: str | None = None,
+    goal_segment: int | None = None,
 ) -> str:
     """Build per-run instructions sent alongside message history."""
     date_label = today or datetime.now(UTC).strftime("%-d %B %Y")
@@ -57,10 +59,25 @@ def build_chat_instructions(
     )
     cleaned_persona = (persona or "").strip()
     formatted_memories = _format_memories(memories)
+    cleaned_goal = (goal_objective or "").strip()
+    goal_section = ""
+    if cleaned_goal:
+        seg_note = f" (segment {goal_segment})" if goal_segment else ""
+        goal_section = (
+            f"You are operating in autonomous Goal Mode{seg_note}.\n"
+            f"Objective: {cleaned_goal}\n"
+            "Instructions:\n"
+            "- Work autonomously across steps and tools until the objective is genuinely achieved.\n"
+            "- For multi-step work, maintain a todo list with `todo_write` / `todo_read` and finish or cancel every item.\n"
+            "- Do NOT stop with a plain-text status update before the goal is done — keep executing tools.\n"
+            "- If you are genuinely blocked on a user decision or missing information, call `question`.\n"
+            "- When every requirement and todo is complete, call `goal_complete(summary)` to verify and finish the goal."
+        )
     return _join_sections(
         ("Bot identity", bot_identity),
         ("Persona", cleaned_persona),
         ("User memory", formatted_memories),
+        ("Goal mode", goal_section),
         ("Today's date", date_label),
         (
             "Response task",

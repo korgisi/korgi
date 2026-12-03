@@ -1,0 +1,63 @@
+id: goal-todo-gate-rejects-then-completes
+version: 1
+description: goal_complete rejects when pending or in_progress todos remain, then passes once todos are finished.
+tags: [critical, goals]
+prompt: Finish all planned items and report the total.
+goal_objective: Complete both planned calculations and report the total.
+initial_todos:
+  - content: Compute 10 + 5
+    status: completed
+    priority: high
+  - content: Compute 20 + 22
+    status: in_progress
+    priority: high
+goal_verifier_results:
+  - verified: true
+    missing: []
+turns:
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "All done!" }
+  - tool_calls:
+      - name: calculate
+        args: { expression: "20 + 22" }
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Compute 10 + 5
+              status: completed
+              priority: high
+            - content: Compute 20 + 22
+              status: completed
+              priority: high
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "Completed both calculations: 15 and 42." }
+  - text: "All todos completed: 15 and 42."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 5
+  tool_calls: [goal_complete, calculate, todo_write, goal_complete]
+  tools_executed: [goal_complete, calculate, todo_write, goal_complete]
+  tool_call_returns_contain:
+    - tool: goal_complete
+      call: 1
+      contains: open_todos
+    - tool: goal_complete
+      call: 1
+      contains: "Compute 20 + 22"
+    - tool: goal_complete
+      call: 2
+      contains: verified
+  goal_verified: true
+  goal_verifier_calls: 1
+  final_todos:
+    - content: Compute 10 + 5
+      status: completed
+      priority: high
+    - content: Compute 20 + 22
+      status: completed
+      priority: high
+  final_text_contains: "42"

@@ -1,0 +1,283 @@
+"""Integration tests for mid-segment steering of active goals, realtime
+`goal.updated` events, and Procrastinate `goal.run_segment` worker execution."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import unittest
+from collections.abc import Iterator
+from decimal import Decimal
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from auth_fakes import ADMIN_SETTINGS
+from openrouter_fakes import OPENROUTER_SETTINGS
+from procrastinate import PsycopgConnector
+from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ToolCallPart,
+    UserPromptPart,
+)
+from secret_fakes import SECRET_SETTINGS
+from shared_db_case import SharedDbTestCase
+from sqlalchemy.ext.asyncio import create_async_engine
+from storage_fakes import S3_SETTINGS
+
+from evals.harness.faults import PauseAt
+from evals.harness.scripted import ScriptedModel, ScriptedTurn
+from src.api.app import create_app
+from src.api.dependencies import CurrentUser, require_user
+from src.background import goals as bg_goals
+from src.background.app import app as queue_app
+from src.core.realtime import GOAL_UPDATED, user_events
+from src.core.settings import Settings
+from src.deps import RunDeps
+from src.domain.goal.models import GOAL_COMPLETED, GoalCaps
+from src.domain.goal.repository import GoalRepository
+from src.runs.engine import RunEngine
+from src.tools.calculator import calculate
+from src.tools.goal_complete import goal_complete
+from src.workflow.agents import _context_instructions, hide_incognito_tools
+from src.workflow.faults import AFTER_TOOL_BEFORE_STORE
+from src.workflow.goal_verifier import GoalVerification
+from src.workflow.tool_errors import ToolErrorRepair
+
+V1 = "/api/v1"
+
+
+def _make_settings() -> Settings:
+    return Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        database_url="postgres://db/app",
+        **S3_SETTINGS,
+        **OPENROUTER_SETTINGS,
+        **SECRET_SETTINGS,
+        **ADMIN_SETTINGS,
+    )
+
+
+@contextlib.contextmanager
+def _scripted_agent(
+    turns: list[ScriptedTurn],
+    *,
+    on_request=None,
+) -> Iterator[None]:
+    model = ScriptedModel(turns, on_request=on_request)
+    agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
+        model,
+        deps_type=RunDeps,
+        output_type=[str, DeferredToolRequests],
+        retries=3,
+        tools=[calculate, goal_complete],
+        prepare_tools=hide_incognito_tools,
+        capabilities=[ToolErrorRepair()],
+    )
+    agent.instructions(_context_instructions)
+    with (
+        agent.override(model=model),
+        patch("src.workflow.chat.chat_agent", return_value=agent),
+    ):
+        yield
+
+
+class TestGoalSteeringAndWorkerDb(SharedDbTestCase):
+    async def test_mid_segment_user_message_steers_active_goal(self) -> None:
+        pause = PauseAt(AFTER_TOOL_BEFORE_STORE)
+        run_engine = RunEngine(faults=pause)
+        app = create_app(
+            _make_settings(),
+            engine=create_async_engine("sqlite+aiosqlite://"),
+            run_engine=run_engine,
+        )
+        app.dependency_overrides[require_user] = lambda: CurrentUser("u1")
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        )
+        self.addAsyncCleanup(client.aclose)
+        self.addAsyncCleanup(run_engine.shutdown)
+
+        seen_user_texts: list[str] = []
+
+        def on_request(messages: list[ModelMessage]) -> None:
+            for msg in messages:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if (
+                            isinstance(part, UserPromptPart)
+                            and isinstance(part.content, str)
+                            and part.content not in seen_user_texts
+                        ):
+                            seen_user_texts.append(part.content)
+
+        turns = [
+            ScriptedTurn(
+                tool_calls=[
+                    ToolCallPart(
+                        tool_name="calculate",
+                        args={"expression": "10 + 10"},
+                        tool_call_id="st-1",
+                    )
+                ]
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    ToolCallPart(
+                        tool_name="goal_complete",
+                        args={"summary": "Steered to include EUR currency."},
+                        tool_call_id="st-2",
+                    )
+                ]
+            ),
+            ScriptedTurn(text="Completed with EUR currency."),
+        ]
+        verifier = AsyncMock(return_value=GoalVerification(verified=True, missing=[]))
+
+        with (
+            patch("src.runs.admission.defer_chat_title", AsyncMock()),
+            patch("src.runs.engine.try_defer_goal_segment", AsyncMock()),
+            patch("src.workflow.goal_run.push_notification", AsyncMock()),
+            patch("src.tools.goal_complete.verify_goal_completion", verifier),
+            _scripted_agent(turns, on_request=on_request),
+        ):
+            goal_task = asyncio.create_task(
+                client.post(
+                    f"{V1}/chats/c1/messages",
+                    json={
+                        "message": {
+                            "id": "m-steer-goal",
+                            "parts": [{"type": "text", "text": "Compute totals"}],
+                        },
+                        "goal": True,
+                    },
+                )
+            )
+            await asyncio.wait_for(pause.reached.wait(), timeout=10)
+
+            # Send a normal steering message while the goal segment is in flight
+            steer_task = asyncio.create_task(
+                client.post(
+                    f"{V1}/chats/c1/messages",
+                    json={
+                        "message": {
+                            "id": "m-steer-msg",
+                            "parts": [
+                                {"type": "text", "text": "Please format in EUR"}
+                            ],
+                        },
+                        "mode": "steer",
+                    },
+                )
+            )
+            # Wait briefly for steering row to be queued before releasing pause
+            await asyncio.sleep(0.15)
+            pause.release()
+
+            goal_resp, steer_resp = await asyncio.gather(goal_task, steer_task)
+            self.assertEqual(goal_resp.status_code, 200)
+            self.assertEqual(steer_resp.status_code, 200)
+            self.assertEqual(steer_resp.headers.get("x-queue-mode"), "steer")
+
+        self.assertIn("Please format in EUR", seen_user_texts)
+        goal_id = goal_resp.headers["x-goal-id"]
+        done = await GoalRepository.get(goal_id)
+        assert done is not None
+        self.assertEqual(done.status, GOAL_COMPLETED)
+
+    async def test_procrastinate_worker_runs_goal_segment_and_emits_realtime_event(
+        self,
+    ) -> None:
+        run_engine = RunEngine()
+        self.addAsyncCleanup(run_engine.shutdown)
+
+        goal = await GoalRepository.create(
+            goal_id="g-worker-1",
+            user_id="u1",
+            chat_id="c1",
+            bot_id=None,
+            objective="Run via background worker",
+            caps=GoalCaps(
+                max_cost_usd=Decimal("5.00"),
+                max_steps=20,
+                max_duration_seconds=3600,
+            ),
+        )
+        received_events: list[dict] = []
+
+        async def collect_events() -> None:
+            async for ev in user_events.subscribe("u1"):
+                if ev is not None and ev.kind == GOAL_UPDATED:
+                    received_events.append(ev.data)
+                    if ev.data["goal"]["status"] == GOAL_COMPLETED:
+                        return
+
+        listener = asyncio.create_task(collect_events())
+        await asyncio.sleep(0.05)
+
+        turns = [
+            ScriptedTurn(
+                tool_calls=[
+                    ToolCallPart(
+                        tool_name="goal_complete",
+                        args={"summary": "Worker executed segment cleanly."},
+                        tool_call_id="w-1",
+                    )
+                ]
+            ),
+            ScriptedTurn(text="Worker finished the goal."),
+        ]
+        verifier = AsyncMock(return_value=GoalVerification(verified=True, missing=[]))
+
+        no_periodic = patch.object(queue_app.periodic_registry, "periodic_tasks", {})
+        no_periodic.start()
+        self.addCleanup(no_periodic.stop)
+        replaced = queue_app.replace_connector(PsycopgConnector(conninfo=self.url))
+        replaced.__enter__()
+        await queue_app.open_async()
+        worker_task: asyncio.Task[None] | None = None
+        try:
+            with (
+                patch("src.runs.admission.defer_chat_title", AsyncMock()),
+                patch("src.workflow.goal_run.push_notification", AsyncMock()),
+                patch("src.tools.goal_complete.verify_goal_completion", verifier),
+                _scripted_agent(turns),
+            ):
+                queued = await bg_goals.defer_active_goals()
+                self.assertEqual(queued, 1)
+                worker_task = asyncio.create_task(
+                    queue_app.run_worker_async(
+                        name="test-goal-worker",
+                        install_signal_handlers=False,
+                        fetch_job_polling_interval=0.1,
+                        delete_jobs="successful",
+                        additional_context={"run_engine": run_engine},
+                    )
+                )
+                await asyncio.wait_for(listener, timeout=15)
+        finally:
+            if worker_task is not None:
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker_task
+            listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await listener
+            await queue_app.close_async()
+            replaced.__exit__(None, None, None)
+
+        done = await GoalRepository.get(goal.id)
+        assert done is not None
+        self.assertEqual(done.status, GOAL_COMPLETED)
+        self.assertEqual(done.summary, "Worker executed segment cleanly.")
+        self.assertTrue(
+            any(
+                ev["goal"]["id"] == goal.id and ev["goal"]["status"] == GOAL_COMPLETED
+                for ev in received_events
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

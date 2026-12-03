@@ -3,6 +3,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StringConstraints
 
 from src.api.schemas.base import ApiModel
+from src.api.schemas.goals import GoalDetail, GoalStatus
 from src.api.schemas.runs import PendingRunRequest
 from src.api.serialization import UtcDateTime
 
@@ -30,6 +31,10 @@ class ChatListItem(ChatSummary):
     waiting_run_id: str | None = Field(
         default=None,
         description="Id of the chat's `waiting_input` run, when one is waiting for the user.",
+    )
+    active_goal_status: GoalStatus | None = Field(
+        default=None,
+        description="Status of the chat's active, waiting, or paused goal, if any.",
     )
 
 
@@ -88,6 +93,10 @@ class ChatDetail(ChatSummary):
     queued_messages: list[QueuedMessage] = Field(default_factory=list)
     pending_requests: list[PendingRunRequest] = Field(default_factory=list)
     todos: list[TodoItem] = Field(default_factory=list)
+    active_goal: GoalDetail | None = Field(
+        default=None,
+        description="The chat's active, waiting, or paused goal, if any.",
+    )
 
 
 class RenameChatRequest(ApiModel):

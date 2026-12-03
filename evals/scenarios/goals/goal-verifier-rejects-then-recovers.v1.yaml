@@ -1,0 +1,45 @@
+id: goal-verifier-rejects-then-recovers
+version: 1
+description: goal_complete returns missing items when verifier rejects, allowing the agent to finish them and pass on retry.
+tags: [critical, goals]
+prompt: Calculate both 3 * 4 and 9 * 9.
+goal_objective: Calculate both 3 * 4 and 9 * 9.
+goal_verifier_results:
+  - verified: false
+    missing:
+      - "Missing calculation for 9 * 9"
+  - verified: true
+    missing: []
+turns:
+  - tool_calls:
+      - name: calculate
+        args: { expression: "3 * 4" }
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "Calculated 3 * 4 = 12." }
+  - tool_calls:
+      - name: calculate
+        args: { expression: "9 * 9" }
+  - tool_calls:
+      - name: goal_complete
+        args: { summary: "Calculated 3 * 4 = 12 and 9 * 9 = 81." }
+  - text: "Results: 3 * 4 = 12 and 9 * 9 = 81."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 5
+  tool_calls: [calculate, goal_complete, calculate, goal_complete]
+  tools_executed: [calculate, goal_complete, calculate, goal_complete]
+  tool_call_returns_contain:
+    - tool: goal_complete
+      call: 1
+      contains: verification_failed
+    - tool: goal_complete
+      call: 1
+      contains: "Missing calculation for 9 * 9"
+    - tool: goal_complete
+      call: 2
+      contains: verified
+  goal_verified: true
+  goal_verifier_calls: 2
+  final_text_contains: "81"

@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 from sqlalchemy import case, delete, exists, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from src.db.engine import session_scope
 from src.db.models import Chat, Notification, ScheduledJob
@@ -47,6 +48,37 @@ class NotificationRepository:
             await session.flush()
             await session.refresh(row)
             return row
+
+    @staticmethod
+    async def create_for_goal(
+        *,
+        user_id: str,
+        chat_id: str,
+        job_id: str,
+        kind: str,
+        title: str,
+        body: str | None,
+    ) -> Notification | None:
+        """Idempotently insert a goal notification keyed by `job_id`.
+        Returns the created row, or None when `job_id` was already recorded."""
+        async with session_scope() as session:
+            row_id = await session.scalar(
+                insert(Notification)
+                .values(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    job_id=job_id,
+                    kind=kind,
+                    title=title,
+                    body=body,
+                )
+                .on_conflict_do_nothing(index_elements=[Notification.job_id])
+                .returning(Notification.id)
+            )
+            if row_id is None:
+                return None
+            return await session.get(Notification, row_id)
 
     @staticmethod
     async def list_for_user(user_id: str) -> list[Notification]:

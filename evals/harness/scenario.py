@@ -102,6 +102,7 @@ from src.mcp.toolset import ResilientMcpToolset
 from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
+from src.tools.goal_complete import goal_complete
 from src.tools.memory import memory
 from src.tools.question import question
 from src.tools.search_chats import search_chats
@@ -111,6 +112,7 @@ from src.workflow import prompts
 from src.workflow.agents import _context_instructions, hide_incognito_tools
 from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
 from src.workflow.context import build_chat_instructions
+from src.workflow.goal_verifier import GoalVerification
 from src.workflow.history import prepare_chat_history
 from src.workflow.loop import run_step_loop
 from src.workflow.resume import plan_resume, tool_calls_from_messages
@@ -176,6 +178,8 @@ class Scenario:
     bot_turns: list[list[dict[str, Any]]] = field(default_factory=list)
     abort_after_bot_calls: int | None = None
     initial_consecutive_handoffs: int = 0
+    goal_objective: str | None = None
+    goal_verifier_results: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -221,6 +225,9 @@ class ScenarioRun:
     bot_consult_models: list[str] = field(default_factory=list)
     bot_consult_instructions: list[str] = field(default_factory=list)
     handoffs_queued: list[dict[str, Any]] = field(default_factory=list)
+    goal_verified: bool = False
+    goal_completion_summary: str | None = None
+    goal_verifier_calls: int = 0
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -293,6 +300,14 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 initial_consecutive_handoffs=int(
                     raw.get("initial_consecutive_handoffs", 0)
                 ),
+                goal_objective=(
+                    str(raw["goal_objective"])
+                    if raw.get("goal_objective") is not None
+                    else None
+                ),
+                goal_verifier_results=[
+                    dict(item) for item in raw.get("goal_verifier_results", [])
+                ],
             )
         )
     ids = [scenario.id for scenario in scenarios]
@@ -819,12 +834,14 @@ def _deps(
     subagent_runner: Callable[..., Any] | None = None,
     bot_consult_runner: Callable[..., Any] | None = None,
     enqueue_bot_handoff: Callable[..., Any] | None = None,
+    goal_verifier: Callable[..., Any] | None = None,
 ) -> WorkflowDeps:
     child_limits = (
         _limits({**DEFAULT_LIMITS, **scenario.child_limits})
         if scenario.child_limits
         else None
     )
+    goal_active = scenario.goal_objective is not None
     return WorkflowDeps(
         event_queue=queue,
         abort_event=asyncio.Event(),
@@ -853,6 +870,10 @@ def _deps(
         existing_steps=existing,
         deferred_tool_results=deferred_tool_results,
         toolsets=list(toolsets or ()),
+        goal_id="scenario-goal" if goal_active else None,
+        goal_objective=scenario.goal_objective,
+        goal_active=goal_active,
+        goal_verifier=goal_verifier,
     )
 
 
@@ -1066,10 +1087,49 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             persona=scenario.persona,
             memories=[] if scenario.incognito else scoped_memories,
             bot_name=scenario.bot_name,
+            goal_objective=scenario.goal_objective,
+            goal_segment=1 if scenario.goal_objective is not None else None,
         )
-        if (scenario.persona or scenario.memories or scenario.bot_name)
+        if (
+            scenario.persona
+            or scenario.memories
+            or scenario.bot_name
+            or scenario.goal_objective
+        )
         else ""
     )
+    verifier_idx = {"next": 0}
+
+    async def scenario_goal_verifier(
+        *,
+        objective: str,
+        summary: str,
+        evidence: str,
+        usage_collector: list[dict] | None = None,
+    ) -> GoalVerification:
+        idx = verifier_idx["next"]
+        verifier_idx["next"] += 1
+        if usage_collector is not None:
+            usage_collector.append(
+                {
+                    "agent": "goal_verifier",
+                    "model": "fake-small-model",
+                    "requests": 1,
+                    "toolCalls": 0,
+                    "tokens": {"input": 20, "output": 10},
+                    "costUsd": 0.0001,
+                }
+            )
+        if idx < len(scenario.goal_verifier_results):
+            item = scenario.goal_verifier_results[idx]
+            if item.get("error"):
+                raise RuntimeError(str(item["error"]))
+            return GoalVerification(
+                verified=bool(item.get("verified", False)),
+                missing=[str(m) for m in item.get("missing", [])],
+            )
+        return GoalVerification(verified=True, missing=[])
+
     todo_store = _ScenarioTodoStore(
         "scenario-thread", scenario.initial_todos, scenario.todo_store_faults
     )
@@ -1090,6 +1150,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(list_bots, executed, scenario.tool_faults, counts),
             _recording(ask_bot, executed, scenario.tool_faults, counts),
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
+            _recording(goal_complete, executed, scenario.tool_faults, counts),
         ],
         prepare_tools=hide_incognito_tools,
         capabilities=[ToolErrorRepair()],
@@ -1243,6 +1304,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     subagent_runner=scenario_subagent_runner,
                     bot_consult_runner=scenario_bot_consult_runner,
                     enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
+                    goal_verifier=scenario_goal_verifier,
                 )
                 current["deps"] = deps
                 result, error = await _run_pass(
@@ -1274,6 +1336,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 subagent_runner=scenario_subagent_runner,
                 bot_consult_runner=scenario_bot_consult_runner,
                 enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
+                goal_verifier=scenario_goal_verifier,
             )
             current["deps"] = deps
             result, error = await _run_pass(
@@ -1329,6 +1392,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     subagent_runner=scenario_subagent_runner,
                     bot_consult_runner=scenario_bot_consult_runner,
                     enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
+                    goal_verifier=scenario_goal_verifier,
                 )
                 current["deps"] = deps
                 run.resumed = True
@@ -1372,6 +1436,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     subagent_runner=scenario_subagent_runner,
                     bot_consult_runner=scenario_bot_consult_runner,
                     enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
+                    goal_verifier=scenario_goal_verifier,
                 )
                 current["deps"] = deps
                 run.resumed = True
@@ -1406,6 +1471,10 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     ]
     run.bot_consult_instructions = list(bot_consult_instructions)
     run.handoffs_queued = list(handoff_store.queued)
+    run.goal_verifier_calls = verifier_idx["next"]
+    if "deps" in current:
+        run.goal_verified = bool(current["deps"].goal_verified)
+        run.goal_completion_summary = current["deps"].goal_completion_summary
     run.child_tools_executed = child_executed
     child_retries: list[str] = []
     for report in child_reports:
@@ -1588,6 +1657,9 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
             "handoffs_queued_bots",
             [item["target_bot_name"] for item in run.handoffs_queued],
         )
+    compare("goal_verified", run.goal_verified)
+    compare("goal_verifier_calls", run.goal_verifier_calls)
+    compare("goal_completion_summary", run.goal_completion_summary)
     contains("error_contains", run.error)
     contains("interrupted_error_contains", run.interrupted_error)
     if (

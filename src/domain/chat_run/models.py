@@ -27,6 +27,7 @@ TRIGGER_USER = "user"
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_SUBAGENT = "subagent"
 TRIGGER_BOT_CONSULT = "bot_consult"
+TRIGGER_GOAL = "goal"
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class RunStart:
     chat_id: str | None
     user_id: str | None
     bot_id: str | None = None
+    goal_id: str | None = None
     model: str | None = None
     started_at: datetime | None = None
     trigger: str = TRIGGER_USER

@@ -11,7 +11,12 @@ MAX_READ_IDS = 200
 class Notification(ApiModel):
     id: str
     chat_id: str
-    kind: Literal["scheduled_follow_up_completed", "scheduled_follow_up_failed"]
+    kind: Literal[
+        "scheduled_follow_up_completed",
+        "scheduled_follow_up_failed",
+        "goal_completed",
+        "goal_paused",
+    ]
     title: str
     body: str | None
     read_at: UtcDateTime | None
