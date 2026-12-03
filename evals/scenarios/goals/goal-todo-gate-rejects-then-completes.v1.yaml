@@ -44,13 +44,10 @@ expect:
   tool_call_returns_contain:
     - tool: goal_complete
       call: 1
-      contains: open_todos
-    - tool: goal_complete
-      call: 1
-      contains: "Compute 20 + 22"
+      contains: [open_todos, "Compute 20 + 22"]
     - tool: goal_complete
       call: 2
-      contains: verified
+      contains: [verified]
   goal_verified: true
   goal_verifier_calls: 1
   final_todos:

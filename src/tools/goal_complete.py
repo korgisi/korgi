@@ -15,6 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelResponse, ToolCallPart
 
 from src.deps import RunDeps
 from src.domain.todo import (
@@ -41,6 +42,7 @@ class GoalCompleteResult(BaseModel):
     reason: Literal[
         "verified",
         "not_in_goal",
+        "sibling_tool_calls",
         "open_todos",
         "verification_failed",
         "verifier_error",
@@ -48,6 +50,19 @@ class GoalCompleteResult(BaseModel):
     summary: str | None = None
     missing: list[str] = Field(default_factory=list)
     message: str
+
+
+def _has_sibling_tool_calls(ctx: RunContext[RunDeps]) -> bool:
+    """True when the model emitted other tool calls alongside `goal_complete`
+    in the same assistant response."""
+    messages = getattr(ctx, "messages", None) or ()
+    for msg in reversed(messages):
+        if isinstance(msg, ModelResponse):
+            calls = [p for p in msg.parts if isinstance(p, ToolCallPart)]
+            return any(
+                call.tool_call_id != ctx.tool_call_id for call in calls
+            )
+    return False
 
 
 async def goal_complete(
@@ -77,6 +92,17 @@ async def goal_complete(
             completed=False,
             reason="not_in_goal",
             message="There is no active goal in this chat.",
+        )
+
+    if _has_sibling_tool_calls(ctx):
+        return GoalCompleteResult(
+            completed=False,
+            reason="sibling_tool_calls",
+            message=(
+                "Do not call goal_complete in the same turn as other tool calls. "
+                "Wait for all tool calls and todo updates to finish, then call "
+                "goal_complete by itself."
+            ),
         )
 
     chat_id = (ctx.deps.thread_id or "").strip()
@@ -159,6 +185,40 @@ async def goal_complete(
                 "Address each missing item and call goal_complete again."
             ),
         )
+
+    # Re-check todos right after awaiting the verifier so concurrent updates
+    # cannot slip an open todo past completion.
+    if chat_id and not ctx.deps.incognito:
+        try:
+            latest_todos = await TodoRepository.list_for_chat(chat_id)
+        except Exception:
+            logger.exception(
+                "[goal_complete] failed to re-check todos for chat_id=%s goal_id=%s",
+                chat_id,
+                ctx.deps.goal_id,
+            )
+            return GoalCompleteResult(
+                completed=False,
+                reason="verifier_error",
+                message="Could not re-check the todo list; retry goal_complete.",
+            )
+        rechecked_open = [
+            item
+            for item in latest_todos
+            if getattr(item, "status", None) in _OPEN_TODO_STATUSES
+        ]
+        if rechecked_open:
+            missing = [f"[{item.status}] {item.content}" for item in rechecked_open]
+            return GoalCompleteResult(
+                completed=False,
+                reason="open_todos",
+                missing=missing,
+                message=(
+                    f"Cannot complete the goal yet: {len(rechecked_open)} todo item(s) "
+                    "are still pending or in_progress. Finish or cancel them with "
+                    "todo_write, then call goal_complete again."
+                ),
+            )
 
     if ctx.deps.on_goal_verified is not None:
         ctx.deps.on_goal_verified(summary)

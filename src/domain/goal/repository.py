@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from src.db.engine import session_scope
@@ -309,3 +309,54 @@ class GoalRepository:
             raise GoalChatBusyError(
                 "Another active goal already owns this chat"
             ) from exc
+
+    @staticmethod
+    async def restore_paused(
+        goal_id: str,
+        user_id: str,
+        *,
+        pause_reason: str | None,
+        last_error: str | None,
+        max_cost_usd: Decimal,
+        max_steps: int,
+        max_duration_seconds: int,
+        stagnant_runs: int,
+    ) -> Goal | None:
+        """Roll back an `active` goal back to its prior `paused` snapshot if
+        scheduling its resumed segment failed."""
+        async with session_scope() as session:
+            return await session.scalar(
+                update(Goal)
+                .where(
+                    Goal.id == goal_id,
+                    Goal.user_id == user_id,
+                    Goal.status == GOAL_ACTIVE,
+                )
+                .values(
+                    status=GOAL_PAUSED,
+                    pause_reason=pause_reason,
+                    last_error=last_error,
+                    max_cost_usd=max_cost_usd,
+                    max_steps=max_steps,
+                    max_duration_seconds=max_duration_seconds,
+                    stagnant_runs=stagnant_runs,
+                )
+                .returning(Goal)
+            )
+
+    @staticmethod
+    async def delete_unstarted(goal_id: str, user_id: str) -> bool:
+        """Remove an unstarted goal row (e.g. if message admission raced with a
+        duplicate message id)."""
+        async with session_scope() as session:
+            deleted = await session.scalar(
+                delete(Goal)
+                .where(
+                    Goal.id == goal_id,
+                    Goal.user_id == user_id,
+                    Goal.runs_count == 0,
+                    Goal.last_settled_run_id.is_(None),
+                )
+                .returning(Goal.id)
+            )
+            return deleted is not None

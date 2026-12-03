@@ -17,6 +17,8 @@ from src.core.messages import (
 from src.db.models import Bot
 from src.domain.bot.repository import BotRepository
 from src.domain.chat.repository import ChatRepository
+from src.domain.goal.models import GOAL_ACTIVE
+from src.domain.goal.repository import GoalRepository
 from src.runs.models import RunJob
 from src.workflow.chat_title import NEW_CHAT_TITLE, message_text
 
@@ -24,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 CHAT_NOT_FOUND_TEXT = "Chat not found"
 BOT_NOT_FOUND_TEXT = "Bot not found"
+GOAL_NOT_ACTIVE_TEXT = "Goal is no longer active"
 ATTACHMENT_NOT_FOUND_TEXT = "Attachment not found"
 ATTACHMENT_FAILED_TEXT = "Attachment processing failed for this request."
 
@@ -94,6 +97,11 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         chat = await ChatRepository.get_chat(job.chat_id)
     if chat is None or chat.user_id != job.user_id:
         return Rejected("chat_not_found", CHAT_NOT_FOUND_TEXT)
+
+    if job.goal_id is not None:
+        goal = await GoalRepository.get(job.goal_id)
+        if goal is None or goal.chat_id != chat.id or goal.status != GOAL_ACTIVE:
+            return Rejected("goal_not_active", GOAL_NOT_ACTIVE_TEXT)
 
     bot: Bot | None
     effective_bot_id: str | None

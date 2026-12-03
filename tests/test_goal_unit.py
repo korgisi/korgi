@@ -347,6 +347,37 @@ class TestGoalVerifierAndPush(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(captured[-1].fallback_title, expected_fallback)
                 self.assertEqual(captured[-1].data["kind"], kind)
 
+    async def test_goal_complete_rejects_when_sibling_tool_call_present(self) -> None:
+        from src.deps import RunDeps
+        from src.tools.goal_complete import goal_complete
+
+        sibling_response = ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="todo_write",
+                    args={"todos": [{"content": "Later", "status": "pending"}]},
+                    tool_call_id="tc-todo",
+                ),
+                ToolCallPart(
+                    tool_name="goal_complete",
+                    args={"summary": "Done"},
+                    tool_call_id="tc-complete",
+                ),
+            ]
+        )
+        ctx = SimpleNamespace(
+            deps=RunDeps(
+                thread_id="c1",
+                goal_id="g1",
+                goal_objective="Finish all work",
+            ),
+            messages=[sibling_response],
+            tool_call_id="tc-complete",
+        )
+        result = await goal_complete(ctx, summary="Done")  # type: ignore[arg-type]
+        self.assertFalse(result.completed)
+        self.assertEqual(result.reason, "sibling_tool_calls")
+
 
 if __name__ == "__main__":
     unittest.main()

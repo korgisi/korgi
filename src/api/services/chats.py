@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from src.api.errors import ApiError, ApiErrorCode
+from src.api.goal_mapping import goal_to_detail
 from src.api.schemas.chats import (
     ChatDetail,
     ChatList,
@@ -16,7 +17,6 @@ from src.api.schemas.chats import (
     SetChatModelResponse,
     TodoItem,
 )
-from src.api.schemas.goals import GoalDetail
 from src.api.schemas.runs import PendingRunRequest
 from src.core.chat_groups import chat_group
 from src.core.realtime import publish_chat_updated
@@ -29,7 +29,6 @@ from src.domain.message.repository import MessageRepository
 from src.domain.run_request.repository import RunRequestRepository
 from src.domain.todo.repository import TodoRepository
 from src.runs.engine import RunEngine
-from src.workflow.goal_progress import serialize_goal
 
 CHAT_NOT_FOUND = "Chat not found"
 
@@ -80,7 +79,7 @@ class ChatsService:
                 PendingRunRequest.model_validate(item) for item in pending_requests
             ],
             todos=[TodoItem.model_validate(item) for item in todos],
-            active_goal=GoalDetail.model_validate(serialize_goal(active_goal_row))
+            active_goal=goal_to_detail(active_goal_row)
             if active_goal_row is not None
             else None,
         )

@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from src.api.errors import ApiError, ApiErrorCode
+from src.api.goal_mapping import settings_to_response
 from src.api.schemas.settings import UpdateUserSettingsRequest, UserSettingsResponse
 from src.core.settings import Settings
 from src.domain.goal.models import GoalCaps
@@ -15,7 +16,7 @@ class UserSettingsService:
 
     async def get(self, user_id: str) -> UserSettingsResponse:
         caps = await self.resolve_goal_caps(user_id)
-        return self._to_response(caps)
+        return settings_to_response(caps, self._settings)
 
     async def update(
         self, user_id: str, body: UpdateUserSettingsRequest
@@ -35,7 +36,7 @@ class UserSettingsService:
             caps = self._merge_caps(updated)
         else:
             caps = await self.resolve_goal_caps(user_id)
-        return self._to_response(caps)
+        return settings_to_response(caps, self._settings)
 
     async def resolve_goal_caps(self, user_id: str) -> GoalCaps:
         overrides = await UserRepository.get_goal_settings(user_id)
@@ -53,16 +54,4 @@ class UserSettingsService:
             max_duration_seconds=duration
             if duration is not None
             else self._settings.goal_max_duration_seconds,
-        )
-
-    def _to_response(self, caps: GoalCaps) -> UserSettingsResponse:
-        return UserSettingsResponse(
-            goal_max_cost_usd=float(caps.max_cost_usd),
-            goal_max_steps=caps.max_steps,
-            goal_max_duration_seconds=caps.max_duration_seconds,
-            run_max_steps=self._settings.run_max_steps,
-            run_max_tokens=self._settings.run_max_tokens,
-            run_max_cost_usd=float(self._settings.run_max_cost_usd),
-            run_timeout_seconds=self._settings.run_timeout_seconds,
-            run_max_tool_failures=self._settings.run_max_tool_failures,
         )

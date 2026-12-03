@@ -21,7 +21,7 @@ from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
 from src.core.realtime import UserEventHub
 from src.core.settings import Settings
-from src.db.models import Bot, Chat, Goal
+from src.db.models import Bot, Chat, Goal, Message
 from src.runs.engine import RunEngine
 
 V1 = "/api/v1"
@@ -170,7 +170,7 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
             )
 
         defer_mock = AsyncMock()
-        with patch("src.api.services.goals.try_defer_goal_segment", defer_mock):
+        with patch("src.api.services.goals.defer_goal_segment", defer_mock):
             # Resume with empty body auto-extends by user's Settings window
             resumed = await self.client.post(f"{V1}/goals/g-budget/resume")
             self.assertEqual(resumed.status_code, 200, resumed.text)
@@ -206,6 +206,73 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
 
         chat_detail = (await self.client.get(f"{V1}/chats/c1")).json()
         self.assertIsNone(chat_detail["activeGoal"])
+
+    async def test_resume_rolls_back_to_paused_when_enqueue_fails(self) -> None:
+        async with self.Session.begin() as session:
+            session.add(
+                Goal(
+                    id="g-resume-fail",
+                    user_id="u1",
+                    chat_id="c1",
+                    objective="Finish audit",
+                    status="paused",
+                    pause_reason="budget_reached",
+                    max_cost_usd=Decimal("1.00"),
+                    max_steps=10,
+                    max_duration_seconds=600,
+                    cost_usd=Decimal("1.00"),
+                    total_steps=10,
+                    stagnant_runs=2,
+                )
+            )
+        with patch(
+            "src.api.services.goals.defer_goal_segment",
+            AsyncMock(side_effect=RuntimeError("queue unavailable")),
+        ):
+            resp = await self.client.post(f"{V1}/goals/g-resume-fail/resume")
+            self.assertEqual(resp.status_code, 500)
+
+        fetched = (await self.client.get(f"{V1}/goals/g-resume-fail")).json()
+        self.assertEqual(fetched["status"], "paused")
+        self.assertEqual(fetched["pauseReason"], "budget_reached")
+        self.assertEqual(fetched["maxSteps"], 10)
+        self.assertEqual(fetched["stagnantRuns"], 2)
+
+    async def test_duplicate_message_id_does_not_create_orphan_goal(self) -> None:
+        async with self.Session.begin() as session:
+            session.add(
+                Message(
+                    id="m-existing-1",
+                    chat_id="c1",
+                    user_id="u1",
+                    role="user",
+                    kind="request",
+                    seq=0,
+                    content={"kind": "request", "parts": []},
+                )
+            )
+        # Retrying POST /chats/{id}/messages with goal: true returns empty duplicate stream
+        resp = await self.client.post(
+            f"{V1}/chats/c1/messages",
+            json={
+                "message": {
+                    "id": "m-existing-1",
+                    "parts": [{"type": "text", "text": "Retry goal"}],
+                },
+                "goal": True,
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.headers.get("x-goal-id"))
+        self.assertEqual((await self.client.get(f"{V1}/goals")).json(), [])
+
+        # POST /chats/{id}/goals rejects an already-used messageId with 409
+        dup_goal = await self.client.post(
+            f"{V1}/chats/c1/goals",
+            json={"objective": "Retry goal", "messageId": "m-existing-1"},
+        )
+        self.assertEqual(dup_goal.status_code, 409)
+        self.assertEqual((await self.client.get(f"{V1}/goals")).json(), [])
 
     async def test_send_message_with_goal_true_streams_and_sets_header(self) -> None:
         with (

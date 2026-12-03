@@ -314,7 +314,7 @@ class TestGoalEngineDb(SharedDbTestCase):
 
         # Resume via API (auto-extends by Settings window) and execute next segment
         with (
-            patch("src.api.services.goals.try_defer_goal_segment", AsyncMock()),
+            patch("src.api.services.goals.defer_goal_segment", AsyncMock()),
             patch("src.runs.engine.try_defer_goal_segment", AsyncMock()),
             patch("src.workflow.goal_run.push_notification", push_mock),
             patch("src.tools.goal_complete.verify_goal_completion", verifier),

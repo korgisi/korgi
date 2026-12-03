@@ -35,13 +35,24 @@ from src.background.app import app as queue_app
 from src.core.realtime import GOAL_UPDATED, user_events
 from src.core.settings import Settings
 from src.deps import RunDeps
-from src.domain.goal.models import GOAL_COMPLETED, GoalCaps
+from src.domain.chat_run.models import RUN_WAITING_INPUT, TRIGGER_GOAL, RunStart
+from src.domain.chat_run.repository import ChatRunRepository
+from src.domain.goal.models import (
+    GOAL_ACTIVE,
+    GOAL_COMPLETED,
+    GOAL_PAUSE_ERROR,
+    GOAL_PAUSED,
+    GOAL_WAITING_INPUT,
+    GoalCaps,
+)
 from src.domain.goal.repository import GoalRepository
+from src.domain.message.repository import MessageRepository
 from src.runs.engine import RunEngine
 from src.tools.calculator import calculate
 from src.tools.goal_complete import goal_complete
 from src.workflow.agents import _context_instructions, hide_incognito_tools
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE
+from src.workflow.goal_run import pause_goal_on_error, run_goal_segment
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.tool_errors import ToolErrorRepair
 
@@ -171,8 +182,10 @@ class TestGoalSteeringAndWorkerDb(SharedDbTestCase):
                     },
                 )
             )
-            # Wait briefly for steering row to be queued before releasing pause
-            await asyncio.sleep(0.15)
+            # Poll until the steering row is persisted before releasing pause
+            async with asyncio.timeout(5):
+                while not await MessageRepository.list_queued("c1", "u1"):
+                    await asyncio.sleep(0.02)
             pause.release()
 
             goal_resp, steer_resp = await asyncio.gather(goal_task, steer_task)
@@ -277,6 +290,121 @@ class TestGoalSteeringAndWorkerDb(SharedDbTestCase):
                 for ev in received_events
             )
         )
+
+    async def test_pause_waiting_goal_settles_run_and_resume_completes(self) -> None:
+        from sqlalchemy import select, update
+
+        from src.db.models import ChatRun, Goal, Notification
+
+        run_engine = RunEngine()
+        app = create_app(
+            _make_settings(),
+            engine=create_async_engine("sqlite+aiosqlite://"),
+            run_engine=run_engine,
+        )
+        app.dependency_overrides[require_user] = lambda: CurrentUser("u1")
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        )
+        self.addAsyncCleanup(client.aclose)
+        self.addAsyncCleanup(run_engine.shutdown)
+
+        goal = await GoalRepository.create(
+            goal_id="g-wait-pause",
+            user_id="u1",
+            chat_id="c1",
+            bot_id=None,
+            objective="Wait then resume",
+            caps=GoalCaps(
+                max_cost_usd=Decimal("5.00"),
+                max_steps=20,
+                max_duration_seconds=3600,
+            ),
+        )
+        await ChatRunRepository.start(
+            RunStart(
+                id="r-wait-1",
+                chat_id="c1",
+                user_id="u1",
+                goal_id=goal.id,
+                trigger=TRIGGER_GOAL,
+            )
+        )
+        async with self.Session.begin() as session:
+            await session.execute(
+                update(ChatRun)
+                .where(ChatRun.id == "r-wait-1")
+                .values(status=RUN_WAITING_INPUT, requests=2, total_tokens=100)
+            )
+            await session.execute(
+                update(Goal)
+                .where(Goal.id == goal.id)
+                .values(status=GOAL_WAITING_INPUT)
+            )
+
+        paused = await client.post(f"{V1}/goals/{goal.id}/pause")
+        self.assertEqual(paused.status_code, 200, paused.text)
+        self.assertEqual(paused.json()["status"], GOAL_PAUSED)
+        self.assertEqual(paused.json()["totalSteps"], 2)
+        self.assertEqual(paused.json()["runsCount"], 1)
+
+        with patch("src.api.services.goals.defer_goal_segment", AsyncMock()):
+            resumed = await client.post(f"{V1}/goals/{goal.id}/resume")
+            self.assertEqual(resumed.status_code, 200)
+            self.assertEqual(resumed.json()["status"], GOAL_ACTIVE)
+
+        # Next segment runs cleanly without tripping over the previously aborted waiting run
+        turns = [
+            ScriptedTurn(
+                tool_calls=[
+                    ToolCallPart(
+                        tool_name="goal_complete",
+                        args={"summary": "Finished after wait pause."},
+                        tool_call_id="wp-1",
+                    )
+                ]
+            ),
+            ScriptedTurn(text="Done."),
+        ]
+        verifier = AsyncMock(return_value=GoalVerification(verified=True, missing=[]))
+        with (
+            patch("src.runs.engine.try_defer_goal_segment", AsyncMock()),
+            patch("src.workflow.goal_run.push_notification", AsyncMock()),
+            patch("src.tools.goal_complete.verify_goal_completion", verifier),
+            _scripted_agent(turns),
+        ):
+            res = await run_goal_segment(goal.id, run_engine)
+            self.assertEqual(res["status"], GOAL_COMPLETED)
+
+        # Also verify pause_goal_on_error writes a goal_paused notification
+        err_goal = await GoalRepository.create(
+            goal_id="g-worker-err",
+            user_id="u1",
+            chat_id="c1",
+            bot_id=None,
+            objective="Fail after retries",
+            caps=GoalCaps(
+                max_cost_usd=Decimal("5.00"),
+                max_steps=20,
+                max_duration_seconds=3600,
+            ),
+        )
+        push_mock = AsyncMock(return_value=1)
+        with patch("src.workflow.goal_run.push_notification", push_mock):
+            paused_err = await pause_goal_on_error(err_goal.id, error="RuntimeError: boom")
+        assert paused_err is not None
+        self.assertEqual(paused_err.status, GOAL_PAUSED)
+        self.assertEqual(paused_err.pause_reason, GOAL_PAUSE_ERROR)
+        push_mock.assert_awaited_once()
+        async with self.Session() as session:
+            notifs = list(
+                (
+                    await session.scalars(
+                        select(Notification).where(Notification.kind == "goal_paused")
+                    )
+                ).all()
+            )
+        self.assertEqual(len(notifs), 1)
 
 
 if __name__ == "__main__":

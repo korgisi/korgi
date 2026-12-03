@@ -103,6 +103,7 @@ def downgrade() -> None:
         "USING kind::text::notification_kind"
     )
     op.execute("DROP TYPE notification_kind_old")
+    op.execute("UPDATE chat_run SET trigger = 'user' WHERE trigger = 'goal'")
     op.drop_constraint(op.f('chat_run_trigger_check'), 'chat_run', type_='check')
     op.create_check_constraint(
         op.f('chat_run_trigger_check'),

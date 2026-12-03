@@ -358,8 +358,22 @@ class TestSchema(MigratedDbTestCase):
             self.assertEqual(len(list(rows)), 2)
 
     async def test_downgrade_base_and_upgrade_head(self):
+        await self._user()
+        async with self.Session() as session, session.begin():
+            session.add(Chat(id="c-goal-down", user_id="u1", title="Goal"))
+            await session.flush()
+            session.add(
+                ChatRun(
+                    id="r-goal-down",
+                    chat_id="c-goal-down",
+                    user_id="u1",
+                    trigger="goal",
+                    status="completed",
+                )
+            )
         cfg = alembic_config(self.url)
         try:
+            await asyncio.to_thread(command.downgrade, cfg, "b8e3a927da0e")
             await asyncio.to_thread(command.downgrade, cfg, "base")
             async with self.engine.connect() as conn:
                 tables = await conn.run_sync(

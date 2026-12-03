@@ -13,12 +13,14 @@ from src.api.schemas.runs import (
     SendMessageRequest,
 )
 from src.api.services.goals import GoalsService
+from src.background.queueing import try_defer_goal_segment
 from src.core.messages import AttachmentNotAllowed
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
 from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import RUN_WAITING_INPUT
 from src.domain.chat_run.repository import ChatRunRepository
+from src.domain.goal.repository import GoalRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.run_request.repository import RunRequestRepository
 from src.runs.admission import (
@@ -74,6 +76,17 @@ class RunsService:
         goal_id: str | None = None
         goal_limits = None
         if body.goal:
+            active_same = self._engine.active_for_chat(chat_id, message.id)
+            if active_same is not None:
+                if active_same.user_id != user_id:
+                    raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+                return RunStream(
+                    self._frames(active_same),
+                    run_id=active_same.id,
+                    goal_id=active_same.goal_id,
+                )
+            if await MessageRepository.message_exists(message.id):
+                return RunStream(finished_frames())
             if self._settings is None:
                 raise ApiError(
                     ApiErrorCode.INTERNAL_ERROR, "Server settings unavailable"
@@ -117,9 +130,14 @@ class RunsService:
                 ApiErrorCode.UPSTREAM_ERROR, ATTACHMENT_FAILED_TEXT
             ) from exc
 
-        run = result.run
+        if goal_id is not None and result.kind == "busy":
+            await try_defer_goal_segment(goal_id)
         if result.kind == "duplicate":
-            return RunStream(finished_frames(), goal_id=goal_id)
+            if goal_id is not None:
+                await GoalRepository.delete_unstarted(goal_id, user_id)
+            return RunStream(finished_frames())
+
+        run = result.run
         if run is not None and run.user_id != user_id:
             raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
         if run is None:

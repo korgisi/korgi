@@ -43,6 +43,7 @@ from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 from src.core.observability import record_run_usage, record_span_error
 from src.core.run_limits import RunLimits
 from src.domain.bot.repository import BotRepository
+from src.domain.goal.models import GOAL_ACTIVE
 from src.domain.goal.repository import GoalRepository
 from src.domain.todo.repository import TodoRepository
 from src.mcp.pool import get_mcp_pool
@@ -51,6 +52,7 @@ from src.domain.chat_run.models import (
     RUN_FAILED,
     RUN_RUNNING,
     RUN_WAITING_INPUT,
+    STOP_BUDGET,
     STOP_END_TURN,
     STOP_ERROR,
     STOP_USER_ABORT,
@@ -328,10 +330,17 @@ async def workflow_sse_source(
                 exc_info=True,
             )
     effective_limits = limits
+    goal_budget_exhausted = False
+    goal_stopped_before_turn = False
     if goal_row is not None:
-        clamped = compute_segment_limits(goal_row, limits)
-        if clamped is not None:
-            effective_limits = clamped
+        if goal_row.status != GOAL_ACTIVE:
+            goal_stopped_before_turn = True
+        else:
+            clamped = compute_segment_limits(goal_row, limits)
+            if clamped is None:
+                goal_budget_exhausted = True
+            else:
+                effective_limits = clamped
 
     context_instructions = build_chat_instructions(
         persona=persona_content,
@@ -670,7 +679,18 @@ async def workflow_sse_source(
                                 deps.tool_metadata = tool_metadata
 
                 should_run_turn = True
-                if resume:
+                if goal_stopped_before_turn:
+                    should_run_turn = False
+                    finish_reason = "aborted"
+                    stop_reason = STOP_USER_ABORT
+                elif goal_budget_exhausted:
+                    should_run_turn = False
+                    new_messages[:] = stored_run_messages or [
+                        ModelRequest(parts=[UserPromptPart(content=prompt)])
+                    ]
+                    finish_reason = "stop"
+                    stop_reason = STOP_BUDGET
+                elif resume:
                     deferred_ids = (
                         {*deferred_tool_results.calls, *deferred_tool_results.approvals}
                         if deferred_tool_results is not None
@@ -798,6 +818,30 @@ async def workflow_sse_source(
                 # The turn finished but could not be stored: the run is marked
                 # failed. Tell the client instead of pretending
                 # the answer was saved.
+                if goal_row is not None:
+                    try:
+                        updated_goal, _ = await settle_goal_segment(
+                            goal_row.id,
+                            run_id,
+                            run_status=RUN_FAILED,
+                            stop_reason=STOP_ERROR,
+                            error=f"persist failed: {type(e).__name__}: {e}",
+                            messages=list(completed_steps),
+                            todos_before=todos_before,
+                            incognito=incognito,
+                        )
+                        if updated_goal is not None:
+                            await emit_goal_status(
+                                queue,
+                                goal=serialize_goal(updated_goal),
+                                run_id=run_id,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "Failed to settle goal %s after persist error on run %s",
+                            goal_row.id,
+                            run_id,
+                        )
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 await queue.put(
                     json.dumps({"type": "error", "errorText": RUN_PERSIST_FAILED_TEXT})

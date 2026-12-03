@@ -123,6 +123,7 @@ async def settle_goal_segment(
     verified_summary: str | None = None,
     incognito: bool = False,
     count_stagnation_on_interrupt: bool = False,
+    keep_active_on_abort: bool = False,
 ) -> tuple[Goal | None, bool]:
     """Roll up a finished segment run onto its goal and decide its next state.
 
@@ -183,7 +184,7 @@ async def settle_goal_segment(
         if verified is not None:
             return GOAL_COMPLETED, None, verified, None
         if run_status == RUN_ABORTED:
-            if row.status == GOAL_ACTIVE:
+            if row.status == GOAL_ACTIVE and not keep_active_on_abort:
                 return GOAL_PAUSED, GOAL_PAUSE_USER, None, None
             return None, None, None, None
         if run_status == RUN_FAILED or stop_reason in (STOP_ERROR, STOP_DOOM_LOOP):
@@ -242,8 +243,27 @@ async def _settle_unsettled_latest_run(goal: Goal, *, incognito: bool) -> Goal |
         messages=messages,
         incognito=incognito,
         count_stagnation_on_interrupt=True,
+        keep_active_on_abort=True,
     )
     return updated
+
+
+async def pause_goal_on_error(goal_id: str, *, error: str) -> Goal | None:
+    """Pause an active/waiting goal on an unrecoverable worker error and
+    publish the same notification and realtime updates as segment settlement."""
+    paused = await GoalRepository.mark_paused(
+        goal_id,
+        reason=GOAL_PAUSE_ERROR,
+        last_error=error,
+    )
+    if paused is None:
+        return None
+    chat = await ChatRepository.get_chat(paused.chat_id)
+    incognito = bool(chat.is_incognito) if chat is not None else False
+    await _notify_goal(paused, incognito=incognito)
+    publish_goal_updated(paused.user_id, serialize_goal(paused))
+    publish_chat_updated(paused.user_id, paused.chat_id)
+    return paused
 
 
 async def run_goal_segment(

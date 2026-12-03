@@ -33,13 +33,10 @@ expect:
   tool_call_returns_contain:
     - tool: goal_complete
       call: 1
-      contains: verification_failed
-    - tool: goal_complete
-      call: 1
-      contains: "Missing calculation for 9 * 9"
+      contains: [verification_failed, "Missing calculation for 9 * 9"]
     - tool: goal_complete
       call: 2
-      contains: verified
+      contains: [verified]
   goal_verified: true
   goal_verifier_calls: 2
   final_text_contains: "81"

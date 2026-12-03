@@ -16,11 +16,10 @@ from procrastinate.exceptions import AlreadyEnqueued
 from src.background.app import app
 from src.background.queueing import GOAL_SEGMENT_TASK, defer_goal_segment
 from src.background.retry import DoublingBackoff
-from src.domain.goal.models import GOAL_PAUSE_ERROR
 from src.domain.goal.repository import GoalRepository
 from src.runs.engine import RunEngine
 from src.runs.models import ThreadBusy
-from src.workflow.goal_run import run_goal_segment
+from src.workflow.goal_run import pause_goal_on_error, run_goal_segment
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +65,8 @@ async def execute_goal_segment(context: JobContext, goal_id: str) -> None:
     except Exception as error:
         if context.job.attempts + 1 >= MAX_ATTEMPTS:
             logger.error("Goal %s segment failed after retries: %s", goal_id, error)
-            await GoalRepository.mark_paused(
-                goal_id,
-                reason=GOAL_PAUSE_ERROR,
-                last_error=f"{type(error).__name__}: {error}",
+            await pause_goal_on_error(
+                goal_id, error=f"{type(error).__name__}: {error}"
             )
             return
         raise
