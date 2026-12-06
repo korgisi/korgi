@@ -12,7 +12,7 @@
 
 services:
   server:
-    image: ghcr.io/korgisi/korgi-server:${KORGI_IMAGE_TAG:-latest}
+    image: ghcr.io/korgisi/korgi:${KORGI_IMAGE_TAG:-latest}
     restart: unless-stopped
     stop_grace_period: 60s
     ports:

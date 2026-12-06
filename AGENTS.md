@@ -112,4 +112,4 @@ Helpers go in their own module: `src/core/*`, a sibling helper module (`utils.py
 
 ## Packaging & Releases
 
-Docker image (`Dockerfile`) is built and pushed to GitHub Container Registry (`ghcr.io/korgisi/korgi-server`) by `.github/workflows/docker-publish.yml` on `main` (`edge`) and version tags `v*` (semver + `latest`). Self-hosters deploy via `docker-compose.yml` + `.env.example`.
+Docker image (`Dockerfile`) is built and pushed to GitHub Container Registry (`ghcr.io/korgisi/korgi`) by `.github/workflows/docker-publish.yml` on `main` (`edge`) and version tags `v*` (semver + `latest`). Self-hosters deploy via `docker-compose.yml` + `.env.example`.

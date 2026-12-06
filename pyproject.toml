@@ -1,5 +1,5 @@
 [project]
-name = "korgi-server"
+name = "korgi"
 version = "0.1.0"
 description = "Korgi self-hosted agent server"
 license = "MIT"
