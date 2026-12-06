@@ -1,9 +1,12 @@
 """Postgres-backed safety tests for single-chat bots:
-- Migration preserves incognito bot chats as incognito (detached, never exposed)
-  and preserves ranked-out duplicate chats that hold goals/todos/scheduled jobs.
-- Exclusive chat reservation blocks concurrent start/resume/goal while a bot
-  conversation reset is in flight, and blocks reset while a run is active or settling.
-- GoalsService validates bot-to-chat ownership before creating or publishing a goal."""
+- Migration removes ephemeral legacy incognito bot chats, preserves ranked-out
+  duplicate chats holding goals, and clears `goal.bot_id` on detached chats so
+  those goals remain resumable.
+- Admission rejects `is_incognito=True` on bot conversations instead of silently
+  persisting them as non-incognito.
+- Exclusive chat reservation and shared chat-mutation guards serialize bot resets
+  against concurrent messages, resumes, goal creation, and settling runs.
+- Missing-run FK failures in `_enqueue_for_run` degrade cleanly to `busy`."""
 
 from __future__ import annotations
 
@@ -29,7 +32,10 @@ from src.db.migrate import alembic_config
 from src.db.models import Bot, Chat, ChatRun, Goal, User
 from src.domain.bot.repository import BotRepository
 from src.domain.chat_run.models import RUN_INTERRUPTED
+from src.domain.goal.repository import GoalRepository
+from src.runs.admission import Rejected, admit_run
 from src.runs.engine import RunEngine
+from src.runs.models import RunJob, UserMessage
 
 V1 = "/api/v1"
 
@@ -46,7 +52,9 @@ def _make_settings() -> Settings:
 
 
 class TestSingleChatBotMigrationSafety(MigratedDbTestCase):
-    async def test_upgrade_preserves_incognito_and_goal_holding_duplicates(self) -> None:
+    async def test_upgrade_cleans_legacy_incognito_and_preserves_resumable_goals(
+        self,
+    ) -> None:
         cfg = alembic_config(self.url)
         await asyncio.to_thread(command.downgrade, cfg, "35c32994d5a7")
 
@@ -61,10 +69,6 @@ class TestSingleChatBotMigrationSafety(MigratedDbTestCase):
                 ]
             )
             await session.flush()
-            # 1) Incognito bot chat (newest timestamp, must stay incognito and be detached)
-            # 2) Non-incognito canonical chat (newest non-incognito)
-            # 3) Ranked-out duplicate with a Goal row and no messages (must survive detached)
-            # 4) Ranked-out truly empty duplicate (must be deleted)
             session.add_all(
                 [
                     Chat(
@@ -124,10 +128,8 @@ class TestSingleChatBotMigrationSafety(MigratedDbTestCase):
         await asyncio.to_thread(command.upgrade, cfg, "head")
 
         async with self.Session() as session:
-            incog = await session.get(Chat, "c-incog")
-            assert incog is not None
-            self.assertIsNone(incog.bot_id)
-            self.assertTrue(incog.is_incognito)
+            # Ephemeral legacy incognito bot chat is deleted (never un-incognito'd or orphaned).
+            self.assertIsNone(await session.get(Chat, "c-incog"))
 
             canon = await session.get(Chat, "c-canon")
             assert canon is not None
@@ -138,7 +140,9 @@ class TestSingleChatBotMigrationSafety(MigratedDbTestCase):
             dup_goal = await session.get(Chat, "c-dup-goal")
             assert dup_goal is not None
             self.assertIsNone(dup_goal.bot_id)
-            self.assertIsNotNone(await session.get(Goal, "g-keep"))
+            preserved_goal = await session.get(Goal, "g-keep")
+            assert preserved_goal is not None
+            self.assertIsNone(preserved_goal.bot_id)
 
             self.assertIsNone(await session.get(Chat, "c-dup-empty"))
 
@@ -168,6 +172,23 @@ class TestBotResetReservationAndGoalValidationDb(SharedDbTestCase):
     async def asyncTearDown(self) -> None:
         await self.run_engine.shutdown()
         await super().asyncTearDown()
+
+    async def test_bot_conversation_rejects_incognito_turns(self) -> None:
+        bot = (await self.client.post(f"{V1}/bots", json={"name": "PrivateBot"})).json()
+        rejected = await admit_run(
+            RunJob(
+                id="r-incog-bot",
+                chat_id=bot["chatId"],
+                user_id="u1",
+                bot_id=bot["id"],
+                is_incognito=True,
+                messages=[{"role": "user", "parts": [{"type": "text", "text": "secret"}]}],
+                user_message=UserMessage(parts=[{"type": "text", "text": "secret"}]),
+            )
+        )
+        self.assertIsInstance(rejected, Rejected)
+        assert isinstance(rejected, Rejected)
+        self.assertEqual(rejected.reason, "incognito_not_supported")
 
     async def test_reset_holds_exclusive_chat_reservation_against_start_resume_and_goals(
         self,
@@ -228,24 +249,54 @@ class TestBotResetReservationAndGoalValidationDb(SharedDbTestCase):
             finished_reset = await asyncio.wait_for(reset_task, timeout=5)
             self.assertEqual(finished_reset.status_code, 200)
 
-        # Reset must also reject while a task is still settling for the chat.
-        settling_gate = asyncio.Event()
-        settling_task = asyncio.create_task(settling_gate.wait())
-        self.run_engine._settling_by_chat[chat_id] = {settling_task}
-        try:
-            conflict_res = await self.client.post(f"{V1}/bots/{bot['id']}/reset")
-            self.assertEqual(conflict_res.status_code, 409)
-        finally:
-            self.run_engine._settling_by_chat.pop(chat_id, None)
-            settling_gate.set()
-            await settling_task
+        # Reset must also reject while GoalRepository.create is in flight for the chat.
+        goal_entered = asyncio.Event()
+        goal_release = asyncio.Event()
+        real_create_goal = GoalRepository.create
+
+        async def gated_create_goal(**kwargs):
+            goal_entered.set()
+            await goal_release.wait()
+            return await real_create_goal(**kwargs)
+
+        with (
+            patch.object(GoalRepository, "create", side_effect=gated_create_goal),
+            patch("src.api.services.goals.try_defer_goal_segment", AsyncMock()),
+        ):
+            goal_task = asyncio.create_task(
+                self.client.post(
+                    f"{V1}/chats/{chat_id}/goals",
+                    json={"objective": "In-flight goal", "botId": bot["id"]},
+                )
+            )
+            await asyncio.wait_for(goal_entered.wait(), timeout=5)
+            conflict_during_goal = await self.client.post(f"{V1}/bots/{bot['id']}/reset")
+            self.assertEqual(conflict_during_goal.status_code, 409)
+            goal_release.set()
+            created_goal = await asyncio.wait_for(goal_task, timeout=5)
+            self.assertEqual(created_goal.status_code, 201)
+
+        await self.run_engine.shutdown()
+
+        # Enqueueing onto a missing target run (e.g. cleared by reset) returns busy cleanly.
+        busy = await self.run_engine._enqueue_for_run(
+            RunJob(
+                id="m-missing-run",
+                chat_id=chat_id,
+                user_id="u1",
+                messages=[{"role": "user", "parts": [{"type": "text", "text": "hi"}]}],
+                user_message=UserMessage(parts=[{"type": "text", "text": "hi"}]),
+            ),
+            target_run_id="deleted-run-id",
+            active=None,
+        )
+        self.assertEqual(busy.kind, "busy")
 
     async def test_goals_service_validates_bot_canonical_chat_before_creating_goal(
         self,
     ) -> None:
         bot = (await self.client.post(f"{V1}/bots", json={"name": "Planner"})).json()
 
-        # New chat id + botId -> 400 bad_request, not 500 IntegrityError.
         extra = await self.client.post(
             f"{V1}/chats/brand-new-bot-chat/goals",
             json={"objective": "Ship feature", "botId": bot["id"]},
@@ -253,7 +304,6 @@ class TestBotResetReservationAndGoalValidationDb(SharedDbTestCase):
         self.assertEqual(extra.status_code, 400, extra.text)
         self.assertEqual(extra.json()["error"]["code"], "bad_request")
 
-        # Existing regular chat + botId -> 400 bad_request without persisting a Goal row.
         mismatch = await self.client.post(
             f"{V1}/chats/c1/goals",
             json={"objective": "Wrong chat", "botId": bot["id"]},
@@ -265,7 +315,6 @@ class TestBotResetReservationAndGoalValidationDb(SharedDbTestCase):
             count = await session.scalar(text("SELECT count(*) FROM goal"))
         self.assertEqual(count, 0)
 
-        # Canonical bot chat + matching botId -> 201 Created.
         with patch("src.api.services.goals.try_defer_goal_segment", AsyncMock()):
             ok = await self.client.post(
                 f"{V1}/chats/{bot['chatId']}/goals",

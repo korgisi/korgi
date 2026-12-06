@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 CHAT_NOT_FOUND_TEXT = "Chat not found"
 BOT_NOT_FOUND_TEXT = "Bot not found"
 BOT_SINGLE_CHAT_TEXT = "Bots have a single conversation; use the bot's chatId"
+BOT_INCOGNITO_NOT_SUPPORTED_TEXT = "Incognito mode is not supported in bot conversations"
 GOAL_NOT_ACTIVE_TEXT = "Goal is no longer active"
 ATTACHMENT_NOT_FOUND_TEXT = "Attachment not found"
 ATTACHMENT_FAILED_TEXT = "Attachment processing failed for this request."
@@ -134,11 +135,10 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         bot = await _load_bot(chat.bot_id, job.user_id)
         effective_bot_id = chat.bot_id
 
-    incognito = (
-        False
-        if chat.bot_id is not None
-        else (chat.is_incognito or job.is_incognito)
-    )
+    if chat.bot_id is not None and job.is_incognito:
+        return Rejected("incognito_not_supported", BOT_INCOGNITO_NOT_SUPPORTED_TEXT)
+
+    incognito = chat.is_incognito or job.is_incognito
     explicit_model = job.model_id.strip() if isinstance(job.model_id, str) and job.model_id.strip() else None
 
     if job.from_queue:

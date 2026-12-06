@@ -28,6 +28,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequenc
 from typing import Any
 
 from pydantic_ai import DeferredToolResults
+from sqlalchemy.exc import IntegrityError
 
 from src.background.queueing import try_defer_goal_segment
 from src.core.chat_model import chat_model_id, to_openrouter_model
@@ -129,6 +130,7 @@ class RunEngine:
         self._settling: set[asyncio.Task[None]] = set()
         self._settling_by_chat: dict[str, set[asyncio.Task[None]]] = {}
         self._reserved_chats: set[str] = set()
+        self._shared_chat_ops: dict[str, int] = {}
         self._queued_chats: set[str] = set()
         self._handoff_queued_chats: set[str] = set()
         self._queue_gen: dict[str, int] = {}
@@ -157,9 +159,28 @@ class RunEngine:
         self._queue_gen.pop(chat_id, None)
 
     @contextlib.contextmanager
+    def enter_chat_mutation(self, chat_id: str) -> Iterator[bool]:
+        """Acquire a shared guard for non-destructive chat mutations (goal
+        creation, message queueing) so they cannot commit concurrently with an
+        exclusive reset/delete reservation."""
+        if chat_id in self._reserved_chats:
+            yield False
+            return
+        self._shared_chat_ops[chat_id] = self._shared_chat_ops.get(chat_id, 0) + 1
+        try:
+            yield True
+        finally:
+            remaining = self._shared_chat_ops.get(chat_id, 1) - 1
+            if remaining <= 0:
+                self._shared_chat_ops.pop(chat_id, None)
+            else:
+                self._shared_chat_ops[chat_id] = remaining
+
+    @contextlib.contextmanager
     def reserve_chat(self, chat_id: str) -> Iterator[bool]:
         """Exclusively reserve `chat_id` for a destructive operation (reset/delete).
-        Yields False if a run is active, settling, draining, or already reserved."""
+        Yields False if a run is active, settling, draining, or another mutation
+        or reservation already holds the chat."""
         with self.reserve_chats((chat_id,)) as reserved:
             yield reserved
 
@@ -173,6 +194,7 @@ class RunEngine:
                 cid in self._by_chat
                 or bool(self._settling_by_chat.get(cid))
                 or cid in self._reserved_chats
+                or bool(self._shared_chat_ops.get(cid))
                 or (drain_lock is not None and drain_lock.locked())
             ):
                 yield False
@@ -612,63 +634,78 @@ class RunEngine:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
+    @staticmethod
+    def _is_missing_target_fk_error(exc: IntegrityError) -> bool:
+        orig = exc.orig
+        constraint = getattr(orig, "constraint_name", None)
+        if constraint in ("message_run_id_fkey", "message_chat_id_fkey"):
+            return True
+        text = str(orig or exc)
+        return "message_run_id_fkey" in text or "message_chat_id_fkey" in text
+
     async def _enqueue_for_run(
         self, job: RunJob, target_run_id: str, active: ActiveRun | None
     ) -> StartResult:
-        if job.chat_id in self._reserved_chats:
-            return StartResult("busy")
-        existing = await MessageRepository.get_by_id(job.id)
-        if existing is not None:
-            if (
-                existing.queue_status == QUEUE_STATUS_QUEUED
-                and existing.chat_id == job.chat_id
-                and existing.user_id == job.user_id
-            ):
-                mode: QueueMode = (
-                    existing.queue_mode
-                    if existing.queue_mode in ("steer", "queue")
-                    else job.mode
-                )
-                return StartResult(
-                    "queued",
-                    active,
-                    queued_message_id=job.id,
-                    queue_mode=mode,
-                    waiting_run_id=None if active is not None else target_run_id,
-                )
-            return StartResult("duplicate")
-
-        prompt = await prepare_user_prompt(job.messages, job.chat_id, job.user_id)
-        user_parts = job.user_message.parts if job.user_message else None
-        record = build_queued_message(
-            message_id=job.id,
-            chat_id=job.chat_id,
-            user_id=job.user_id,
-            run_id=target_run_id,
-            mode=job.mode,
-            prompt=prompt,
-            parts=user_parts,
-            model_id=job.model_id,
-            timezone=job.timezone,
-            is_incognito=job.is_incognito,
-        )
-        row, created = await MessageRepository.enqueue(record)
-        self._mark_chat_queued(job.chat_id)
-        if active is not None:
-            if job.mode == QUEUE_MODE_STEER:
-                active.steer_event.set()
-            if created:
-                active.broadcaster.publish(
-                    queued_message_chunk(
-                        message_id=job.id,
-                        run_id=active.id,
-                        mode=job.mode,
-                        status="queued",
-                        parts=user_parts_from_content(row.content),
+        with self.enter_chat_mutation(job.chat_id) as allowed:
+            if not allowed:
+                return StartResult("busy")
+            existing = await MessageRepository.get_by_id(job.id)
+            if existing is not None:
+                if (
+                    existing.queue_status == QUEUE_STATUS_QUEUED
+                    and existing.chat_id == job.chat_id
+                    and existing.user_id == job.user_id
+                ):
+                    mode: QueueMode = (
+                        existing.queue_mode
+                        if existing.queue_mode in ("steer", "queue")
+                        else job.mode
                     )
-                )
-        if created:
-            publish_chat_updated(job.user_id, job.chat_id)
+                    return StartResult(
+                        "queued",
+                        active,
+                        queued_message_id=job.id,
+                        queue_mode=mode,
+                        waiting_run_id=None if active is not None else target_run_id,
+                    )
+                return StartResult("duplicate")
+
+            prompt = await prepare_user_prompt(job.messages, job.chat_id, job.user_id)
+            user_parts = job.user_message.parts if job.user_message else None
+            record = build_queued_message(
+                message_id=job.id,
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                run_id=target_run_id,
+                mode=job.mode,
+                prompt=prompt,
+                parts=user_parts,
+                model_id=job.model_id,
+                timezone=job.timezone,
+                is_incognito=job.is_incognito,
+            )
+            try:
+                row, created = await MessageRepository.enqueue(record)
+            except IntegrityError as exc:
+                if self._is_missing_target_fk_error(exc):
+                    return StartResult("busy")
+                raise
+            self._mark_chat_queued(job.chat_id)
+            if active is not None:
+                if job.mode == QUEUE_MODE_STEER:
+                    active.steer_event.set()
+                if created:
+                    active.broadcaster.publish(
+                        queued_message_chunk(
+                            message_id=job.id,
+                            run_id=active.id,
+                            mode=job.mode,
+                            status="queued",
+                            parts=user_parts_from_content(row.content),
+                        )
+                    )
+            if created:
+                publish_chat_updated(job.user_id, job.chat_id)
         if active is not None and active.finished.is_set():
             # The active run ended (completed or paused into `waiting_input`)
             # while we were preparing/persisting this queued row.

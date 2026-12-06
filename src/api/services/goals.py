@@ -74,51 +74,52 @@ class GoalsService:
             bot_id=body.bot_id,
             is_incognito=False,
         )
-        if self._engine.is_chat_reserved(chat.id):
-            raise ApiError(
-                ApiErrorCode.CONFLICT,
-                "This conversation is currently resetting or being deleted; please try again",
-            )
-        caps = await self._settings_service.resolve_goal_caps(user_id)
-        goal_id = str(uuid4())
-        try:
-            goal = await GoalRepository.create(
-                goal_id=goal_id,
-                user_id=user_id,
-                chat_id=chat.id,
-                bot_id=chat.bot_id,
-                objective=body.objective,
-                caps=caps,
-            )
-        except GoalChatBusyError as exc:
-            raise ApiError(
-                ApiErrorCode.CONFLICT,
-                "This chat already has an active goal",
-            ) from exc
+        with self._engine.enter_chat_mutation(chat.id) as allowed:
+            if not allowed:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This conversation is currently resetting or being deleted; please try again",
+                )
+            caps = await self._settings_service.resolve_goal_caps(user_id)
+            goal_id = str(uuid4())
+            try:
+                goal = await GoalRepository.create(
+                    goal_id=goal_id,
+                    user_id=user_id,
+                    chat_id=chat.id,
+                    bot_id=chat.bot_id,
+                    objective=body.objective,
+                    caps=caps,
+                )
+            except GoalChatBusyError as exc:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This chat already has an active goal",
+                ) from exc
 
-        publish_goal_updated(user_id, serialize_goal(goal))
-        publish_chat_updated(user_id, chat.id)
+            publish_goal_updated(user_id, serialize_goal(goal))
+            publish_chat_updated(user_id, chat.id)
 
-        run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
-        user_parts = [{"type": "text", "text": goal.objective}]
-        started = await self._engine.start(
-            RunJob(
-                id=run_id,
-                chat_id=chat.id,
-                user_id=user_id,
-                messages=[{"id": run_id, "role": "user", "parts": user_parts}],
-                user_message=UserMessage(role="user", parts=user_parts),
-                kind="goal",
-                goal_id=goal.id,
-                model_id=body.model_id,
-                bot_id=chat.bot_id,
-                timezone=timezone,
-                is_incognito=False,
-                limits=compute_segment_limits(goal),
+            run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
+            user_parts = [{"type": "text", "text": goal.objective}]
+            started = await self._engine.start(
+                RunJob(
+                    id=run_id,
+                    chat_id=chat.id,
+                    user_id=user_id,
+                    messages=[{"id": run_id, "role": "user", "parts": user_parts}],
+                    user_message=UserMessage(role="user", parts=user_parts),
+                    kind="goal",
+                    goal_id=goal.id,
+                    model_id=body.model_id,
+                    bot_id=chat.bot_id,
+                    timezone=timezone,
+                    is_incognito=False,
+                    limits=compute_segment_limits(goal),
+                )
             )
-        )
-        if started.kind in ("busy", "duplicate"):
-            await try_defer_goal_segment(goal.id)
+            if started.kind in ("busy", "duplicate"):
+                await try_defer_goal_segment(goal.id)
         return goal_to_detail(goal)
 
     async def create_for_message(
@@ -148,28 +149,29 @@ class GoalsService:
             bot_id=bot_id,
             is_incognito=False,
         )
-        if self._engine.is_chat_reserved(chat.id):
-            raise ApiError(
-                ApiErrorCode.CONFLICT,
-                "This conversation is currently resetting or being deleted; please try again",
-            )
-        caps = await self._settings_service.resolve_goal_caps(user_id)
-        try:
-            goal = await GoalRepository.create(
-                goal_id=str(uuid4()),
-                user_id=user_id,
-                chat_id=chat.id,
-                bot_id=chat.bot_id,
-                objective=cleaned,
-                caps=caps,
-            )
-        except GoalChatBusyError as exc:
-            raise ApiError(
-                ApiErrorCode.CONFLICT,
-                "This chat already has an active goal",
-            ) from exc
-        publish_goal_updated(user_id, serialize_goal(goal))
-        publish_chat_updated(user_id, chat.id)
+        with self._engine.enter_chat_mutation(chat.id) as allowed:
+            if not allowed:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This conversation is currently resetting or being deleted; please try again",
+                )
+            caps = await self._settings_service.resolve_goal_caps(user_id)
+            try:
+                goal = await GoalRepository.create(
+                    goal_id=str(uuid4()),
+                    user_id=user_id,
+                    chat_id=chat.id,
+                    bot_id=chat.bot_id,
+                    objective=cleaned,
+                    caps=caps,
+                )
+            except GoalChatBusyError as exc:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This chat already has an active goal",
+                ) from exc
+            publish_goal_updated(user_id, serialize_goal(goal))
+            publish_chat_updated(user_id, chat.id)
         return goal
 
     async def list(

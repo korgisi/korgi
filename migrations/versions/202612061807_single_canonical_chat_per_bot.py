@@ -16,12 +16,11 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Detach existing incognito bot chats without clearing `is_incognito`, so
-    # their privacy semantics (hidden from lists/search, eligible for purge) stay intact.
+    # Remove ephemeral legacy incognito bot chats so they neither lose their
+    # incognito privacy nor become orphaned outside bot deletion cascades.
     op.execute(
         """
-        UPDATE chat
-        SET bot_id = NULL
+        DELETE FROM chat
         WHERE bot_id IS NOT NULL AND is_incognito = true
         """
     )
@@ -65,6 +64,18 @@ def upgrade() -> None:
         UPDATE chat
         SET bot_id = NULL
         WHERE id IN (SELECT id FROM ranked WHERE rn > 1)
+        """
+    )
+    # Clear `goal.bot_id` on any detached chat so preserved goals stay consistent
+    # with their regular chat and can resume without failing bot-chat validation.
+    op.execute(
+        """
+        UPDATE goal
+        SET bot_id = NULL
+        FROM chat
+        WHERE goal.chat_id = chat.id
+          AND chat.bot_id IS NULL
+          AND goal.bot_id IS NOT NULL
         """
     )
     op.execute(
