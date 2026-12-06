@@ -150,7 +150,7 @@ class User(TimestampsMixin, Base):
 
 class Bot(TimestampsMixin, Base):
     """A user-created Korgi bot with its own unique name, persona, isolated
-    memory, conversations, and preferred OpenRouter model."""
+    memory, single canonical conversation, and preferred OpenRouter model."""
 
     __tablename__ = "bot"
 
@@ -229,7 +229,7 @@ class Chat(TimestampsMixin, Base):
             "updated_at",
         ),
         Index("chat_is_incognito_updated_at_idx", "is_incognito", "updated_at"),
-        Index("chat_user_id_bot_id_idx", "user_id", "bot_id"),
+        Index("chat_bot_id_key", "bot_id", unique=True),
         Index("chat_model_id_idx", "model_id"),
     )
 

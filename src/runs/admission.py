@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 CHAT_NOT_FOUND_TEXT = "Chat not found"
 BOT_NOT_FOUND_TEXT = "Bot not found"
+BOT_SINGLE_CHAT_TEXT = "Bots have a single conversation; use the bot's chatId"
 GOAL_NOT_ACTIVE_TEXT = "Goal is no longer active"
 ATTACHMENT_NOT_FOUND_TEXT = "Attachment not found"
 ATTACHMENT_FAILED_TEXT = "Attachment processing failed for this request."
@@ -78,25 +79,38 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
     user_parts = job.user_message.parts if job.user_message else None
 
     requested_bot: Bot | None = None
-    # A user's turn creates the chat on first use; scheduled and queued runs need it.
+    # A user's turn creates a regular chat on first use; bots already own their
+    # single canonical chat, and scheduled/queued runs require an existing chat.
     created = False
-    if job.kind == "chat" and not job.from_queue:
-        if job.bot_id is not None:
-            requested_bot = await _load_bot(job.bot_id, job.user_id)
-            if requested_bot is None:
-                return Rejected("bot_not_found", BOT_NOT_FOUND_TEXT)
+    if job.kind == "chat" and not job.from_queue and job.bot_id is None:
         chat, created = await ChatRepository.create_if_missing(
             chat_id=job.chat_id,
             user_id=job.user_id,
             title=NEW_CHAT_TITLE,
             model_id=job.model_id,
             is_incognito=job.is_incognito,
-            bot_id=job.bot_id,
+            bot_id=None,
         )
     else:
         chat = await ChatRepository.get_chat(job.chat_id)
+        if (
+            job.kind == "chat"
+            and not job.from_queue
+            and job.bot_id is not None
+            and (chat is None or chat.user_id != job.user_id or chat.bot_id != job.bot_id)
+        ):
+            requested_bot = await _load_bot(job.bot_id, job.user_id)
+            if requested_bot is None:
+                return Rejected("bot_not_found", BOT_NOT_FOUND_TEXT)
+            return Rejected("bot_single_chat", BOT_SINGLE_CHAT_TEXT)
     if chat is None or chat.user_id != job.user_id:
         return Rejected("chat_not_found", CHAT_NOT_FOUND_TEXT)
+
+    if job.bot_id is not None and chat.bot_id != job.bot_id:
+        requested_bot = await _load_bot(job.bot_id, job.user_id)
+        if requested_bot is None:
+            return Rejected("bot_not_found", BOT_NOT_FOUND_TEXT)
+        return Rejected("bot_single_chat", BOT_SINGLE_CHAT_TEXT)
 
     if job.goal_id is not None:
         goal = await GoalRepository.get(job.goal_id)
@@ -120,7 +134,11 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         bot = await _load_bot(chat.bot_id, job.user_id)
         effective_bot_id = chat.bot_id
 
-    incognito = chat.is_incognito or job.is_incognito
+    incognito = (
+        False
+        if chat.bot_id is not None
+        else (chat.is_incognito or job.is_incognito)
+    )
     explicit_model = job.model_id.strip() if isinstance(job.model_id, str) and job.model_id.strip() else None
 
     if job.from_queue:
@@ -163,13 +181,13 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
                 or chat.model_id
                 or (bot.default_model_id if bot is not None else None)
             )
-        # Incognito chats never show up in a listing, so no title.
+        # Incognito chats never show up in a listing, and bot chats keep their bot's name.
         should_title = created or (
             job.kind == "goal"
             and chat.title == NEW_CHAT_TITLE
             and (user_parts or job.messages)
         )
-        if should_title and not incognito:
+        if should_title and not incognito and chat.bot_id is None:
             await defer_chat_title(
                 chat_id=chat.id,
                 user_id=job.user_id,

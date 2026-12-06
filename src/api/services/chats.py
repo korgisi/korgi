@@ -37,13 +37,13 @@ class ChatsService:
     def __init__(self, engine: RunEngine) -> None:
         self._engine = engine
 
-    async def list(self, user_id: str, *, bot_filter: str | None = None) -> ChatList:
+    async def list(self, user_id: str) -> ChatList:
         now = datetime.now(UTC).replace(tzinfo=None)
         groups: dict[str, list[ChatListItem]] = {
             name: [] for name in ChatList.model_fields
         }
         for chat, unread, waiting_run_id, active_goal_status in await ChatRepository.list_for_user(
-            user_id, bot_filter=bot_filter
+            user_id
         ):
             item = ChatListItem(
                 **ChatSummary.model_validate(chat).model_dump(),
@@ -85,6 +85,12 @@ class ChatsService:
         )
 
     async def rename(self, chat_id: str, user_id: str, title: str) -> RenameChatResponse:
+        existing = await self._owned(chat_id, user_id)
+        if existing.bot_id is not None:
+            raise ApiError(
+                ApiErrorCode.BAD_REQUEST,
+                "Bot conversations take their name from the bot",
+            )
         chat = await ChatRepository.rename(chat_id, user_id, title)
         if chat is None:
             raise ApiError(ApiErrorCode.NOT_FOUND, CHAT_NOT_FOUND)
@@ -92,7 +98,13 @@ class ChatsService:
         return RenameChatResponse(id=chat.id, title=chat.title)
 
     async def delete(self, chat_id: str, user_id: str) -> None:
-        """Deleting a chat that does not exist is a no-op."""
+        """Deleting a regular chat that does not exist is a no-op."""
+        existing = await ChatRepository.get_owned(chat_id, user_id)
+        if existing is not None and existing.bot_id is not None:
+            raise ApiError(
+                ApiErrorCode.BAD_REQUEST,
+                "Cannot delete a bot's conversation; reset the conversation or delete the bot",
+            )
         active = self._engine.active_for_chat(chat_id)
         if active is not None and active.user_id == user_id:
             raise ApiError(
@@ -104,6 +116,12 @@ class ChatsService:
     async def set_pinned(
         self, chat_id: str, user_id: str, pinned: bool
     ) -> PinChatResponse:
+        existing = await self._owned(chat_id, user_id)
+        if existing.bot_id is not None:
+            raise ApiError(
+                ApiErrorCode.BAD_REQUEST,
+                "Bot conversations live in the Bots roster and cannot be pinned as regular chats",
+            )
         chat = await ChatRepository.set_pinned(chat_id, user_id, pinned)
         if chat is None:
             raise ApiError(ApiErrorCode.NOT_FOUND, CHAT_NOT_FOUND)

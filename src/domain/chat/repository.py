@@ -97,17 +97,12 @@ class ChatRepository:
 
     @staticmethod
     async def list_for_user(
-        user_id: str, *, bot_filter: str | None = None
+        user_id: str,
     ) -> list[tuple[Chat, int, str | None, str | None]]:
-        """The user's chats with their unread notification count, any
-        `waiting_input` run id, and any active/waiting/paused goal status,
-        pinned first, then newest first. Incognito chats are never listed.
-
-        `bot_filter`:
-        - `None`: all chats (regular + bot chats)
-        - `"none"`: regular chats only (`bot_id IS NULL`)
-        - any other string: chats belonging to that bot id
-        """
+        """The user's regular chats (`bot_id IS NULL`) with their unread
+        notification count, any `waiting_input` run id, and any active/waiting/
+        paused goal status, pinned first, then newest first. Incognito chats and
+        bot conversations are never listed here."""
         unread = (
             select(Notification.chat_id, func.count().label("count"))
             .where(Notification.user_id == user_id, Notification.read_at.is_(None))
@@ -146,11 +141,11 @@ class ChatRepository:
             .where(ranked_goals.c.rn == 1)
             .subquery()
         )
-        filters = [Chat.user_id == user_id, Chat.is_incognito.is_(False)]
-        if bot_filter == "none":
-            filters.append(Chat.bot_id.is_(None))
-        elif bot_filter is not None:
-            filters.append(Chat.bot_id == bot_filter)
+        filters = [
+            Chat.user_id == user_id,
+            Chat.is_incognito.is_(False),
+            Chat.bot_id.is_(None),
+        ]
         async with session_scope() as session:
             rows = await session.execute(
                 select(
@@ -244,7 +239,7 @@ class ChatRepository:
             chat = Chat(
                 id=new_chat_id,
                 user_id=source.user_id,
-                bot_id=source.bot_id,
+                bot_id=None,
                 title=source.title,
                 model_id=source.model_id,
             )

@@ -108,11 +108,18 @@ async def search_chats(
             message="Search query must not be empty.",
         )
 
+    # Each bot owns a single continuous conversation, so bot-scoped search
+    # always includes its canonical thread (recalling earlier compacted turns).
+    exclude_chat_id = (
+        None
+        if (include_current_chat or ctx.deps.bot_id is not None)
+        else (ctx.deps.thread_id or None)
+    )
     hits = await MessageRepository.search_chats(
         user_id,
         cleaned_query,
         bot_id=ctx.deps.bot_id,
-        exclude_chat_id=None if include_current_chat else (ctx.deps.thread_id or None),
+        exclude_chat_id=exclude_chat_id,
         limit=limit,
     )
     return SearchChatsSuccess(

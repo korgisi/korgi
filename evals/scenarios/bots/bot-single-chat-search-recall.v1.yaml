@@ -1,0 +1,46 @@
+id: bots.single-chat-search-recall
+version: 1
+description: Inside a bot's single canonical conversation, search_chats recalls earlier messages from that same conversation by default while keeping regular and peer-bot chats isolated.
+tags: [bots]
+bot_id: bot-coder
+bot_name: Coder
+prompt: Find what we decided earlier about the aurora protocol.
+persona: Focus on distributed systems.
+searchable_chats:
+  - chat_id: scenario-thread
+    bot_id: bot-coder
+    title: Coder
+    messages:
+      - id: m-coder-earlier
+        role: user
+        text: We chose QUIC transport for the aurora protocol.
+  - chat_id: chat-reg-aurora
+    title: Regular Aurora
+    messages:
+      - id: m-reg-aurora
+        role: user
+        text: Regular aurora photography trip notes.
+  - chat_id: chat-writer-aurora
+    bot_id: bot-writer
+    title: Writer
+    messages:
+      - id: m-writer-aurora
+        role: user
+        text: Aurora sci-fi chapter outline.
+turns:
+  - tool_calls:
+      - name: search_chats
+        args:
+          query: aurora
+  - text: Earlier we chose QUIC transport for the aurora protocol.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [search_chats]
+  tools_executed: [search_chats]
+  retry_tools: []
+  tool_returns_contain:
+    - scenario-thread
+    - QUIC transport for the aurora protocol
+  final_text_contains: QUIC transport

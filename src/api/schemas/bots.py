@@ -3,6 +3,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints
 
 from src.api.schemas.base import ApiModel
+from src.api.schemas.goals import GoalStatus
 from src.api.serialization import UtcDateTime
 from src.domain.bot.models import (
     MAX_BOT_AVATAR_CHARS,
@@ -21,6 +22,9 @@ BotName = Annotated[
 
 class BotResponse(ApiModel):
     id: str
+    chat_id: str = Field(
+        description="Id of the bot's single canonical conversation.",
+    )
     name: str
     description: str | None = None
     avatar: str | None = None
@@ -29,6 +33,16 @@ class BotResponse(ApiModel):
         default=None,
         description="Preferred OpenRouter model id; null falls back to server default.",
     )
+    unread_notification_count: int = 0
+    waiting_run_id: str | None = Field(
+        default=None,
+        description="Id of the bot conversation's `waiting_input` run, when one is waiting for the user.",
+    )
+    active_goal_status: GoalStatus | None = Field(
+        default=None,
+        description="Status of the bot conversation's active, waiting, or paused goal, if any.",
+    )
+    last_activity_at: UtcDateTime
     created_at: UtcDateTime
     updated_at: UtcDateTime
 

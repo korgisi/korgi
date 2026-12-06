@@ -97,9 +97,23 @@ async def update_bot(
 async def delete_bot(
     bot_id: str, user: CurrentUserDep, service: BotsServiceDep
 ) -> OkResponse:
-    """Deletes the bot and cascades its chats and isolated memories."""
+    """Deletes the bot and cascades its canonical conversation and isolated memories."""
     await service.delete(bot_id, user.id)
     return OkResponse()
+
+
+@router.post(
+    "/bots/{bot_id}/reset",
+    operation_id="resetBotConversation",
+    summary="Reset a Korgi bot's conversation",
+    responses={**NOT_FOUND, **CONFLICT},
+)
+async def reset_bot_conversation(
+    bot_id: str, user: CurrentUserDep, service: BotsServiceDep
+) -> BotResponse:
+    """Clears messages, runs, todos, and active goals on the bot's single
+    conversation while preserving its persona and persistent memories."""
+    return await service.reset_conversation(bot_id, user.id)
 
 
 @router.get(
