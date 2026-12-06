@@ -1,5 +1,5 @@
-# Multi-stage production image for the Korgi server (FastAPI + Pydantic AI).
-# Build: docker build -t korgi-server .
+# Multi-stage production image for Korgi (FastAPI + Pydantic AI).
+# Build: docker build -t korgi .
 
 # ---------- Build stage ----------
 FROM python:3.12-slim-bookworm AS builder
@@ -29,7 +29,7 @@ FROM python:3.12-slim-bookworm AS runner
 
 ARG KORGI_VERSION=""
 
-LABEL org.opencontainers.image.title="Korgi Server" \
+LABEL org.opencontainers.image.title="Korgi" \
       org.opencontainers.image.description="Self-hosted single-user AI agent backend for Korgi" \
       org.opencontainers.image.source="https://github.com/korgisi/korgi" \
       org.opencontainers.image.licenses="MIT" \

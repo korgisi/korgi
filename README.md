@@ -29,8 +29,8 @@ Single-process Python 3.12 ([FastAPI](https://fastapi.tiangolo.com) + [Pydantic 
 
 Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry by `.github/workflows/docker-publish.yml`:
 
-- `ghcr.io/korgisi/korgi-server:latest` (stable releases tagged `v*`, plus semver tags `X.Y.Z`, `X.Y`, `X`)
-- `ghcr.io/korgisi/korgi-server:edge` (latest commit on `main`)
+- `ghcr.io/korgisi/korgi:latest` (stable releases tagged `v*`, plus semver tags `X.Y.Z`, `X.Y`, `X`)
+- `ghcr.io/korgisi/korgi:edge` (latest commit on `main`)
 
 ### Quick start (Docker Compose)
 
@@ -62,12 +62,12 @@ Put a TLS reverse proxy (Caddy, Nginx, Traefik, or Cloudflare Tunnel) in front o
 
 ```bash
 docker run -d \
-  --name korgi-server \
+  --name korgi \
   --restart unless-stopped \
   --stop-timeout 60 \
   -p 8080:8080 \
   --env-file .env \
-  ghcr.io/korgisi/korgi-server:latest
+  ghcr.io/korgisi/korgi:latest
 ```
 
 For standalone runs, set `DATABASE_URL` in `.env` to a Postgres instance reachable from inside the container and set `S3_ENDPOINT` to a reachable S3 endpoint (or leave unset for AWS S3). Run a single server instance: live run streams are fanned out in memory and the Procrastinate worker runs inside the same process. Alembic migrations (`migrations/versions/`) are applied automatically on startup. If your Postgres provider requires a custom CA certificate, mount it into the container and pass `sslmode=verify-ca&sslrootcert=/path/to/ca.crt` in `DATABASE_URL`.
