@@ -7,7 +7,7 @@ and error explanations use the small model. `main` applies `DEFAULT_MODEL` and
 `SMALL_MODEL` once at startup with `configure_models`.
 """
 
-DEFAULT_CHAT_MODEL_ID = "~x-ai/grok-latest"
+DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
 
 _default_model_id = DEFAULT_CHAT_MODEL_ID

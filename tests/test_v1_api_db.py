@@ -753,7 +753,7 @@ class TestModels(V1ApiCase):
         self.assertEqual(
             response.json(),
             {
-                "defaultModel": "~x-ai/grok-latest",
+                "defaultModel": "~deepseek/deepseek-flash-latest",
                 "models": [
                     {
                         "id": "~x-ai/grok-latest",
