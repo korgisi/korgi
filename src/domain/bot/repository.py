@@ -8,12 +8,24 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from src.db.engine import session_scope
-from src.db.models import Bot, Chat
-from src.domain.bot.models import DuplicateBotNameError
+from src.db.models import (
+    Bookmark,
+    Bot,
+    Chat,
+    ChatRun,
+    File,
+    Goal,
+    Message,
+    Notification,
+    ScheduledJob,
+    Todo,
+)
+from src.domain.bot.models import BotWithChatState, DuplicateBotNameError
+from src.domain.chat.state_queries import build_chat_state_subqueries
 
 
 class BotRepository:
-    """Reads and writes over the `bot` table."""
+    """Reads and writes over the `bot` table and each bot's canonical `chat`."""
 
     @staticmethod
     def _is_duplicate_name_error(exc: IntegrityError) -> bool:
@@ -32,6 +44,103 @@ class BotRepository:
                 .order_by(Bot.created_at.asc(), Bot.id.asc())
             )
             return list(rows)
+
+    @staticmethod
+    async def list_with_chat_state(user_id: str) -> list[BotWithChatState]:
+        unread, waiting, active_goal = build_chat_state_subqueries(user_id)
+        async with session_scope() as session:
+            rows = list(
+                await session.execute(
+                    select(
+                        Bot,
+                        Chat,
+                        func.coalesce(unread.c.count, 0),
+                        waiting.c.run_id,
+                        active_goal.c.goal_status,
+                    )
+                    .outerjoin(Chat, Chat.bot_id == Bot.id)
+                    .outerjoin(unread, unread.c.chat_id == Chat.id)
+                    .outerjoin(waiting, waiting.c.chat_id == Chat.id)
+                    .outerjoin(active_goal, active_goal.c.chat_id == Chat.id)
+                    .where(Bot.user_id == user_id)
+                    .order_by(Bot.created_at.asc(), Bot.id.asc())
+                )
+            )
+            results: list[BotWithChatState] = []
+            for bot, chat, unread_count, waiting_id, goal_status in rows:
+                if chat is None:
+                    now = datetime.now(UTC).replace(tzinfo=None)
+                    chat = Chat(
+                        id=str(uuid4()),
+                        user_id=user_id,
+                        bot_id=bot.id,
+                        title=bot.name,
+                        is_incognito=False,
+                        created_at=bot.created_at or now,
+                        updated_at=bot.updated_at or now,
+                    )
+                    session.add(chat)
+                    await session.flush()
+                last_activity = max(bot.updated_at, chat.updated_at)
+                results.append(
+                    BotWithChatState(
+                        bot=bot,
+                        chat_id=chat.id,
+                        unread_notification_count=int(unread_count),
+                        waiting_run_id=waiting_id,
+                        active_goal_status=goal_status,
+                        last_activity_at=last_activity,
+                    )
+                )
+            return results
+
+    @staticmethod
+    async def get_with_chat_state(
+        bot_id: str, user_id: str
+    ) -> BotWithChatState | None:
+        unread, waiting, active_goal = build_chat_state_subqueries(user_id)
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    select(
+                        Bot,
+                        Chat,
+                        func.coalesce(unread.c.count, 0),
+                        waiting.c.run_id,
+                        active_goal.c.goal_status,
+                    )
+                    .outerjoin(Chat, Chat.bot_id == Bot.id)
+                    .outerjoin(unread, unread.c.chat_id == Chat.id)
+                    .outerjoin(waiting, waiting.c.chat_id == Chat.id)
+                    .outerjoin(active_goal, active_goal.c.chat_id == Chat.id)
+                    .where(Bot.id == bot_id, Bot.user_id == user_id)
+                )
+            ).first()
+            if row is None:
+                return None
+            bot, chat, unread_count, waiting_id, goal_status = row
+            if chat is None:
+                now = datetime.now(UTC).replace(tzinfo=None)
+                chat = Chat(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    bot_id=bot.id,
+                    title=bot.name,
+                    is_incognito=False,
+                    created_at=bot.created_at or now,
+                    updated_at=bot.updated_at or now,
+                )
+                session.add(chat)
+                await session.flush()
+            last_activity = max(bot.updated_at, chat.updated_at)
+            return BotWithChatState(
+                bot=bot,
+                chat_id=chat.id,
+                unread_notification_count=int(unread_count),
+                waiting_run_id=waiting_id,
+                active_goal_status=goal_status,
+                last_activity_at=last_activity,
+            )
 
     @staticmethod
     async def get_owned(bot_id: str, user_id: str) -> Bot | None:
@@ -54,6 +163,13 @@ class BotRepository:
             )
 
     @staticmethod
+    async def get_chat_id_for_bot(bot_id: str, user_id: str) -> str | None:
+        async with session_scope() as session:
+            return await session.scalar(
+                select(Chat.id).where(Chat.bot_id == bot_id, Chat.user_id == user_id)
+            )
+
+    @staticmethod
     async def list_chat_ids_for_bot(bot_id: str, user_id: str) -> list[str]:
         async with session_scope() as session:
             rows = await session.scalars(
@@ -71,12 +187,15 @@ class BotRepository:
         persona: str | None = None,
         default_model_id: str | None = None,
         bot_id: str | None = None,
+        chat_id: str | None = None,
     ) -> Bot:
         now = datetime.now(UTC).replace(tzinfo=None)
+        resolved_bot_id = bot_id or str(uuid4())
+        cleaned_name = name.strip()
         row = Bot(
-            id=bot_id or str(uuid4()),
+            id=resolved_bot_id,
             user_id=user_id,
-            name=name.strip(),
+            name=cleaned_name,
             description=description,
             avatar=avatar,
             persona=persona,
@@ -84,15 +203,26 @@ class BotRepository:
             created_at=now,
             updated_at=now,
         )
+        chat = Chat(
+            id=chat_id or str(uuid4()),
+            user_id=user_id,
+            bot_id=resolved_bot_id,
+            title=cleaned_name,
+            is_incognito=False,
+            created_at=now,
+            updated_at=now,
+        )
         try:
             async with session_scope() as session:
                 session.add(row)
+                await session.flush()
+                session.add(chat)
                 await session.flush()
                 return row
         except IntegrityError as exc:
             if BotRepository._is_duplicate_name_error(exc):
                 raise DuplicateBotNameError(
-                    f"Bot name '{name.strip()}' already exists"
+                    f"Bot name '{cleaned_name}' already exists"
                 ) from exc
             raise
 
@@ -105,21 +235,97 @@ class BotRepository:
         values = {**fields, "updated_at": datetime.now(UTC).replace(tzinfo=None)}
         try:
             async with session_scope() as session:
-                return await session.scalar(
+                updated = await session.scalar(
                     update(Bot)
                     .where(Bot.id == bot_id, Bot.user_id == user_id)
                     .values(**values)
                     .returning(Bot)
                 )
+                if updated is None:
+                    return None
+                chat_updates: dict[str, Any] = {}
+                if "name" in fields:
+                    chat_updates["title"] = updated.name
+                if "default_model_id" in fields:
+                    chat_updates["model_id"] = None
+                if chat_updates:
+                    await session.execute(
+                        update(Chat)
+                        .where(Chat.bot_id == bot_id, Chat.user_id == user_id)
+                        .values(**chat_updates, updated_at=Chat.updated_at)
+                    )
+                return updated
         except IntegrityError as exc:
             if BotRepository._is_duplicate_name_error(exc):
                 raise DuplicateBotNameError("Bot name already exists") from exc
             raise
 
     @staticmethod
-    async def delete_owned(bot_id: str, user_id: str) -> bool:
-        """Delete a bot and cascade its chats and memories."""
+    async def reset_conversation(bot_id: str, user_id: str) -> str | None:
+        """Clear messages, runs, todos, goals, scheduled jobs, and notifications
+        on the bot's canonical chat while preserving the bot and its memories."""
+        now = datetime.now(UTC).replace(tzinfo=None)
         async with session_scope() as session:
+            bot = await session.scalar(
+                select(Bot).where(Bot.id == bot_id, Bot.user_id == user_id)
+            )
+            if bot is None:
+                return None
+            chat = await session.scalar(
+                select(Chat).where(Chat.bot_id == bot_id, Chat.user_id == user_id)
+            )
+            if chat is None:
+                chat = Chat(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    bot_id=bot.id,
+                    title=bot.name,
+                    is_incognito=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(chat)
+                await session.flush()
+                return chat.id
+
+            await session.execute(
+                update(Bookmark)
+                .where(Bookmark.chat_id == chat.id)
+                .values(chat_id=None)
+            )
+            await session.execute(
+                update(File)
+                .where(File.chat_id == chat.id)
+                .values(chat_id=None, message_id=None)
+            )
+            await session.execute(
+                delete(Notification).where(Notification.chat_id == chat.id)
+            )
+            await session.execute(
+                delete(ScheduledJob).where(ScheduledJob.chat_id == chat.id)
+            )
+            await session.execute(delete(Todo).where(Todo.chat_id == chat.id))
+            await session.execute(delete(Goal).where(Goal.chat_id == chat.id))
+            await session.execute(delete(ChatRun).where(ChatRun.chat_id == chat.id))
+            await session.execute(delete(Message).where(Message.chat_id == chat.id))
+            await session.execute(
+                update(Chat)
+                .where(Chat.id == chat.id)
+                .values(title=bot.name, model_id=None, updated_at=now)
+            )
+            return chat.id
+
+    @staticmethod
+    async def delete_owned(bot_id: str, user_id: str) -> bool:
+        """Delete a bot and cascade its canonical chat and memories."""
+        async with session_scope() as session:
+            chat_id = await session.scalar(
+                select(Chat.id).where(Chat.bot_id == bot_id, Chat.user_id == user_id)
+            )
+            if chat_id is not None:
+                await session.execute(
+                    delete(ChatRun).where(ChatRun.chat_id == chat_id)
+                )
             deleted = await session.scalar(
                 delete(Bot)
                 .where(Bot.id == bot_id, Bot.user_id == user_id)

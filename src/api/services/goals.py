@@ -33,6 +33,7 @@ from src.domain.goal.models import (
 )
 from src.domain.goal.repository import GoalRepository
 from src.domain.message.repository import MessageRepository
+from src.runs.admission import BOT_SINGLE_CHAT_TEXT
 from src.runs.engine import RunEngine
 from src.runs.models import RunJob, UserMessage
 from src.workflow.chat_title import NEW_CHAT_TITLE
@@ -73,46 +74,52 @@ class GoalsService:
             bot_id=body.bot_id,
             is_incognito=False,
         )
-        caps = await self._settings_service.resolve_goal_caps(user_id)
-        goal_id = str(uuid4())
-        try:
-            goal = await GoalRepository.create(
-                goal_id=goal_id,
-                user_id=user_id,
-                chat_id=chat.id,
-                bot_id=chat.bot_id,
-                objective=body.objective,
-                caps=caps,
-            )
-        except GoalChatBusyError as exc:
-            raise ApiError(
-                ApiErrorCode.CONFLICT,
-                "This chat already has an active goal",
-            ) from exc
+        with self._engine.enter_chat_mutation(chat.id) as allowed:
+            if not allowed:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This conversation is currently resetting or being deleted; please try again",
+                )
+            caps = await self._settings_service.resolve_goal_caps(user_id)
+            goal_id = str(uuid4())
+            try:
+                goal = await GoalRepository.create(
+                    goal_id=goal_id,
+                    user_id=user_id,
+                    chat_id=chat.id,
+                    bot_id=chat.bot_id,
+                    objective=body.objective,
+                    caps=caps,
+                )
+            except GoalChatBusyError as exc:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This chat already has an active goal",
+                ) from exc
 
-        publish_goal_updated(user_id, serialize_goal(goal))
-        publish_chat_updated(user_id, chat.id)
+            publish_goal_updated(user_id, serialize_goal(goal))
+            publish_chat_updated(user_id, chat.id)
 
-        run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
-        user_parts = [{"type": "text", "text": goal.objective}]
-        started = await self._engine.start(
-            RunJob(
-                id=run_id,
-                chat_id=chat.id,
-                user_id=user_id,
-                messages=[{"id": run_id, "role": "user", "parts": user_parts}],
-                user_message=UserMessage(role="user", parts=user_parts),
-                kind="goal",
-                goal_id=goal.id,
-                model_id=body.model_id,
-                bot_id=chat.bot_id,
-                timezone=timezone,
-                is_incognito=False,
-                limits=compute_segment_limits(goal),
+            run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
+            user_parts = [{"type": "text", "text": goal.objective}]
+            started = await self._engine.start(
+                RunJob(
+                    id=run_id,
+                    chat_id=chat.id,
+                    user_id=user_id,
+                    messages=[{"id": run_id, "role": "user", "parts": user_parts}],
+                    user_message=UserMessage(role="user", parts=user_parts),
+                    kind="goal",
+                    goal_id=goal.id,
+                    model_id=body.model_id,
+                    bot_id=chat.bot_id,
+                    timezone=timezone,
+                    is_incognito=False,
+                    limits=compute_segment_limits(goal),
+                )
             )
-        )
-        if started.kind in ("busy", "duplicate"):
-            await try_defer_goal_segment(goal.id)
+            if started.kind in ("busy", "duplicate"):
+                await try_defer_goal_segment(goal.id)
         return goal_to_detail(goal)
 
     async def create_for_message(
@@ -142,23 +149,29 @@ class GoalsService:
             bot_id=bot_id,
             is_incognito=False,
         )
-        caps = await self._settings_service.resolve_goal_caps(user_id)
-        try:
-            goal = await GoalRepository.create(
-                goal_id=str(uuid4()),
-                user_id=user_id,
-                chat_id=chat.id,
-                bot_id=chat.bot_id,
-                objective=cleaned,
-                caps=caps,
-            )
-        except GoalChatBusyError as exc:
-            raise ApiError(
-                ApiErrorCode.CONFLICT,
-                "This chat already has an active goal",
-            ) from exc
-        publish_goal_updated(user_id, serialize_goal(goal))
-        publish_chat_updated(user_id, chat.id)
+        with self._engine.enter_chat_mutation(chat.id) as allowed:
+            if not allowed:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This conversation is currently resetting or being deleted; please try again",
+                )
+            caps = await self._settings_service.resolve_goal_caps(user_id)
+            try:
+                goal = await GoalRepository.create(
+                    goal_id=str(uuid4()),
+                    user_id=user_id,
+                    chat_id=chat.id,
+                    bot_id=chat.bot_id,
+                    objective=cleaned,
+                    caps=caps,
+                )
+            except GoalChatBusyError as exc:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT,
+                    "This chat already has an active goal",
+                ) from exc
+            publish_goal_updated(user_id, serialize_goal(goal))
+            publish_chat_updated(user_id, chat.id)
         return goal
 
     async def list(
@@ -333,18 +346,24 @@ class GoalsService:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
             if existing.is_incognito:
                 raise ApiError(ApiErrorCode.BAD_REQUEST, INCOGNITO_NOT_SUPPORTED)
+            if bot_id is not None and existing.bot_id != bot_id:
+                bot = await BotRepository.get_owned(bot_id, user_id)
+                if bot is None:
+                    raise ApiError(ApiErrorCode.NOT_FOUND, "Bot not found")
+                raise ApiError(ApiErrorCode.BAD_REQUEST, BOT_SINGLE_CHAT_TEXT)
             return existing
         if bot_id is not None:
             bot = await BotRepository.get_owned(bot_id, user_id)
             if bot is None:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "Bot not found")
+            raise ApiError(ApiErrorCode.BAD_REQUEST, BOT_SINGLE_CHAT_TEXT)
         chat, _ = await ChatRepository.create_if_missing(
             chat_id=chat_id,
             user_id=user_id,
             title=NEW_CHAT_TITLE,
             model_id=model_id,
             is_incognito=is_incognito,
-            bot_id=bot_id,
+            bot_id=None,
         )
         if chat.user_id != user_id:
             raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
