@@ -105,12 +105,15 @@ class ChatsService:
                 ApiErrorCode.BAD_REQUEST,
                 "Cannot delete a bot's conversation; reset the conversation or delete the bot",
             )
-        active = self._engine.active_for_chat(chat_id)
-        if active is not None and active.user_id == user_id:
-            raise ApiError(
-                ApiErrorCode.CONFLICT, "Stop the run before deleting the chat"
-            )
-        if await ChatRepository.delete_owned(chat_id, user_id):
+        with self._engine.reserve_chat(chat_id) as reserved:
+            if not reserved:
+                raise ApiError(
+                    ApiErrorCode.CONFLICT, "Stop the run before deleting the chat"
+                )
+            deleted = await ChatRepository.delete_owned(chat_id, user_id)
+            if deleted:
+                self._engine.clear_queued_state(chat_id)
+        if deleted:
             publish_chat_updated(user_id, chat_id)
 
     async def set_pinned(

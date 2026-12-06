@@ -33,6 +33,7 @@ from src.domain.goal.models import (
 )
 from src.domain.goal.repository import GoalRepository
 from src.domain.message.repository import MessageRepository
+from src.runs.admission import BOT_SINGLE_CHAT_TEXT
 from src.runs.engine import RunEngine
 from src.runs.models import RunJob, UserMessage
 from src.workflow.chat_title import NEW_CHAT_TITLE
@@ -73,6 +74,11 @@ class GoalsService:
             bot_id=body.bot_id,
             is_incognito=False,
         )
+        if self._engine.is_chat_reserved(chat.id):
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                "This conversation is currently resetting or being deleted; please try again",
+            )
         caps = await self._settings_service.resolve_goal_caps(user_id)
         goal_id = str(uuid4())
         try:
@@ -142,6 +148,11 @@ class GoalsService:
             bot_id=bot_id,
             is_incognito=False,
         )
+        if self._engine.is_chat_reserved(chat.id):
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                "This conversation is currently resetting or being deleted; please try again",
+            )
         caps = await self._settings_service.resolve_goal_caps(user_id)
         try:
             goal = await GoalRepository.create(
@@ -333,18 +344,24 @@ class GoalsService:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
             if existing.is_incognito:
                 raise ApiError(ApiErrorCode.BAD_REQUEST, INCOGNITO_NOT_SUPPORTED)
+            if bot_id is not None and existing.bot_id != bot_id:
+                bot = await BotRepository.get_owned(bot_id, user_id)
+                if bot is None:
+                    raise ApiError(ApiErrorCode.NOT_FOUND, "Bot not found")
+                raise ApiError(ApiErrorCode.BAD_REQUEST, BOT_SINGLE_CHAT_TEXT)
             return existing
         if bot_id is not None:
             bot = await BotRepository.get_owned(bot_id, user_id)
             if bot is None:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "Bot not found")
+            raise ApiError(ApiErrorCode.BAD_REQUEST, BOT_SINGLE_CHAT_TEXT)
         chat, _ = await ChatRepository.create_if_missing(
             chat_id=chat_id,
             user_id=user_id,
             title=NEW_CHAT_TITLE,
             model_id=model_id,
             is_incognito=is_incognito,
-            bot_id=bot_id,
+            bot_id=None,
         )
         if chat.user_id != user_id:
             raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")

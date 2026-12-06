@@ -146,6 +146,13 @@ class RunsService:
                 ApiErrorCode.UPSTREAM_ERROR, ATTACHMENT_FAILED_TEXT
             ) from exc
 
+        if result.kind == "busy" and result.run is None:
+            if goal_id is not None:
+                await GoalRepository.delete_unstarted(goal_id, user_id)
+            raise ApiError(
+                ApiErrorCode.CONFLICT,
+                "This conversation is currently resetting or being deleted; please try again",
+            )
         if goal_id is not None and result.kind == "busy":
             await GoalRepository.delete_unstarted(goal_id, user_id)
             raise ApiError(

@@ -1,12 +1,11 @@
 from datetime import datetime
 
-from sqlalchemy import case, delete, func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from src.db.engine import session_scope
-from src.db.models import Chat, ChatRun, Goal, Notification
-from src.domain.chat_run.models import RUN_WAITING_INPUT
-from src.domain.goal.models import GOAL_ACTIVE_STATUSES, GOAL_NON_TERMINAL_STATUSES
+from src.db.models import Chat, ChatRun
+from src.domain.chat.state_queries import build_chat_state_subqueries
 
 # Copies the chat's messages up to and including the branch point's whole
 # agent turn. `grp` numbers the UI messages the same way `starts_ui_message`
@@ -103,44 +102,7 @@ class ChatRepository:
         notification count, any `waiting_input` run id, and any active/waiting/
         paused goal status, pinned first, then newest first. Incognito chats and
         bot conversations are never listed here."""
-        unread = (
-            select(Notification.chat_id, func.count().label("count"))
-            .where(Notification.user_id == user_id, Notification.read_at.is_(None))
-            .group_by(Notification.chat_id)
-            .subquery()
-        )
-        waiting = (
-            select(ChatRun.chat_id, ChatRun.id.label("run_id"))
-            .where(
-                ChatRun.user_id == user_id,
-                ChatRun.parent_run_id.is_(None),
-                ChatRun.status == RUN_WAITING_INPUT,
-            )
-            .subquery()
-        )
-        goal_priority = case((Goal.status.in_(GOAL_ACTIVE_STATUSES), 0), else_=1)
-        ranked_goals = (
-            select(
-                Goal.chat_id,
-                Goal.status.label("goal_status"),
-                func.row_number()
-                .over(
-                    partition_by=Goal.chat_id,
-                    order_by=(goal_priority, Goal.updated_at.desc(), Goal.id.desc()),
-                )
-                .label("rn"),
-            )
-            .where(
-                Goal.user_id == user_id,
-                Goal.status.in_(GOAL_NON_TERMINAL_STATUSES),
-            )
-            .subquery()
-        )
-        active_goal = (
-            select(ranked_goals.c.chat_id, ranked_goals.c.goal_status)
-            .where(ranked_goals.c.rn == 1)
-            .subquery()
-        )
+        unread, waiting, active_goal = build_chat_state_subqueries(user_id)
         filters = [
             Chat.user_id == user_id,
             Chat.is_incognito.is_(False),

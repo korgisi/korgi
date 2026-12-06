@@ -16,9 +16,17 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    # Detach existing incognito bot chats without clearing `is_incognito`, so
+    # their privacy semantics (hidden from lists/search, eligible for purge) stay intact.
     op.execute(
-        "UPDATE chat SET is_incognito = false WHERE bot_id IS NOT NULL AND is_incognito = true"
+        """
+        UPDATE chat
+        SET bot_id = NULL
+        WHERE bot_id IS NOT NULL AND is_incognito = true
+        """
     )
+    # Delete ranked-out non-incognito duplicates only when they hold no data in
+    # any table referencing `chat`.
     op.execute(
         """
         WITH ranked AS (
@@ -28,13 +36,21 @@ def upgrade() -> None:
                        ORDER BY updated_at DESC, created_at DESC, id ASC
                    ) AS rn
             FROM chat
-            WHERE bot_id IS NOT NULL
+            WHERE bot_id IS NOT NULL AND is_incognito = false
         )
         DELETE FROM chat
         WHERE id IN (SELECT id FROM ranked WHERE rn > 1)
           AND NOT EXISTS (SELECT 1 FROM message WHERE message.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM goal WHERE goal.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM todo WHERE todo.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM scheduled_job WHERE scheduled_job.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM notification WHERE notification.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM chat_run WHERE chat_run.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM file WHERE file.chat_id = chat.id)
+          AND NOT EXISTS (SELECT 1 FROM bookmark WHERE bookmark.chat_id = chat.id)
         """
     )
+    # Preserve any remaining non-empty extra bot chats as regular chats.
     op.execute(
         """
         WITH ranked AS (
@@ -44,7 +60,7 @@ def upgrade() -> None:
                        ORDER BY updated_at DESC, created_at DESC, id ASC
                    ) AS rn
             FROM chat
-            WHERE bot_id IS NOT NULL
+            WHERE bot_id IS NOT NULL AND is_incognito = false
         )
         UPDATE chat
         SET bot_id = NULL

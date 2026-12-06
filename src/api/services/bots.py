@@ -110,16 +110,16 @@ class BotsService:
 
     async def reset_conversation(self, bot_id: str, user_id: str) -> BotResponse:
         chat_ids = await BotRepository.list_chat_ids_for_bot(bot_id, user_id)
-        for chat_id in chat_ids:
-            active = self._engine.active_for_chat(chat_id)
-            if active is not None and active.user_id == user_id:
+        with self._engine.reserve_chats(chat_ids) as reserved:
+            if not reserved:
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
                     "Stop the active run before resetting this bot's conversation",
                 )
-        reset_chat_id = await BotRepository.reset_conversation(bot_id, user_id)
-        if reset_chat_id is None:
-            raise ApiError(ApiErrorCode.NOT_FOUND, BOT_NOT_FOUND)
+            reset_chat_id = await BotRepository.reset_conversation(bot_id, user_id)
+            if reset_chat_id is None:
+                raise ApiError(ApiErrorCode.NOT_FOUND, BOT_NOT_FOUND)
+            self._engine.clear_queued_state(reset_chat_id)
         item = await BotRepository.get_with_chat_state(bot_id, user_id)
         if item is None:
             raise ApiError(ApiErrorCode.NOT_FOUND, BOT_NOT_FOUND)
@@ -129,12 +129,15 @@ class BotsService:
 
     async def delete(self, bot_id: str, user_id: str) -> None:
         chat_ids = await BotRepository.list_chat_ids_for_bot(bot_id, user_id)
-        for chat_id in chat_ids:
-            active = self._engine.active_for_chat(chat_id)
-            if active is not None and active.user_id == user_id:
+        with self._engine.reserve_chats(chat_ids) as reserved:
+            if not reserved:
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
                     "Stop active runs in this bot's conversation before deleting the bot",
                 )
-        if await BotRepository.delete_owned(bot_id, user_id):
+            deleted = await BotRepository.delete_owned(bot_id, user_id)
+            if deleted:
+                for chat_id in chat_ids:
+                    self._engine.clear_queued_state(chat_id)
+        if deleted:
             publish_bot_updated(user_id, bot_id)

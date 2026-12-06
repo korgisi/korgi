@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from src.db.engine import session_scope
@@ -21,8 +21,7 @@ from src.db.models import (
     Todo,
 )
 from src.domain.bot.models import BotWithChatState, DuplicateBotNameError
-from src.domain.chat_run.models import RUN_WAITING_INPUT
-from src.domain.goal.models import GOAL_ACTIVE_STATUSES, GOAL_NON_TERMINAL_STATUSES
+from src.domain.chat.state_queries import build_chat_state_subqueries
 
 
 class BotRepository:
@@ -37,48 +36,6 @@ class BotRepository:
         return "bot_user_id_lower_name_key" in str(orig or exc)
 
     @staticmethod
-    def _chat_state_subqueries(user_id: str) -> tuple[Any, Any, Any]:
-        unread = (
-            select(Notification.chat_id, func.count().label("count"))
-            .where(Notification.user_id == user_id, Notification.read_at.is_(None))
-            .group_by(Notification.chat_id)
-            .subquery()
-        )
-        waiting = (
-            select(ChatRun.chat_id, ChatRun.id.label("run_id"))
-            .where(
-                ChatRun.user_id == user_id,
-                ChatRun.parent_run_id.is_(None),
-                ChatRun.status == RUN_WAITING_INPUT,
-            )
-            .subquery()
-        )
-        goal_priority = case((Goal.status.in_(GOAL_ACTIVE_STATUSES), 0), else_=1)
-        ranked_goals = (
-            select(
-                Goal.chat_id,
-                Goal.status.label("goal_status"),
-                func.row_number()
-                .over(
-                    partition_by=Goal.chat_id,
-                    order_by=(goal_priority, Goal.updated_at.desc(), Goal.id.desc()),
-                )
-                .label("rn"),
-            )
-            .where(
-                Goal.user_id == user_id,
-                Goal.status.in_(GOAL_NON_TERMINAL_STATUSES),
-            )
-            .subquery()
-        )
-        active_goal = (
-            select(ranked_goals.c.chat_id, ranked_goals.c.goal_status)
-            .where(ranked_goals.c.rn == 1)
-            .subquery()
-        )
-        return unread, waiting, active_goal
-
-    @staticmethod
     async def list_for_user(user_id: str) -> list[Bot]:
         async with session_scope() as session:
             rows = await session.scalars(
@@ -90,7 +47,7 @@ class BotRepository:
 
     @staticmethod
     async def list_with_chat_state(user_id: str) -> list[BotWithChatState]:
-        unread, waiting, active_goal = BotRepository._chat_state_subqueries(user_id)
+        unread, waiting, active_goal = build_chat_state_subqueries(user_id)
         async with session_scope() as session:
             rows = list(
                 await session.execute(
@@ -141,7 +98,7 @@ class BotRepository:
     async def get_with_chat_state(
         bot_id: str, user_id: str
     ) -> BotWithChatState | None:
-        unread, waiting, active_goal = BotRepository._chat_state_subqueries(user_id)
+        unread, waiting, active_goal = build_chat_state_subqueries(user_id)
         async with session_scope() as session:
             row = (
                 await session.execute(

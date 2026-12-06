@@ -24,7 +24,7 @@ import contextlib
 import contextvars
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 from pydantic_ai import DeferredToolResults
@@ -80,13 +80,13 @@ from src.runs.models import (
 )
 from src.workflow import workflow_sse_source
 from src.workflow.events import queued_message_chunk
-from src.workflow.goal_progress import serialize_goal
 from src.workflow.faults import (
     AFTER_ANSWER_COMMIT,
     AFTER_RESUME_COMMIT,
     NO_FAULTS,
     FaultInjector,
 )
+from src.workflow.goal_progress import serialize_goal
 from src.workflow.history import (
     prompt_text_from_content,
     rows_to_model_messages,
@@ -127,6 +127,8 @@ class RunEngine:
         self._by_chat: dict[str, ActiveRun] = {}
         self._by_id: dict[str, ActiveRun] = {}
         self._settling: set[asyncio.Task[None]] = set()
+        self._settling_by_chat: dict[str, set[asyncio.Task[None]]] = {}
+        self._reserved_chats: set[str] = set()
         self._queued_chats: set[str] = set()
         self._handoff_queued_chats: set[str] = set()
         self._queue_gen: dict[str, int] = {}
@@ -144,6 +146,43 @@ class RunEngine:
         if run is None or (run_id is not None and run.id != run_id):
             return None
         return run
+
+    def is_chat_reserved(self, chat_id: str) -> bool:
+        return chat_id in self._reserved_chats
+
+    def clear_queued_state(self, chat_id: str) -> None:
+        """Drop in-memory queue markers for a chat whose state was cleared."""
+        self._queued_chats.discard(chat_id)
+        self._handoff_queued_chats.discard(chat_id)
+        self._queue_gen.pop(chat_id, None)
+
+    @contextlib.contextmanager
+    def reserve_chat(self, chat_id: str) -> Iterator[bool]:
+        """Exclusively reserve `chat_id` for a destructive operation (reset/delete).
+        Yields False if a run is active, settling, draining, or already reserved."""
+        with self.reserve_chats((chat_id,)) as reserved:
+            yield reserved
+
+    @contextlib.contextmanager
+    def reserve_chats(self, chat_ids: Iterable[str]) -> Iterator[bool]:
+        """Atomically reserve all `chat_ids` or none."""
+        unique_ids = list(dict.fromkeys(chat_ids))
+        for cid in unique_ids:
+            drain_lock = self._chat_drain_locks.get(cid)
+            if (
+                cid in self._by_chat
+                or bool(self._settling_by_chat.get(cid))
+                or cid in self._reserved_chats
+                or (drain_lock is not None and drain_lock.locked())
+            ):
+                yield False
+                return
+        self._reserved_chats.update(unique_ids)
+        try:
+            yield True
+        finally:
+            for cid in unique_ids:
+                self._reserved_chats.discard(cid)
 
     def active_runs(self) -> Iterable[ActiveRun]:
         return list(self._by_id.values())
@@ -169,6 +208,8 @@ class RunEngine:
 
     async def start(self, job: RunJob) -> StartResult:
         while True:
+            if job.chat_id in self._reserved_chats:
+                return StartResult("busy")
             active = self._by_chat.get(job.chat_id)
             if active is not None:
                 if active.id == job.id and active.user_id == job.user_id:
@@ -176,6 +217,8 @@ class RunEngine:
                 if job.kind != "chat" or active.user_id != job.user_id:
                     return StartResult("busy", active)
                 await self._wait_until_ready(active)
+                if job.chat_id in self._reserved_chats:
+                    return StartResult("busy")
                 if active.finished.is_set() and self._by_chat.get(job.chat_id) is not active:
                     continue
                 return await self._enqueue_for_run(job, active.id, active)
@@ -184,6 +227,8 @@ class RunEngine:
                 waiting = await ChatRunRepository.get_waiting_for_chat(
                     job.chat_id, job.user_id
                 )
+                if job.chat_id in self._reserved_chats:
+                    return StartResult("busy")
                 if waiting is not None:
                     return await self._handle_waiting_run(waiting, job)
                 # Another caller may have claimed the chat while we awaited.
@@ -236,6 +281,8 @@ class RunEngine:
         if chat_run.parent_run_id is not None or chat_run.status != RUN_INTERRUPTED:
             return ResumeResult("not_resumable", status=chat_run.status)
 
+        if chat_run.chat_id in self._reserved_chats:
+            return ResumeResult("busy")
         active = self._by_chat.get(chat_run.chat_id)
         if active is not None:
             if active.id == run_id and active.user_id == user_id:
@@ -245,6 +292,13 @@ class RunEngine:
         chat = await ChatRepository.get_chat(chat_run.chat_id)
         if chat is None or chat.user_id != user_id:
             return ResumeResult("not_found")
+        if chat.id in self._reserved_chats:
+            return ResumeResult("busy")
+        active = self._by_chat.get(chat.id)
+        if active is not None:
+            if active.id == run_id and active.user_id == user_id:
+                return ResumeResult("attached", active)
+            return ResumeResult("busy", active)
 
         kind: RunKind = (
             "goal"
@@ -322,6 +376,10 @@ class RunEngine:
                 return AnswerResult("run_not_found")
             return AnswerResult("run_not_waiting", status="running")
 
+        precheck_run = await ChatRunRepository.get_for_user(run_id, user_id)
+        if precheck_run is not None and precheck_run.chat_id in self._reserved_chats:
+            return AnswerResult("busy")
+
         def normalize(req: RunRequest) -> dict[str, Any]:
             if req.kind == REQUEST_KIND_QUESTION:
                 return normalize_question_answer(req.payload, answer)
@@ -364,6 +422,11 @@ class RunEngine:
                 return AnswerResult("run_not_found")
 
             while True:
+                if chat.id in self._reserved_chats:
+                    await self._recover_unstarted_running(
+                        run_id, "Chat was busy while resuming answered run"
+                    )
+                    return AnswerResult("busy")
                 active = self._by_chat.get(chat.id)
                 if active is not None:
                     if not active.ready.is_set() and not active.finished.is_set():
@@ -552,6 +615,8 @@ class RunEngine:
     async def _enqueue_for_run(
         self, job: RunJob, target_run_id: str, active: ActiveRun | None
     ) -> StartResult:
+        if job.chat_id in self._reserved_chats:
+            return StartResult("busy")
         existing = await MessageRepository.get_by_id(job.id)
         if existing is not None:
             if (
@@ -619,6 +684,10 @@ class RunEngine:
     async def _handle_waiting_run(
         self, waiting: ChatRun, job: RunJob
     ) -> StartResult:
+        if job.chat_id in self._reserved_chats:
+            if job.from_queue:
+                await self._restore_starting_row(job.id, job.chat_id)
+            return StartResult("busy")
         pending = await RunRequestRepository.list_pending(waiting.id)
         questions = [req for req in pending if req.kind == REQUEST_KIND_QUESTION]
         if not questions:
@@ -715,6 +784,11 @@ class RunEngine:
                 return StartResult("attached", active)
             return StartResult("duplicate")
 
+        if job.chat_id in self._reserved_chats:
+            await self._recover_unstarted_running(
+                waiting.id, "Chat was busy while resuming waiting run"
+            )
+            return StartResult("busy")
         active = self._by_chat.get(job.chat_id)
         if active is not None:
             return StartResult("attached", active)
@@ -790,7 +864,11 @@ class RunEngine:
         lock = self._chat_drain_locks.setdefault(chat_id, asyncio.Lock())
         async with lock:
             while True:
-                if self._interrupt_event.is_set() or self._by_chat.get(chat_id) is not None:
+                if (
+                    self._interrupt_event.is_set()
+                    or chat_id in self._reserved_chats
+                    or self._by_chat.get(chat_id) is not None
+                ):
                     return None
 
                 waiting = await ChatRunRepository.get_waiting_for_chat(chat_id)
@@ -833,7 +911,11 @@ class RunEngine:
                         self._handoff_queued_chats.discard(chat_id)
                         return None
                     continue
-                if self._interrupt_event.is_set() or self._by_chat.get(chat_id) is not None:
+                if (
+                    self._interrupt_event.is_set()
+                    or chat_id in self._reserved_chats
+                    or self._by_chat.get(chat_id) is not None
+                ):
                     await self._restore_starting_row(row.id, chat_id)
                     return None
                 job = self._run_job_from_queued_row(row)
@@ -853,13 +935,26 @@ class RunEngine:
         self._by_id[run.id] = run
 
     def _unregister(self, run: ActiveRun) -> None:
+        # Track the task as settling before releasing `_by_chat` so exclusive
+        # chat reservations (reset/delete) cannot slip in while `_finish` runs.
+        if run.task is not None and not run.task.done():
+            self._settling.add(run.task)
+            chat_tasks = self._settling_by_chat.setdefault(run.chat_id, set())
+            chat_tasks.add(run.task)
+
+            def _on_settled(task: asyncio.Task[None], cid: str = run.chat_id) -> None:
+                self._settling.discard(task)
+                tasks = self._settling_by_chat.get(cid)
+                if tasks is not None:
+                    tasks.discard(task)
+                    if not tasks:
+                        self._settling_by_chat.pop(cid, None)
+
+            run.task.add_done_callback(_on_settled)
         if self._by_chat.get(run.chat_id) is run:
             del self._by_chat[run.chat_id]
         if self._by_id.get(run.id) is run:
             del self._by_id[run.id]
-        if run.task is not None:
-            self._settling.add(run.task)
-            run.task.add_done_callback(self._settling.discard)
 
     @staticmethod
     async def _recover_unstarted_running(run_id: str, error: str) -> None:
