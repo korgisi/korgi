@@ -7,7 +7,9 @@ encrypted at rest with `SECRET_KEY` via `src.core.secrets`.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ValidationError
 
 from mcp.client.auth import TokenStorage
 from mcp.shared.auth import (
@@ -17,8 +19,6 @@ from mcp.shared.auth import (
     ProtectedResourceMetadata,
 )
 from mcp.shared.auth_utils import calculate_token_expiry
-from pydantic import BaseModel, ValidationError
-
 from src.core.secrets import (
     SecretDecryptionError,
     decrypt_secret_json,
@@ -53,6 +53,7 @@ class StoredOAuthState(BaseModel):
     token_endpoint: str | None = None
     redirect_uri: str | None = None
     include_resource: bool = False
+    client_registration: Literal["dcr", "manual"] | None = None
 
 
 def server_oauth_context(server_id: str) -> str:
