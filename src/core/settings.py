@@ -31,6 +31,11 @@ from src.core.run_limits import (
     RunLimits,
 )
 from src.core.secrets import validate_secret_key
+from src.core.urls import (
+    DEFAULT_MCP_OAUTH_CLIENT_URI,
+    DEFAULT_MCP_OAUTH_LOGO_URI,
+    validate_https_metadata_url,
+)
 
 LogLevel = Literal["critical", "error", "warning", "info", "debug"]
 
@@ -89,6 +94,10 @@ class Settings(BaseSettings):
     push_relay_url: str | None = None
     push_relay_secret: SecretStr | None = None
     public_url: str | None = None
+    mcp_oauth_logo_uri: str = Field(default=DEFAULT_MCP_OAUTH_LOGO_URI, min_length=1)
+    mcp_oauth_client_uri: str = Field(
+        default=DEFAULT_MCP_OAUTH_CLIENT_URI, min_length=1
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -240,6 +249,23 @@ class Settings(BaseSettings):
             if parsed.query or parsed.fragment:
                 raise ValueError("must not include a query string or fragment")
             return cleaned
+        return value
+
+    @field_validator("mcp_oauth_logo_uri", "mcp_oauth_client_uri", mode="before")
+    @classmethod
+    def _validate_mcp_oauth_metadata_url(
+        cls, value: object, info: ValidationInfo
+    ) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return (
+                DEFAULT_MCP_OAUTH_LOGO_URI
+                if info.field_name == "mcp_oauth_logo_uri"
+                else DEFAULT_MCP_OAUTH_CLIENT_URI
+            )
+        if isinstance(value, str):
+            return validate_https_metadata_url(
+                value, field_name=(info.field_name or "URL").upper()
+            )
         return value
 
     @field_validator("push_relay_secret", mode="before")

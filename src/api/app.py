@@ -53,7 +53,10 @@ def create_app(
     )
     secrets = SecretStore(settings.secret_key.get_secret_value())
     mcp_pool = mcp_pool or McpConnectionPool()
-    mcp_oauth = mcp_oauth or McpOAuthManager()
+    mcp_oauth = mcp_oauth or McpOAuthManager(
+        logo_uri=settings.mcp_oauth_logo_uri,
+        client_uri=settings.mcp_oauth_client_uri,
+    )
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:

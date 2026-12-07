@@ -29,6 +29,8 @@ from urllib.parse import (
 )
 
 import httpx
+from pydantic import AnyHttpUrl, AnyUrl, TypeAdapter, ValidationError
+
 from mcp.client.auth import (
     OAuthClientProvider,
     OAuthRegistrationError,
@@ -63,8 +65,11 @@ from mcp.shared.auth_utils import (
     resource_url_from_server_url,
 )
 from mcp.types import LATEST_PROTOCOL_VERSION
-from pydantic import AnyHttpUrl, AnyUrl, TypeAdapter, ValidationError
-
+from src.core.urls import (
+    DEFAULT_MCP_OAUTH_CLIENT_URI,
+    DEFAULT_MCP_OAUTH_LOGO_URI,
+    validate_https_metadata_url,
+)
 from src.domain.mcp_server.models import UNSET
 from src.mcp.helpers import format_mcp_error, scrub_secrets
 from src.mcp.oauth_storage import (
@@ -385,12 +390,26 @@ def _select_dcr_auth_method(
     return None
 
 
+def _metadata_url_matches(stored_url: object, expected_url: str | None) -> bool:
+    if stored_url is None and expected_url is None:
+        return True
+    if stored_url is None or expected_url is None:
+        return False
+    norm_stored = _normalize_issuer_url(stored_url)
+    norm_expected = _normalize_issuer_url(expected_url)
+    if norm_stored is None or norm_expected is None:
+        return str(stored_url) == expected_url
+    return norm_stored == norm_expected
+
+
 def _can_reuse_client_info(
     existing: StoredOAuthState | None,
     *,
     redirect_uri: str,
     auth_server_url: str | None,
     oauth_metadata: OAuthMetadata | None,
+    logo_uri: str | None = DEFAULT_MCP_OAUTH_LOGO_URI,
+    client_uri: str | None = DEFAULT_MCP_OAUTH_CLIENT_URI,
 ) -> OAuthClientInformationFull | None:
     if existing is None or existing.client_info is None:
         return None
@@ -412,6 +431,10 @@ def _can_reuse_client_info(
         and oauth_metadata
         and str(existing.oauth_metadata.issuer) != str(oauth_metadata.issuer)
     ):
+        return None
+    if not _metadata_url_matches(info.logo_uri, logo_uri):
+        return None
+    if not _metadata_url_matches(info.client_uri, client_uri):
         return None
     expires_at = info.client_secret_expires_at
     if expires_at is not None and expires_at > 0 and expires_at <= time.time() + 60:
@@ -516,6 +539,8 @@ class McpOAuthAuthProvider(OAuthClientProvider):
         refresh_leeway_seconds: float = TOKEN_REFRESH_LEEWAY_SECONDS,
         oauth_timeout_seconds: float = OAUTH_HTTP_TIMEOUT_SECONDS,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        logo_uri: str | None = DEFAULT_MCP_OAUTH_LOGO_URI,
+        client_uri: str | None = DEFAULT_MCP_OAUTH_CLIENT_URI,
     ) -> None:
         self._server_id = server_id
         self._encrypted_storage = storage
@@ -529,8 +554,22 @@ class McpOAuthAuthProvider(OAuthClientProvider):
         self._needs_auth_event = asyncio.Event()
         self._needs_auth_error: McpOAuthNeedsAuthError | None = None
         self._failure_waiters: set[asyncio.Future[BaseException]] = set()
+        validated_logo_uri = (
+            validate_https_metadata_url(logo_uri, field_name="MCP_OAUTH_LOGO_URI")
+            if logo_uri is not None
+            else None
+        )
+        validated_client_uri = (
+            validate_https_metadata_url(client_uri, field_name="MCP_OAUTH_CLIENT_URI")
+            if client_uri is not None
+            else None
+        )
         metadata = OAuthClientMetadata(
             client_name=OAUTH_CLIENT_NAME,
+            client_uri=AnyHttpUrl(validated_client_uri)
+            if validated_client_uri
+            else None,
+            logo_uri=AnyHttpUrl(validated_logo_uri) if validated_logo_uri else None,
             redirect_uris=[AnyUrl(redirect_uri)] if redirect_uri else None,
         )
         super().__init__(
@@ -996,9 +1035,21 @@ class McpOAuthManager:
         *,
         http_transport: httpx.AsyncBaseTransport | None = None,
         flow_ttl_seconds: float = PENDING_FLOW_TTL_SECONDS,
+        logo_uri: str | None = DEFAULT_MCP_OAUTH_LOGO_URI,
+        client_uri: str | None = DEFAULT_MCP_OAUTH_CLIENT_URI,
     ) -> None:
         self._http_transport = http_transport
         self._flow_ttl_seconds = flow_ttl_seconds
+        self._logo_uri = (
+            validate_https_metadata_url(logo_uri, field_name="MCP_OAUTH_LOGO_URI")
+            if logo_uri is not None
+            else None
+        )
+        self._client_uri = (
+            validate_https_metadata_url(client_uri, field_name="MCP_OAUTH_CLIENT_URI")
+            if client_uri is not None
+            else None
+        )
         self._pending: dict[str, PendingOAuthFlow] = {}
 
     def _http_client(
@@ -1232,6 +1283,8 @@ class McpOAuthManager:
                     redirect_uri=callback_url,
                     auth_server_url=auth_server_url,
                     oauth_metadata=oauth_metadata,
+                    logo_uri=self._logo_uri,
+                    client_uri=self._client_uri,
                 )
 
             if client_info is None:
@@ -1246,6 +1299,10 @@ class McpOAuthManager:
                     )
                 client_metadata = OAuthClientMetadata(
                     client_name=OAUTH_CLIENT_NAME,
+                    client_uri=AnyHttpUrl(self._client_uri)
+                    if self._client_uri
+                    else None,
+                    logo_uri=AnyHttpUrl(self._logo_uri) if self._logo_uri else None,
                     redirect_uris=[AnyUrl(callback_url)],
                     grant_types=["authorization_code", "refresh_token"],
                     response_types=["code"],
@@ -1265,6 +1322,16 @@ class McpOAuthManager:
                     raise McpOAuthRegistrationError(
                         f"Dynamic client registration failed: {format_mcp_error(exc)}"
                     ) from exc
+                # Record the metadata registered with the provider even if the server
+                # omits optional fields in its 201 response, so subsequent re-auths
+                # reuse this client_id until the configured metadata changes.
+                metadata_updates: dict[str, Any] = {}
+                if client_info.logo_uri is None and self._logo_uri is not None:
+                    metadata_updates["logo_uri"] = AnyHttpUrl(self._logo_uri)
+                if client_info.client_uri is None and self._client_uri is not None:
+                    metadata_updates["client_uri"] = AnyHttpUrl(self._client_uri)
+                if metadata_updates:
+                    client_info = client_info.model_copy(update=metadata_updates)
 
         if not client_info.client_id:
             raise McpOAuthRegistrationError(

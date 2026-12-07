@@ -107,6 +107,7 @@ class FakeOAuthMcpTransport(httpx.AsyncBaseTransport):
         authorization_endpoint_override: str | None = None,
         token_endpoint_override: str | None = None,
         revocation_endpoint_override: str | None = None,
+        echo_optional_metadata: bool = True,
     ) -> None:
         self.mcp_origin = mcp_origin
         self.auth_origin = auth_origin
@@ -124,7 +125,9 @@ class FakeOAuthMcpTransport(httpx.AsyncBaseTransport):
         self.authorization_endpoint_override = authorization_endpoint_override
         self.token_endpoint_override = token_endpoint_override
         self.revocation_endpoint_override = revocation_endpoint_override
+        self.echo_optional_metadata = echo_optional_metadata
 
+        self.dcr_requests: list[dict[str, Any]] = []
         self.registered_clients: list[dict[str, Any]] = []
         self.issued_codes: dict[str, dict[str, str]] = {}
         self.valid_access_tokens: set[str] = set()
@@ -233,6 +236,7 @@ class FakeOAuthMcpTransport(httpx.AsyncBaseTransport):
             if not self.supports_dcr:
                 return httpx.Response(404, json={"error": "not_supported"})
             body = json.loads(request.content.decode("utf-8"))
+            self.dcr_requests.append(body)
             client_id = f"dcr-client-{len(self.registered_clients) + 1}"
             record = {
                 "client_id": client_id,
@@ -247,6 +251,11 @@ class FakeOAuthMcpTransport(httpx.AsyncBaseTransport):
                 ),
                 "client_name": body.get("client_name"),
             }
+            if self.echo_optional_metadata:
+                if "logo_uri" in body:
+                    record["logo_uri"] = body["logo_uri"]
+                if "client_uri" in body:
+                    record["client_uri"] = body["client_uri"]
             self.registered_clients.append(record)
             return httpx.Response(201, json=record)
 
@@ -533,6 +542,54 @@ class TestMcpOAuthSettingsAndStorage(unittest.TestCase):
         )
         self.assertIs(find_needs_auth_error(grouped), inner)
         self.assertIsNone(find_needs_auth_error(RuntimeError("nope")))
+
+    def test_mcp_oauth_metadata_url_settings_validation(self) -> None:
+        defaults = _make_settings()
+        self.assertEqual(defaults.mcp_oauth_logo_uri, "https://korgi.si/icon.png")
+        self.assertEqual(defaults.mcp_oauth_client_uri, "https://korgi.si")
+
+        blank = _make_settings(mcp_oauth_logo_uri="   ", mcp_oauth_client_uri=None)
+        self.assertEqual(blank.mcp_oauth_logo_uri, "https://korgi.si/icon.png")
+        self.assertEqual(blank.mcp_oauth_client_uri, "https://korgi.si")
+
+        custom = _make_settings(
+            mcp_oauth_logo_uri="  https://cdn.example.com:8443/logo.png?v=2  ",
+            mcp_oauth_client_uri="  https://agent.example.com  ",
+        )
+        self.assertEqual(
+            custom.mcp_oauth_logo_uri, "https://cdn.example.com:8443/logo.png?v=2"
+        )
+        self.assertEqual(custom.mcp_oauth_client_uri, "https://agent.example.com")
+
+        for bad in (
+            "http://korgi.si/icon.png",
+            "http://localhost:8080/icon.png",
+            "http://127.0.0.1/icon.png",
+            "ftp://korgi.si/icon.png",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "https://",
+            "https://user:pass@korgi.si/icon.png",
+            "https://korgi.si/icon.png#frag",
+            "https://bad host/icon.png",
+            "https://korgi.si/icon.png\nfoo",
+            "not-a-url",
+        ):
+            with self.assertRaises(ValidationError, msg=bad):
+                _make_settings(mcp_oauth_logo_uri=bad)
+            with self.assertRaises(ValidationError, msg=bad):
+                _make_settings(mcp_oauth_client_uri=bad)
+            with self.assertRaises(ValueError, msg=bad):
+                McpOAuthManager(logo_uri=bad)
+            with self.assertRaises(ValueError, msg=bad):
+                McpOAuthManager(client_uri=bad)
+            with self.assertRaises(ValueError, msg=bad):
+                McpOAuthAuthProvider(
+                    server_id="srv-1",
+                    server_url="https://mcp.example.test/mcp",
+                    storage=EncryptedMcpTokenStorage("srv-1"),
+                    logo_uri=bad,
+                )
 
 
 class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
@@ -843,6 +900,124 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
             existing_state=stored,
         )
         self.assertEqual(len(with_dcr.registered_clients), 1)
+
+    async def test_dcr_includes_default_and_custom_logo_and_client_uri_and_reregisters_on_mismatch(
+        self,
+    ) -> None:
+        # 1. Default logo_uri and client_uri are sent during DCR
+        default_transport = FakeOAuthMcpTransport()
+        default_mgr = McpOAuthManager(http_transport=default_transport)
+        started = await default_mgr.start_authorization(
+            server_id="srv-meta-1",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+        )
+        self.assertEqual(len(default_transport.dcr_requests), 1)
+        dcr_payload = default_transport.dcr_requests[0]
+        self.assertEqual(dcr_payload["client_name"], "Korgi")
+        self.assertEqual(dcr_payload["logo_uri"], "https://korgi.si/icon.png")
+        self.assertEqual(dcr_payload["client_uri"], "https://korgi.si/")
+
+        code = default_transport.authorize(started.authorization_url)
+        state = parse_qs(urlparse(started.authorization_url).query)["state"][0]
+        flow = default_mgr.pop_flow(state)
+        assert flow is not None
+        stored = await default_mgr.exchange_code(flow, code)
+
+        # 2. Trailing slash differences on client_uri still reuse stored client_info
+        slash_mgr = McpOAuthManager(
+            http_transport=default_transport,
+            logo_uri="https://korgi.si/icon.png",
+            client_uri="https://korgi.si/",
+        )
+        await slash_mgr.start_authorization(
+            server_id="srv-meta-1",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+            existing_state=stored,
+        )
+        self.assertEqual(len(default_transport.dcr_requests), 1)
+
+        # 3. Changing logo_uri triggers a fresh DCR with the updated logo_uri
+        custom_mgr = McpOAuthManager(
+            http_transport=default_transport,
+            logo_uri="https://assets.example.org/korgi.png",
+            client_uri="https://agent.example.org",
+        )
+        await custom_mgr.start_authorization(
+            server_id="srv-meta-1",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+            existing_state=stored,
+        )
+        self.assertEqual(len(default_transport.dcr_requests), 2)
+        self.assertEqual(
+            default_transport.dcr_requests[1]["logo_uri"],
+            "https://assets.example.org/korgi.png",
+        )
+        self.assertEqual(
+            default_transport.dcr_requests[1]["client_uri"],
+            "https://agent.example.org/",
+        )
+
+        # 4. Pre-existing connections registered without logo_uri/client_uri re-register on re-auth
+        from mcp.shared.auth import OAuthClientInformationFull
+
+        legacy_state = stored.model_copy(
+            update={
+                "client_info": OAuthClientInformationFull(
+                    client_id="legacy-cid",
+                    redirect_uris=[
+                        "https://agent.example.test/api/v1/mcp-oauth/callback"
+                    ],
+                    client_name="Korgi",
+                )
+            }
+        )
+        await default_mgr.start_authorization(
+            server_id="srv-meta-legacy",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+            existing_state=legacy_state,
+        )
+        self.assertEqual(len(default_transport.dcr_requests), 3)
+        self.assertEqual(
+            default_transport.dcr_requests[2]["logo_uri"],
+            "https://korgi.si/icon.png",
+        )
+
+        # 5. Providers that omit optional fields from the 201 DCR response still reuse client_info
+        silent_transport = FakeOAuthMcpTransport(echo_optional_metadata=False)
+        silent_mgr = McpOAuthManager(http_transport=silent_transport)
+        silent_started = await silent_mgr.start_authorization(
+            server_id="srv-silent",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+        )
+        self.assertEqual(
+            silent_transport.dcr_requests[0]["logo_uri"], "https://korgi.si/icon.png"
+        )
+        silent_code = silent_transport.authorize(silent_started.authorization_url)
+        silent_state_key = parse_qs(urlparse(silent_started.authorization_url).query)[
+            "state"
+        ][0]
+        silent_flow = silent_mgr.pop_flow(silent_state_key)
+        assert silent_flow is not None
+        silent_stored = await silent_mgr.exchange_code(silent_flow, silent_code)
+
+        await silent_mgr.start_authorization(
+            server_id="srv-silent",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+            existing_state=silent_stored,
+        )
+        self.assertEqual(len(silent_transport.dcr_requests), 1)
 
     async def test_revoke_tokens_best_effort(self) -> None:
         transport = FakeOAuthMcpTransport(supports_revocation=True)
@@ -3228,6 +3403,43 @@ class TestMcpOAuthHttpEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fail_test.status_code, 200)
         self.assertEqual(fail_test.json()["status"], MCP_STATUS_NEEDS_AUTH)
         self.assertEqual(row.auth_state, MCP_AUTH_STATE_NEEDS_AUTH)
+
+    async def test_create_app_wires_mcp_oauth_logo_and_client_uri_settings(
+        self,
+    ) -> None:
+        custom_settings = _make_settings(
+            public_url="https://agent.example.test",
+            mcp_oauth_logo_uri="https://cdn.example.test/korgi.png",
+            mcp_oauth_client_uri="https://example.test",
+        )
+        custom_app = create_app(custom_settings)
+        custom_manager = custom_app.state.mcp_oauth
+        self.assertEqual(custom_manager._logo_uri, "https://cdn.example.test/korgi.png")
+        self.assertEqual(custom_manager._client_uri, "https://example.test")
+
+        # Verify end-to-end through POST /mcp-servers/{id}/auth when using app-wired manager
+        transport = FakeOAuthMcpTransport()
+        custom_app.state.mcp_oauth = McpOAuthManager(
+            http_transport=transport,
+            logo_uri=custom_settings.mcp_oauth_logo_uri,
+            client_uri=custom_settings.mcp_oauth_client_uri,
+        )
+        custom_app.dependency_overrides[require_user] = lambda: CurrentUser(id="user-1")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=custom_app),
+            base_url="https://agent.example.test",
+        ) as http_client:
+            resp = await http_client.post(f"{V1}/mcp-servers/srv-linear/auth")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(transport.dcr_requests), 1)
+        self.assertEqual(
+            transport.dcr_requests[0]["logo_uri"],
+            "https://cdn.example.test/korgi.png",
+        )
+        self.assertEqual(
+            transport.dcr_requests[0]["client_uri"],
+            "https://example.test/",
+        )
 
 
 if __name__ == "__main__":
