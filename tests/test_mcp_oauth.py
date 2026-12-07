@@ -901,6 +901,150 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(with_dcr.registered_clients), 1)
 
+    async def test_no_dcr_reauth_reuses_manual_credentials_and_preserves_invalidation_checks(
+        self,
+    ) -> None:
+        callback = "https://agent.example.test/api/v1/mcp-oauth/callback"
+        no_dcr = FakeOAuthMcpTransport(supports_dcr=False)
+        manager = McpOAuthManager(http_transport=no_dcr)
+
+        # First authorization supplies manual client_id + client_secret
+        first = await manager.start_authorization(
+            server_id="srv-nodcr-reauth",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+            client_id="pre-reg-client",
+            client_secret="pre-reg-secret",
+        )
+        first_code = no_dcr.authorize(first.authorization_url)
+        first_state = parse_qs(urlparse(first.authorization_url).query)["state"][0]
+        first_flow = manager.pop_flow(first_state)
+        assert first_flow is not None
+        stored = await manager.exchange_code(first_flow, first_code)
+        self.assertEqual(stored.client_registration, "manual")
+        assert stored.client_info is not None
+        self.assertIsNone(stored.client_info.logo_uri)
+        self.assertIsNone(stored.client_info.client_uri)
+
+        # Re-authentication without supplying credentials reuses the saved manual client,
+        # even when branding URLs are configured differently.
+        reauth_mgr = McpOAuthManager(
+            http_transport=no_dcr,
+            logo_uri="https://assets.example.org/custom-logo.png",
+            client_uri="https://agent.example.org",
+        )
+        second = await reauth_mgr.start_authorization(
+            server_id="srv-nodcr-reauth",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+            existing_state=stored,
+        )
+        second_query = parse_qs(urlparse(second.authorization_url).query)
+        self.assertEqual(second_query["client_id"], ["pre-reg-client"])
+        second_code = no_dcr.authorize(second.authorization_url)
+        second_flow = reauth_mgr.pop_flow(second_query["state"][0])
+        assert second_flow is not None
+        self.assertEqual(second_flow.client_info.client_secret, "pre-reg-secret")
+        stored_after_reauth = await reauth_mgr.exchange_code(second_flow, second_code)
+        self.assertEqual(stored_after_reauth.client_registration, "manual")
+
+        # Legacy stored manual credentials (without client_registration) also reuse cleanly
+        legacy_manual = stored.model_copy(update={"client_registration": None})
+        legacy_reauth = await reauth_mgr.start_authorization(
+            server_id="srv-nodcr-reauth",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+            existing_state=legacy_manual,
+        )
+        self.assertEqual(
+            parse_qs(urlparse(legacy_reauth.authorization_url).query)["client_id"],
+            ["pre-reg-client"],
+        )
+
+        # Redirect URI change still invalidates manual credentials -> unsupported_dcr
+        with self.assertRaises(McpOAuthRegistrationError) as redirect_ctx:
+            await manager.start_authorization(
+                server_id="srv-nodcr-reauth",
+                user_id="user-1",
+                server_url="https://mcp.example.test/mcp",
+                callback_url="https://other-agent.example.test/api/v1/mcp-oauth/callback",
+                existing_state=stored,
+            )
+        self.assertTrue(redirect_ctx.exception.unsupported_dcr)
+
+        # Issuer change still invalidates manual credentials -> unsupported_dcr
+        assert stored.oauth_metadata is not None
+        wrong_issuer_state = stored.model_copy(
+            update={
+                "oauth_metadata": stored.oauth_metadata.model_copy(
+                    update={"issuer": "https://old-auth.example.test"}
+                )
+            }
+        )
+        with self.assertRaises(McpOAuthRegistrationError) as issuer_ctx:
+            await manager.start_authorization(
+                server_id="srv-nodcr-reauth",
+                user_id="user-1",
+                server_url="https://mcp.example.test/mcp",
+                callback_url=callback,
+                existing_state=wrong_issuer_state,
+            )
+        self.assertTrue(issuer_ctx.exception.unsupported_dcr)
+
+        # Expired client_secret still invalidates manual credentials -> unsupported_dcr
+        expired_client_state = stored.model_copy(
+            update={
+                "client_info": stored.client_info.model_copy(
+                    update={"client_secret_expires_at": int(time.time()) - 10}
+                )
+            }
+        )
+        with self.assertRaises(McpOAuthRegistrationError) as expired_ctx:
+            await manager.start_authorization(
+                server_id="srv-nodcr-reauth",
+                user_id="user-1",
+                server_url="https://mcp.example.test/mcp",
+                callback_url=callback,
+                existing_state=expired_client_state,
+            )
+        self.assertTrue(expired_ctx.exception.unsupported_dcr)
+
+        # Manually supplied credentials on a DCR-capable provider are also preserved on re-auth
+        with_dcr = FakeOAuthMcpTransport(supports_dcr=True)
+        dcr_mgr = McpOAuthManager(http_transport=with_dcr)
+        manual_on_dcr = await dcr_mgr.start_authorization(
+            server_id="srv-dcr-manual",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+            client_id="my-manual-client",
+            client_secret="my-manual-secret",
+        )
+        manual_code = with_dcr.authorize(manual_on_dcr.authorization_url)
+        manual_state_key = parse_qs(urlparse(manual_on_dcr.authorization_url).query)[
+            "state"
+        ][0]
+        manual_flow = dcr_mgr.pop_flow(manual_state_key)
+        assert manual_flow is not None
+        manual_stored = await dcr_mgr.exchange_code(manual_flow, manual_code)
+        self.assertEqual(len(with_dcr.dcr_requests), 0)
+
+        reauth_manual = await dcr_mgr.start_authorization(
+            server_id="srv-dcr-manual",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+            existing_state=manual_stored,
+        )
+        self.assertEqual(len(with_dcr.dcr_requests), 0)
+        self.assertEqual(
+            parse_qs(urlparse(reauth_manual.authorization_url).query)["client_id"],
+            ["my-manual-client"],
+        )
+
     async def test_dcr_includes_default_and_custom_logo_and_client_uri_and_reregisters_on_mismatch(
         self,
     ) -> None:

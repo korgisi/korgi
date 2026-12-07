@@ -152,6 +152,7 @@ class PendingOAuthFlow:
     created_at: float
     expires_at: float
     auth_generation: int = 0
+    client_registration: Literal["dcr", "manual"] | None = None
 
 
 @dataclass(frozen=True)
@@ -402,6 +403,35 @@ def _metadata_url_matches(stored_url: object, expected_url: str | None) -> bool:
     return norm_stored == norm_expected
 
 
+def _is_dynamically_registered_client(
+    existing: StoredOAuthState,
+    oauth_metadata: OAuthMetadata | None,
+) -> bool:
+    if existing.client_registration == "manual":
+        return False
+    if existing.client_registration == "dcr":
+        return True
+    # Legacy states stored before `client_registration` was tracked: if the
+    # provider advertises no DCR endpoint, the stored credentials must have been
+    # supplied manually and cannot be re-registered dynamically.
+    effective_metadata = oauth_metadata or existing.oauth_metadata
+    if (
+        effective_metadata is not None
+        and effective_metadata.registration_endpoint is None
+    ):
+        return False
+    # Legacy manual clients were constructed without `client_name`, `logo_uri`,
+    # `client_uri`, or `client_id_issued_at`, whereas DCR always sent `client_name`.
+    info = existing.client_info
+    return not (
+        info is not None
+        and info.client_name is None
+        and info.client_id_issued_at is None
+        and info.logo_uri is None
+        and info.client_uri is None
+    )
+
+
 def _can_reuse_client_info(
     existing: StoredOAuthState | None,
     *,
@@ -432,13 +462,14 @@ def _can_reuse_client_info(
         and str(existing.oauth_metadata.issuer) != str(oauth_metadata.issuer)
     ):
         return None
-    if not _metadata_url_matches(info.logo_uri, logo_uri):
-        return None
-    if not _metadata_url_matches(info.client_uri, client_uri):
-        return None
     expires_at = info.client_secret_expires_at
     if expires_at is not None and expires_at > 0 and expires_at <= time.time() + 60:
         return None
+    if _is_dynamically_registered_client(existing, oauth_metadata):
+        if not _metadata_url_matches(info.logo_uri, logo_uri):
+            return None
+        if not _metadata_url_matches(info.client_uri, client_uri):
+            return None
     return info
 
 
@@ -1267,6 +1298,7 @@ class McpOAuthManager:
                 raise McpOAuthDiscoveryError(str(exc)) from exc
 
             client_info: OAuthClientInformationFull | None = None
+            client_registration: Literal["dcr", "manual"] | None = None
             if client_id:
                 client_info = OAuthClientInformationFull(
                     client_id=client_id,
@@ -1277,6 +1309,7 @@ class McpOAuthManager:
                     ),
                     scope=selected_scope,
                 )
+                client_registration = "manual"
             else:
                 client_info = _can_reuse_client_info(
                     existing_state,
@@ -1286,6 +1319,14 @@ class McpOAuthManager:
                     logo_uri=self._logo_uri,
                     client_uri=self._client_uri,
                 )
+                if client_info is not None and existing_state is not None:
+                    client_registration = existing_state.client_registration or (
+                        "dcr"
+                        if _is_dynamically_registered_client(
+                            existing_state, oauth_metadata
+                        )
+                        else "manual"
+                    )
 
             if client_info is None:
                 if (
@@ -1322,6 +1363,7 @@ class McpOAuthManager:
                     raise McpOAuthRegistrationError(
                         f"Dynamic client registration failed: {format_mcp_error(exc)}"
                     ) from exc
+                client_registration = "dcr"
                 # Record the metadata registered with the provider even if the server
                 # omits optional fields in its 201 response, so subsequent re-auths
                 # reuse this client_id until the configured metadata changes.
@@ -1390,6 +1432,7 @@ class McpOAuthManager:
             created_at=now,
             expires_at=expires_ts,
             auth_generation=auth_generation,
+            client_registration=client_registration,
         )
 
         return StartedOAuthFlow(
@@ -1487,6 +1530,7 @@ class McpOAuthManager:
             token_endpoint=token_url,
             redirect_uri=flow.redirect_uri,
             include_resource=flow.include_resource,
+            client_registration=flow.client_registration,
         )
 
     async def revoke_tokens(self, state: StoredOAuthState | None) -> bool:
