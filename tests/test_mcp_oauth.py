@@ -560,11 +560,32 @@ class TestMcpOAuthSettingsAndStorage(unittest.TestCase):
             custom.mcp_oauth_logo_uri, "https://cdn.example.com:8443/logo.png?v=2"
         )
         self.assertEqual(custom.mcp_oauth_client_uri, "https://agent.example.com")
+        self.assertEqual(
+            _make_settings(
+                mcp_oauth_logo_uri="https://8.8.8.8/logo.png"
+            ).mcp_oauth_logo_uri,
+            "https://8.8.8.8/logo.png",
+        )
 
         for bad in (
             "http://korgi.si/icon.png",
             "http://localhost:8080/icon.png",
             "http://127.0.0.1/icon.png",
+            "https://localhost/icon.png",
+            "https://sub.localhost/icon.png",
+            "https://korgi.local/icon.png",
+            "https://agent.internal/icon.png",
+            "https://intranet/icon.png",
+            "https://127.0.0.1/icon.png",
+            "https://10.0.0.1/icon.png",
+            "https://172.16.0.1/icon.png",
+            "https://192.168.1.1/icon.png",
+            "https://169.254.169.254/icon.png",
+            "https://100.64.0.1/icon.png",
+            "https://[::1]/icon.png",
+            "https://[fc00::1]/icon.png",
+            "https://[fe80::1]/icon.png",
+            "https://[::ffff:127.0.0.1]/icon.png",
             "ftp://korgi.si/icon.png",
             "javascript:alert(1)",
             "data:image/png;base64,AAAA",
@@ -1087,10 +1108,10 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
         # 3. Changing logo_uri triggers a fresh DCR with the updated logo_uri
         custom_mgr = McpOAuthManager(
             http_transport=default_transport,
-            logo_uri="https://assets.example.org/korgi.png",
+            logo_uri="https://assets.example.org/logo",
             client_uri="https://agent.example.org",
         )
-        await custom_mgr.start_authorization(
+        started_custom = await custom_mgr.start_authorization(
             server_id="srv-meta-1",
             user_id="user-1",
             server_url="https://mcp.example.test/mcp",
@@ -1100,27 +1121,63 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(default_transport.dcr_requests), 2)
         self.assertEqual(
             default_transport.dcr_requests[1]["logo_uri"],
-            "https://assets.example.org/korgi.png",
+            "https://assets.example.org/logo",
         )
         self.assertEqual(
             default_transport.dcr_requests[1]["client_uri"],
             "https://agent.example.org/",
         )
+        custom_code = default_transport.authorize(started_custom.authorization_url)
+        custom_flow = custom_mgr.pop_flow(
+            parse_qs(urlparse(started_custom.authorization_url).query)["state"][0]
+        )
+        assert custom_flow is not None
+        custom_stored = await custom_mgr.exchange_code(custom_flow, custom_code)
 
-        # 4. Pre-existing connections registered without logo_uri/client_uri re-register on re-auth
+        # 3b. Trailing slash on a nonempty path (e.g. /logo vs /logo/) is distinct
+        trailing_path_mgr = McpOAuthManager(
+            http_transport=default_transport,
+            logo_uri="https://assets.example.org/logo/",
+            client_uri="https://agent.example.org",
+        )
+        await trailing_path_mgr.start_authorization(
+            server_id="srv-meta-1",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+            existing_state=custom_stored,
+        )
+        self.assertEqual(len(default_transport.dcr_requests), 3)
+
+        # 4. Pre-existing DCR connections registered without logo_uri/client_uri re-register on re-auth,
+        # and are NOT misclassified as manual if DCR temporarily disappears from discovery.
         from mcp.shared.auth import OAuthClientInformationFull
 
         legacy_state = stored.model_copy(
             update={
+                "client_registration": None,
                 "client_info": OAuthClientInformationFull(
                     client_id="legacy-cid",
                     redirect_uris=[
                         "https://agent.example.test/api/v1/mcp-oauth/callback"
                     ],
                     client_name="Korgi",
-                )
+                ),
             }
         )
+        default_transport.supports_dcr = False
+        with self.assertRaises(McpOAuthRegistrationError) as temp_nodcr_ctx:
+            await default_mgr.start_authorization(
+                server_id="srv-meta-legacy",
+                user_id="user-1",
+                server_url="https://mcp.example.test/mcp",
+                callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
+                existing_state=legacy_state,
+            )
+        self.assertTrue(temp_nodcr_ctx.exception.unsupported_dcr)
+        self.assertIsNone(legacy_state.client_registration)
+
+        default_transport.supports_dcr = True
         await default_mgr.start_authorization(
             server_id="srv-meta-legacy",
             user_id="user-1",
@@ -1128,9 +1185,9 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
             callback_url="https://agent.example.test/api/v1/mcp-oauth/callback",
             existing_state=legacy_state,
         )
-        self.assertEqual(len(default_transport.dcr_requests), 3)
+        self.assertEqual(len(default_transport.dcr_requests), 4)
         self.assertEqual(
-            default_transport.dcr_requests[2]["logo_uri"],
+            default_transport.dcr_requests[3]["logo_uri"],
             "https://korgi.si/icon.png",
         )
 

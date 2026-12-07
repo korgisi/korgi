@@ -391,37 +391,42 @@ def _select_dcr_auth_method(
     return None
 
 
+def _normalize_metadata_url(url: object) -> str | None:
+    try:
+        validated = _ANY_HTTP_URL_ADAPTER.validate_python(str(url))
+    except ValidationError:
+        return None
+    # AnyHttpUrl normalizes scheme/host casing and empty root path "" -> "/"
+    # while preserving nonempty paths (e.g. /logo vs /logo/) and query strings.
+    return str(validated)
+
+
 def _metadata_url_matches(stored_url: object, expected_url: str | None) -> bool:
     if stored_url is None and expected_url is None:
         return True
     if stored_url is None or expected_url is None:
         return False
-    norm_stored = _normalize_issuer_url(stored_url)
-    norm_expected = _normalize_issuer_url(expected_url)
+    norm_stored = _normalize_metadata_url(stored_url)
+    norm_expected = _normalize_metadata_url(expected_url)
     if norm_stored is None or norm_expected is None:
         return str(stored_url) == expected_url
     return norm_stored == norm_expected
 
 
-def _is_dynamically_registered_client(
-    existing: StoredOAuthState,
-    oauth_metadata: OAuthMetadata | None,
-) -> bool:
+def _is_dynamically_registered_client(existing: StoredOAuthState) -> bool:
     if existing.client_registration == "manual":
         return False
     if existing.client_registration == "dcr":
         return True
-    # Legacy states stored before `client_registration` was tracked: if the
-    # provider advertises no DCR endpoint, the stored credentials must have been
-    # supplied manually and cannot be re-registered dynamically.
-    effective_metadata = oauth_metadata or existing.oauth_metadata
+    # Legacy states stored before `client_registration` was tracked: infer
+    # provenance strictly from saved registration evidence on the state itself
+    # rather than current discovery metadata, so a temporary loss of DCR
+    # support cannot misclassify a legacy DCR client as manual.
     if (
-        effective_metadata is not None
-        and effective_metadata.registration_endpoint is None
+        existing.oauth_metadata is not None
+        and existing.oauth_metadata.registration_endpoint is None
     ):
         return False
-    # Legacy manual clients were constructed without `client_name`, `logo_uri`,
-    # `client_uri`, or `client_id_issued_at`, whereas DCR always sent `client_name`.
     info = existing.client_info
     return not (
         info is not None
@@ -465,7 +470,7 @@ def _can_reuse_client_info(
     expires_at = info.client_secret_expires_at
     if expires_at is not None and expires_at > 0 and expires_at <= time.time() + 60:
         return None
-    if _is_dynamically_registered_client(existing, oauth_metadata):
+    if _is_dynamically_registered_client(existing):
         if not _metadata_url_matches(info.logo_uri, logo_uri):
             return None
         if not _metadata_url_matches(info.client_uri, client_uri):
@@ -1320,13 +1325,9 @@ class McpOAuthManager:
                     client_uri=self._client_uri,
                 )
                 if client_info is not None and existing_state is not None:
-                    client_registration = existing_state.client_registration or (
-                        "dcr"
-                        if _is_dynamically_registered_client(
-                            existing_state, oauth_metadata
-                        )
-                        else "manual"
-                    )
+                    # Preserve existing provenance (`None` for legacy states) so
+                    # temporary discovery changes never durably reclassify them.
+                    client_registration = existing_state.client_registration
 
             if client_info is None:
                 if (

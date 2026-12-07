@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from urllib.parse import urlparse
 
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
@@ -10,6 +11,28 @@ DEFAULT_MCP_OAUTH_LOGO_URI = "https://korgi.si/icon.png"
 DEFAULT_MCP_OAUTH_CLIENT_URI = "https://korgi.si"
 
 _ANY_HTTP_URL_ADAPTER = TypeAdapter(AnyHttpUrl)
+_LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})
+_LOCAL_DOMAIN_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
+
+
+def _is_public_metadata_host(hostname: str) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host in _LOCAL_HOSTNAMES or host.endswith(_LOCAL_DOMAIN_SUFFIXES):
+            return False
+        return "." in host
+    return ip.is_global and not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
 
 
 def validate_https_metadata_url(url: str, *, field_name: str = "URL") -> str:
@@ -24,6 +47,8 @@ def validate_https_metadata_url(url: str, *, field_name: str = "URL") -> str:
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError(f"{field_name} must use https:// with a hostname")
+    if not _is_public_metadata_host(parsed.hostname):
+        raise ValueError(f"{field_name} must use a public hostname or IP address")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{field_name} must not include credentials")
     if parsed.fragment:
