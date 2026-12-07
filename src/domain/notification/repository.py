@@ -81,6 +81,37 @@ class NotificationRepository:
             return await session.get(Notification, row_id)
 
     @staticmethod
+    async def create_for_routine(
+        *,
+        user_id: str,
+        chat_id: str,
+        job_id: str,
+        kind: str,
+        title: str,
+        body: str | None,
+    ) -> Notification | None:
+        """Idempotently insert a routine occurrence notification keyed by `job_id`.
+        Returns the created row, or None when `job_id` was already recorded."""
+        async with session_scope() as session:
+            row_id = await session.scalar(
+                insert(Notification)
+                .values(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    job_id=job_id,
+                    kind=kind,
+                    title=title,
+                    body=body,
+                )
+                .on_conflict_do_nothing(index_elements=[Notification.job_id])
+                .returning(Notification.id)
+            )
+            if row_id is None:
+                return None
+            return await session.get(Notification, row_id)
+
+    @staticmethod
     async def list_for_user(user_id: str) -> list[Notification]:
         """The user's notifications, unread first and newest first within
         each. Incognito chats' notifications are hidden."""

@@ -31,6 +31,7 @@ dependencies = [
     "argon2-cffi>=25.1.0",
     "procrastinate>=3",
     "psycopg[binary]>=3.2",
+    "croniter>=2.0",
 ]
 
 [project.scripts]

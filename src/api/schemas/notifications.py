@@ -16,6 +16,8 @@ class Notification(ApiModel):
         "scheduled_follow_up_failed",
         "goal_completed",
         "goal_paused",
+        "routine_completed",
+        "routine_failed",
     ]
     title: str
     body: str | None

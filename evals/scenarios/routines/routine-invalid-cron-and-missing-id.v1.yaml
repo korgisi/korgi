@@ -1,0 +1,49 @@
+id: routines.invalid-cron-and-missing-id
+version: 1
+description: Routine tool rejects too-frequent cron expressions, invalid timezones, and missing routine ids cleanly and lets the bot recover with valid arguments.
+tags: [routines]
+bot_id: bot-ops
+bot_name: Ops
+prompt: Run an alert check every minute, or fix it to every 15 minutes in Europe/London, and also try pausing unknown id.
+turns:
+  - tool_calls:
+      - name: routine
+        args:
+          action: create
+          title: Alert check
+          instruction: Check service health.
+          cron: "* * * * *"
+          timezone: UTC
+      - name: routine
+        args:
+          action: create
+          title: Alert check
+          instruction: Check service health.
+          cron: "*/15 * * * *"
+          timezone: Mars/Olympus
+      - name: routine
+        args:
+          action: pause
+          routine_id: missing-routine-id
+  - tool_calls:
+      - name: routine
+        args:
+          action: create
+          title: Alert check
+          instruction: Check service health.
+          cron: "*/15 * * * *"
+          timezone: Europe/London
+  - text: Created Alert check running every 15 minutes in Europe/London.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [routine, routine, routine, routine]
+  tools_executed: [routine, routine, routine, routine]
+  retry_tools: []
+  tool_returns_contain:
+    - invalid_cron
+    - invalid_timezone
+    - routine_not_found
+    - Europe/London
+  final_text_contains: every 15 minutes

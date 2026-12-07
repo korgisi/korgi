@@ -23,6 +23,7 @@ from src.api.services.memory import MemoryService
 from src.api.services.models import ModelsService
 from src.api.services.notifications import NotificationsService
 from src.api.services.persona import PersonaService
+from src.api.services.routines import RoutinesService
 from src.api.services.runs import RunsService
 from src.api.services.settings import UserSettingsService
 from src.api.services.usage import UsageService
@@ -159,6 +160,10 @@ def get_bots_service(request: Request) -> BotsService:
 
 def get_memory_service() -> MemoryService:
     return MemoryService()
+
+
+def get_routines_service() -> RoutinesService:
+    return RoutinesService()
 
 
 @dataclass(frozen=True)

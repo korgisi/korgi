@@ -74,6 +74,7 @@ class TestWorkflowAgents(unittest.TestCase):
                 "generic_http_fetch",
                 "memory",
                 "question",
+                "routine",
                 "schedule_follow_up",
                 "search_chats",
                 "retrieve_attachment",
@@ -114,6 +115,7 @@ class TestWorkflowAgents(unittest.TestCase):
             frozenset(
                 {
                     "schedule_follow_up",
+                    "routine",
                     "memory",
                     "search_chats",
                     "todo_write",

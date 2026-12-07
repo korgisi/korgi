@@ -74,7 +74,10 @@ NOTIFICATION_KINDS = (
     "scheduled_follow_up_failed",
     "goal_completed",
     "goal_paused",
+    "routine_completed",
+    "routine_failed",
 )
+ROUTINE_LAST_RUN_STATUSES = ("completed", "failed")
 DEVICE_PLATFORMS = ("ios",)
 PUSH_ENVIRONMENTS = ("sandbox", "production")
 MCP_TRANSPORTS = ("streamable_http",)
@@ -605,6 +608,46 @@ class ScheduledJob(TimestampsMixin, Base):
     __table_args__ = (
         Index("scheduled_job_chat_id_idx", "chat_id"),
         Index("scheduled_job_scheduled_for_idx", "scheduled_for"),
+    )
+
+
+class Routine(TimestampsMixin, Base):
+    """A recurring scheduled run owned by a Korgi bot and its canonical chat."""
+
+    __tablename__ = "routine"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    bot_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="CASCADE"), nullable=False
+    )
+    chat_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    instruction: Mapped[str] = mapped_column(Text, nullable=False)
+    # Standard 5-field cron expression evaluated in `timezone`.
+    cron: Mapped[str] = mapped_column(Text, nullable=False)
+    timezone: Mapped[str] = mapped_column(Text, nullable=False, server_default="UTC")
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_status: Mapped[str | None] = mapped_column(String)
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint(
+            "last_run_status IS NULL OR "
+            + _in_list("last_run_status", ROUTINE_LAST_RUN_STATUSES),
+            name="last_run_status_check",
+        ),
+        Index("routine_bot_id_idx", "bot_id"),
+        Index("routine_user_id_idx", "user_id"),
+        Index("routine_enabled_next_run_at_idx", "enabled", "next_run_at"),
     )
 
 

@@ -289,6 +289,26 @@ async def emit_goal_status(
     await emit_data(queue, "goal", data)
 
 
+async def emit_routine_event(
+    queue,
+    *,
+    action: str,
+    routine: dict[str, object],
+    run_id: str | None = None,
+) -> None:
+    """Stream a `data-routine` part when a bot creates, updates, pauses,
+    resumes, or deletes a recurring routine."""
+    routine_id = str(routine.get("id") or "")
+    data: dict[str, object] = {
+        "id": f"routine:{routine_id}",
+        "action": action,
+        "routine": routine,
+    }
+    if run_id is not None:
+        data["runId"] = run_id
+    await emit_data(queue, "routine", data)
+
+
 @contextlib.asynccontextmanager
 async def step_marker(
     queue,  # noqa: ANN001 — asyncio.Queue

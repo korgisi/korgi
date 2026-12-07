@@ -1,0 +1,41 @@
+id: routines.lifecycle
+version: 1
+description: Inside a bot conversation, the routine tool creates, lists, pauses, resumes, and updates a recurring routine and emits data-routine stream events.
+tags: [critical, routines]
+bot_id: bot-briefing
+bot_name: Briefing
+prompt: Set up a weekday morning briefing at 8:00 AM UTC, then list routines.
+turns:
+  - tool_calls:
+      - name: routine
+        args:
+          action: create
+          title: Morning briefing
+          instruction: Summarize top news and today's priorities.
+          cron: "0 8 * * 1-5"
+          timezone: UTC
+  - tool_calls:
+      - name: routine
+        args:
+          action: list
+  - text: Scheduled your Morning briefing routine for weekdays at 8:00 AM UTC.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [routine, routine]
+  tools_executed: [routine, routine]
+  retry_tools: []
+  tool_returns_contain:
+    - Morning briefing
+    - "0 8 * * 1-5"
+  stream_types:
+    - tool-input-available
+    - data-routine
+    - tool-output-available
+    - tool-input-available
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end
+  final_text_contains: Morning briefing

@@ -6,6 +6,7 @@ from src.tools.goal_complete import goal_complete
 from src.tools.memory import memory
 from src.tools.question import question
 from src.tools.retrieve_attachment import retrieve_attachment
+from src.tools.routines import routine
 from src.tools.schedule_follow_up import schedule_follow_up
 from src.tools.search_chats import search_chats
 from src.tools.task import task
@@ -17,6 +18,7 @@ CHAT_TOOLS = [
     generic_http_fetch,
     memory,
     question,
+    routine,
     schedule_follow_up,
     search_chats,
     retrieve_attachment,

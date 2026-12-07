@@ -84,6 +84,7 @@ from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
 from evals.harness.bot_fakes import ScenarioBotStore, ScenarioHandoffStore
+from evals.harness.routine_fakes import ScenarioRoutineStore
 from evals.harness.scripted import ScriptedModel, ScriptedTurn
 from src.core.run_limits import RunLimits
 from src.deps import RunDeps
@@ -105,6 +106,7 @@ from src.tools.clock import get_current_datetime
 from src.tools.goal_complete import goal_complete
 from src.tools.memory import memory
 from src.tools.question import question
+from src.tools.routines import routine
 from src.tools.search_chats import search_chats
 from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
@@ -1151,6 +1153,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(ask_bot, executed, scenario.tool_faults, counts),
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
             _recording(goal_complete, executed, scenario.tool_faults, counts),
+            _recording(routine, executed, scenario.tool_faults, counts),
         ],
         prepare_tools=hide_incognito_tools,
         capabilities=[ToolErrorRepair()],
@@ -1222,6 +1225,17 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         stack.enter_context(patch("src.tools.bots.BotRepository", bot_store))
         stack.enter_context(
             patch("src.workflow.bot_consult.BotRepository", bot_store)
+        )
+        routine_store = ScenarioRoutineStore()
+
+        async def _noop_defer_routine(*_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        stack.enter_context(
+            patch("src.tools.routines.RoutineRepository", routine_store)
+        )
+        stack.enter_context(
+            patch("src.tools.routines.try_defer_routine", _noop_defer_routine)
         )
         stack.enter_context(
             patch(

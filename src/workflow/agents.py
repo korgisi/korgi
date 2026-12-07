@@ -46,6 +46,7 @@ async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> st
 INCOGNITO_DISABLED_TOOLS = frozenset(
     {
         "schedule_follow_up",
+        "routine",
         "memory",
         "search_chats",
         "todo_write",
@@ -56,6 +57,9 @@ INCOGNITO_DISABLED_TOOLS = frozenset(
 
 # Tools exposed only while an autonomous goal is active in the current run.
 GOAL_ONLY_TOOLS = frozenset({"goal_complete"})
+
+# Tools exposed only inside a Korgi bot's canonical conversation.
+BOT_ONLY_TOOLS = frozenset({"routine"})
 
 
 async def _context_instructions(ctx: RunContext[RunDeps]) -> str:
@@ -71,6 +75,8 @@ async def hide_incognito_tools(
         hidden.update(INCOGNITO_DISABLED_TOOLS)
     if not ctx.deps.goal_id:
         hidden.update(GOAL_ONLY_TOOLS)
+    if not ctx.deps.bot_id:
+        hidden.update(BOT_ONLY_TOOLS)
     if hidden:
         return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
     return tool_defs
