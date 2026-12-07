@@ -1,0 +1,35 @@
+id: routines.limit-reached
+version: 1
+description: Creating a routine past the per-bot limit returns routine_limit_reached without crashing so the bot can inform the user.
+tags: [routines]
+bot_id: bot-ops
+bot_name: Ops
+routine_limit: 1
+initial_routines:
+  - id: r-1
+    bot_id: bot-ops
+    title: Existing routine
+    instruction: Check status.
+    cron: "0 8 * * *"
+    timezone: UTC
+prompt: Add another daily routine to check backups.
+turns:
+  - tool_calls:
+      - name: routine
+        args:
+          action: create
+          title: Backup check
+          instruction: Verify nightly backups.
+          cron: "0 9 * * *"
+          timezone: UTC
+  - text: This bot has reached its routine limit; delete or update an existing routine first.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [routine]
+  tools_executed: [routine]
+  retry_tools: []
+  tool_returns_contain:
+    - routine_limit_reached
+  final_text_contains: routine limit

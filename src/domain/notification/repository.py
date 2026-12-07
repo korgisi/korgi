@@ -20,6 +20,13 @@ class NotificationRepository:
             )
 
     @staticmethod
+    async def get_kind_for_job(job_id: str) -> str | None:
+        async with session_scope() as session:
+            return await session.scalar(
+                select(Notification.kind).where(Notification.job_id == job_id)
+            )
+
+    @staticmethod
     async def create_for_finished_job(
         *,
         user_id: str,

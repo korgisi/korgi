@@ -1,10 +1,17 @@
 id: routines.lifecycle
 version: 1
-description: Inside a bot conversation, the routine tool creates, lists, pauses, resumes, and updates a recurring routine and emits data-routine stream events.
+description: Inside a bot conversation, the routine tool creates, lists, updates, pauses, resumes, and deletes recurring routines and emits data-routine stream events.
 tags: [critical, routines]
 bot_id: bot-briefing
 bot_name: Briefing
-prompt: Set up a weekday morning briefing at 8:00 AM UTC, then list routines.
+initial_routines:
+  - id: r-existing
+    bot_id: bot-briefing
+    title: Weekly digest
+    instruction: Summarize weekly highlights.
+    cron: "0 9 * * 1"
+    timezone: UTC
+prompt: Create a weekday morning briefing at 8:00 AM UTC, list routines, then update, pause, resume, and delete Weekly digest.
 turns:
   - tool_calls:
       - name: routine
@@ -18,22 +25,59 @@ turns:
       - name: routine
         args:
           action: list
-  - text: Scheduled your Morning briefing routine for weekdays at 8:00 AM UTC.
+  - tool_calls:
+      - name: routine
+        args:
+          action: update
+          routine_id: r-existing
+          title: Monday digest
+          cron: "30 9 * * 1"
+  - tool_calls:
+      - name: routine
+        args:
+          action: pause
+          routine_id: r-existing
+  - tool_calls:
+      - name: routine
+        args:
+          action: resume
+          routine_id: r-existing
+  - tool_calls:
+      - name: routine
+        args:
+          action: delete
+          routine_id: r-existing
+  - text: Created Morning briefing and updated, paused, resumed, and removed Weekly digest.
 expect:
   status: completed
   stop_reason: end_turn
-  model_calls: 3
-  tool_calls: [routine, routine]
-  tools_executed: [routine, routine]
+  model_calls: 7
+  tool_calls: [routine, routine, routine, routine, routine, routine]
+  tools_executed: [routine, routine, routine, routine, routine, routine]
   retry_tools: []
   tool_returns_contain:
     - Morning briefing
     - "0 8 * * 1-5"
+    - Monday digest
+    - "30 9 * * 1"
+    - r-existing
   stream_types:
     - tool-input-available
     - data-routine
     - tool-output-available
     - tool-input-available
+    - tool-output-available
+    - tool-input-available
+    - data-routine
+    - tool-output-available
+    - tool-input-available
+    - data-routine
+    - tool-output-available
+    - tool-input-available
+    - data-routine
+    - tool-output-available
+    - tool-input-available
+    - data-routine
     - tool-output-available
     - text-start
     - text-delta

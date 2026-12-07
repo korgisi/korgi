@@ -1,0 +1,25 @@
+id: routines.hidden-in-incognito
+version: 1
+description: In an incognito chat, the routine tool is hidden so attempting to call it triggers unknown-tool repair.
+tags: [critical, routines]
+incognito: true
+bot_id: bot-briefing
+bot_name: Briefing
+prompt: Create a daily routine to check weather.
+turns:
+  - tool_calls:
+      - name: routine
+        args:
+          action: create
+          title: Daily weather
+          instruction: Check the weather forecast.
+          cron: "0 8 * * *"
+  - text: Routines are disabled in incognito chats.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [routine]
+  tools_executed: []
+  retry_tools: [routine]
+  final_text_contains: incognito

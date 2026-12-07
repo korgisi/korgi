@@ -13,6 +13,10 @@ from src.domain.routine.models import (
     MIN_ROUTINE_INTERVAL_SECONDS,
 )
 
+# 65 consecutive ticks spans more than a full 60-minute hour plus wraparound
+# boundaries so sub-5-minute gaps (e.g. `0,1,10 * * * *`) are always caught.
+_GAP_CHECK_SAMPLES = 65
+
 
 def normalize_timezone(timezone: str | None) -> str:
     """Validate and normalize an IANA timezone string, defaulting to UTC."""
@@ -48,9 +52,9 @@ def compute_next_run_at(
 ) -> datetime:
     """Compute the next UTC occurrence for `cron` evaluated in `timezone`.
 
-    When `enforce_min_interval` is true, rejects schedules whose consecutive
-    occurrences are closer than `MIN_ROUTINE_INTERVAL_SECONDS` to prevent
-    runaway minute-by-minute loops.
+    When `enforce_min_interval` is true, inspects consecutive gaps across the
+    schedule (including hour/day wraparound boundaries) and rejects schedules
+    with any gap shorter than `MIN_ROUTINE_INTERVAL_SECONDS`.
     """
     normalized_cron = normalize_cron(cron)
     tz_name = normalize_timezone(timezone)
@@ -62,15 +66,16 @@ def compute_next_run_at(
         iterator = croniter(normalized_cron, base_local)
         first_local: datetime = iterator.get_next(datetime)
         if enforce_min_interval:
-            second_local: datetime = iterator.get_next(datetime)
-            gap_seconds = (
-                second_local.astimezone(UTC) - first_local.astimezone(UTC)
-            ).total_seconds()
-            if gap_seconds < MIN_ROUTINE_INTERVAL_SECONDS:
-                min_minutes = MIN_ROUTINE_INTERVAL_SECONDS // 60
-                raise InvalidCronError(
-                    f"Routine cadence must be at least every {min_minutes} minutes."
-                )
+            prev_utc = first_local.astimezone(UTC)
+            for _ in range(_GAP_CHECK_SAMPLES):
+                nxt_utc = iterator.get_next(datetime).astimezone(UTC)
+                gap_seconds = (nxt_utc - prev_utc).total_seconds()
+                if gap_seconds < MIN_ROUTINE_INTERVAL_SECONDS:
+                    min_minutes = MIN_ROUTINE_INTERVAL_SECONDS // 60
+                    raise InvalidCronError(
+                        f"Routine cadence must be at least every {min_minutes} minutes."
+                    )
+                prev_utc = nxt_utc
     except (CroniterBadCronError, CroniterBadDateError, ValueError) as exc:
         raise InvalidCronError(f"Invalid cron expression: {normalized_cron!r}") from exc
 

@@ -10,6 +10,7 @@ from pydantic_ai import RunContext
 from src.background.queueing import try_defer_routine
 from src.core.realtime import publish_bot_updated
 from src.deps import RunDeps
+from src.domain.bot.repository import BotRepository
 from src.domain.routine.models import (
     InvalidCronError,
     InvalidTimezoneError,
@@ -244,6 +245,13 @@ async def routine(
         except InvalidTimezoneError as exc:
             return RoutineError(error="invalid_timezone", message=str(exc))
 
+        bot_state = await BotRepository.get_with_chat_state(bot_id, user_id)
+        if bot_state is None:
+            return RoutineError(
+                error="bot_not_found",
+                message="Bot not found.",
+            )
+
         row_id = tool_idempotency_key(
             "routine_create", ctx.deps.run_id, getattr(ctx, "tool_call_id", None)
         )
@@ -251,7 +259,7 @@ async def routine(
             created = await RoutineRepository.create(
                 user_id=user_id,
                 bot_id=bot_id,
-                chat_id=ctx.deps.thread_id,
+                chat_id=bot_state.chat_id,
                 title=cleaned_title,
                 instruction=cleaned_instruction,
                 cron=normalized_cron,
@@ -327,15 +335,13 @@ async def routine(
 
     if action == "resume":
         try:
-            next_run_at = compute_next_run_at(existing.cron, existing.timezone)
-        except (InvalidCronError, InvalidTimezoneError) as exc:
+            updated = await RoutineRepository.resume_owned(
+                cleaned_id, user_id, bot_id=bot_id
+            )
+        except InvalidCronError as exc:
             return RoutineError(error="invalid_cron", message=str(exc))
-        updated = await RoutineRepository.update_owned(
-            cleaned_id,
-            user_id,
-            bot_id=bot_id,
-            fields={"enabled": True, "next_run_at": next_run_at},
-        )
+        except InvalidTimezoneError as exc:
+            return RoutineError(error="invalid_timezone", message=str(exc))
         if updated is None:
             return RoutineError(
                 error="routine_not_found",
@@ -375,22 +381,14 @@ async def routine(
             )
         fields["instruction"] = cleaned_instruction
 
-    new_cron = existing.cron
-    new_tz = existing.timezone
     schedule_changed = False
     try:
         if cron is not None:
-            new_cron = normalize_cron(cron)
-            fields["cron"] = new_cron
+            fields["cron"] = normalize_cron(cron)
             schedule_changed = True
         if timezone is not None:
-            new_tz = normalize_timezone(timezone)
-            fields["timezone"] = new_tz
+            fields["timezone"] = normalize_timezone(timezone)
             schedule_changed = True
-        if schedule_changed:
-            computed = compute_next_run_at(new_cron, new_tz)
-            if existing.enabled:
-                fields["next_run_at"] = computed
     except InvalidCronError as exc:
         return RoutineError(error="invalid_cron", message=str(exc))
     except InvalidTimezoneError as exc:
@@ -402,9 +400,18 @@ async def routine(
             message="Provide at least one field to update (title, instruction, cron, or timezone).",
         )
 
-    updated = await RoutineRepository.update_owned(
-        cleaned_id, user_id, bot_id=bot_id, fields=fields
-    )
+    try:
+        updated = await RoutineRepository.update_owned(
+            cleaned_id,
+            user_id,
+            bot_id=bot_id,
+            fields=fields,
+            recompute_schedule=schedule_changed,
+        )
+    except InvalidCronError as exc:
+        return RoutineError(error="invalid_cron", message=str(exc))
+    except InvalidTimezoneError as exc:
+        return RoutineError(error="invalid_timezone", message=str(exc))
     if updated is None:
         return RoutineError(
             error="routine_not_found",

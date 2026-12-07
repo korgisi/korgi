@@ -63,21 +63,24 @@ def _same_slot(a: datetime | None, b: datetime | None) -> bool:
 async def _advance_and_requeue(
     routine: DueRoutine,
     *,
+    expected_run_at: datetime,
     ran_at: datetime,
     status: str,
     error: str | None,
 ) -> None:
-    next_at = compute_next_run_at(
-        routine.cron, routine.timezone, after=ran_at, enforce_min_interval=False
-    )
-    updated = await RoutineRepository.record_run_outcome(
+    updated, advanced = await RoutineRepository.record_run_outcome(
         routine.id,
+        expected_run_at=expected_run_at,
         ran_at=ran_at,
         status=status,
         error=error,
-        next_run_at=next_at,
     )
-    if updated is not None and updated.enabled and updated.next_run_at is not None:
+    if (
+        advanced
+        and updated is not None
+        and updated.enabled
+        and updated.next_run_at is not None
+    ):
         await try_defer_routine(
             updated.id,
             expected_run_at=updated.next_run_at,
@@ -179,8 +182,10 @@ async def run_routine(
                 expected_run_at,
                 routine.chat_id,
             )
+            await _notify_failure(routine, expected_dt)
             await _advance_and_requeue(
                 routine,
+                expected_run_at=expected_dt,
                 ran_at=now,
                 status="failed",
                 error="Skipped because the bot conversation was busy.",
@@ -204,6 +209,7 @@ async def run_routine(
         await _notify_failure(routine, expected_dt)
         await _advance_and_requeue(
             routine,
+            expected_run_at=expected_dt,
             ran_at=datetime.now(UTC),
             status="failed",
             error=str(error),
@@ -214,15 +220,17 @@ async def run_routine(
         await _notify_failure(routine, expected_dt)
         await _advance_and_requeue(
             routine,
+            expected_run_at=expected_dt,
             ran_at=datetime.now(UTC),
             status="failed",
             error=f"{type(error).__name__}: {error}",
         )
         return
 
-    status = "completed" if result["status"] in ("completed", "duplicate") else "failed"
+    status = "completed" if result["status"] == "completed" else "failed"
     await _advance_and_requeue(
         routine,
+        expected_run_at=expected_dt,
         ran_at=datetime.now(UTC),
         status=status,
         error=result.get("error"),

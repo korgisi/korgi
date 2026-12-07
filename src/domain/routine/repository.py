@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from src.domain.routine.models import (
     MAX_ROUTINES_PER_BOT,
     RoutineLimitError,
 )
+from src.domain.routine.schedule import compute_next_run_at
 
 
 class RoutineRepository:
@@ -69,7 +70,9 @@ class RoutineRepository:
 
             # Serialize per-bot routine creation so the per-bot limit holds under races.
             await session.execute(
-                select(Bot.id).where(Bot.id == bot_id, Bot.user_id == user_id).with_for_update()
+                select(Bot.id)
+                .where(Bot.id == bot_id, Bot.user_id == user_id)
+                .with_for_update()
             )
             count = await session.scalar(
                 select(func.count(Routine.id)).where(
@@ -105,10 +108,19 @@ class RoutineRepository:
         *,
         bot_id: str | None = None,
         fields: dict[str, Any],
+        recompute_schedule: bool = False,
     ) -> Routine | None:
+        """Update owned routine fields under a row lock.
+
+        When `recompute_schedule` is true, validates the resulting `(cron, timezone)`
+        and recalculates `next_run_at` atomically inside the lock so concurrent
+        edits (e.g. parallel tool calls) never persist a stale timestamp.
+        """
         async with session_scope() as session:
-            stmt = select(Routine).where(
-                Routine.id == routine_id, Routine.user_id == user_id
+            stmt = (
+                select(Routine)
+                .where(Routine.id == routine_id, Routine.user_id == user_id)
+                .with_for_update()
             )
             if bot_id is not None:
                 stmt = stmt.where(Routine.bot_id == bot_id)
@@ -117,9 +129,25 @@ class RoutineRepository:
                 return None
             for key, value in fields.items():
                 setattr(row, key, value)
+            if recompute_schedule:
+                computed = compute_next_run_at(row.cron, row.timezone)
+                row.next_run_at = computed if row.enabled else None
             await session.flush()
             await session.refresh(row)
             return row
+
+    @staticmethod
+    async def resume_owned(
+        routine_id: str, user_id: str, *, bot_id: str | None = None
+    ) -> Routine | None:
+        """Atomically re-enable a routine and compute its next run under a row lock."""
+        return await RoutineRepository.update_owned(
+            routine_id,
+            user_id,
+            bot_id=bot_id,
+            fields={"enabled": True},
+            recompute_schedule=True,
+        )
 
     @staticmethod
     async def delete_owned(
@@ -183,23 +211,41 @@ class RoutineRepository:
     async def record_run_outcome(
         routine_id: str,
         *,
+        expected_run_at: datetime,
         ran_at: datetime,
         status: str,
         error: str | None,
-        next_run_at: datetime | None,
-    ) -> Routine | None:
-        """Record the latest execution result and advance `next_run_at` when still enabled."""
+    ) -> tuple[Routine | None, bool]:
+        """Record the latest execution result and atomically advance `next_run_at`
+        only if the routine is still enabled and its scheduled slot was not
+        modified while the occurrence was executing.
+
+        Returns `(updated_row, schedule_advanced)`.
+        """
         async with session_scope() as session:
-            row = await session.get(Routine, routine_id)
+            row = await session.scalar(
+                select(Routine).where(Routine.id == routine_id).with_for_update()
+            )
             if row is None:
-                return None
+                return None, False
             row.last_run_at = ran_at
             row.last_run_status = status
             row.last_error = error
-            row.next_run_at = next_run_at if row.enabled else None
+            advanced = False
+            expected_epoch = int(expected_run_at.astimezone(UTC).timestamp())
+            current_epoch = (
+                int(row.next_run_at.astimezone(UTC).timestamp())
+                if row.next_run_at is not None
+                else None
+            )
+            if row.enabled and current_epoch == expected_epoch:
+                row.next_run_at = compute_next_run_at(
+                    row.cron, row.timezone, after=ran_at, enforce_min_interval=False
+                )
+                advanced = True
             await session.flush()
             await session.refresh(row)
-            return row
+            return row, advanced
 
     @staticmethod
     async def set_next_run_at(routine_id: str, *, next_run_at: datetime) -> bool:

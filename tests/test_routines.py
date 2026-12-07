@@ -30,6 +30,7 @@ from src.domain.routine.schedule import (
 )
 from src.runs.models import ThreadBusy
 from src.tools.routines import RoutineError, RoutineSuccess, routine
+from src.workflow.routine_run import run_routine_occurrence
 
 
 def _make_ctx(
@@ -75,18 +76,19 @@ class TestRoutineSchedule(unittest.TestCase):
     def test_compute_next_run_at_respects_timezone(self) -> None:
         base = datetime(2026, 6, 1, 6, 0, tzinfo=UTC)  # Monday 06:00 UTC = 07:00 BST
         nxt = compute_next_run_at("0 8 * * 1-5", "Europe/London", after=base)
-        # 08:00 Europe/London in summer (BST = UTC+1) is 07:00 UTC.
         self.assertEqual(nxt, datetime(2026, 6, 1, 7, 0, tzinfo=UTC))
 
     def test_compute_next_run_at_rejects_sub_five_minute_cadence(self) -> None:
-        base = datetime(2026, 6, 1, 6, 0, tzinfo=UTC)
+        base = datetime(2026, 6, 1, 12, 1, tzinfo=UTC)
         with self.assertRaises(InvalidCronError):
             compute_next_run_at("* * * * *", "UTC", after=base)
         with self.assertRaises(InvalidCronError):
             compute_next_run_at("*/2 * * * *", "UTC", after=base)
-        # Every 5 minutes is allowed.
+        # Non-adjacent first two ticks (12:10 -> 13:00), followed by 13:00 -> 13:01 (1 min gap).
+        with self.assertRaises(InvalidCronError):
+            compute_next_run_at("0,1,10 * * * *", "UTC", after=base)
         nxt = compute_next_run_at("*/5 * * * *", "UTC", after=base)
-        self.assertEqual(nxt, datetime(2026, 6, 1, 6, 5, tzinfo=UTC))
+        self.assertEqual(nxt, datetime(2026, 6, 1, 12, 5, tzinfo=UTC))
 
 
 class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
@@ -105,14 +107,25 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
         assert isinstance(res_regular, RoutineError)
         self.assertEqual(res_regular.error, "routine_requires_bot")
 
-    async def test_full_tool_lifecycle_emits_data_routine_events(self) -> None:
+    async def test_full_tool_lifecycle_uses_canonical_chat_and_emits_events(
+        self,
+    ) -> None:
         store = ScenarioRoutineStore()
         queue: asyncio.Queue[str | None] = asyncio.Queue()
         defer_mock = AsyncMock(return_value=True)
-        ctx = _make_ctx(event_queue=queue, timezone="Europe/London")
+        # Simulate a handoff turn where thread_id differs from the bot's canonical chat.
+        ctx = _make_ctx(
+            thread_id="other-chat-handoff",
+            event_queue=queue,
+            timezone="Europe/London",
+        )
 
         with (
             patch("src.tools.routines.RoutineRepository", store),
+            patch(
+                "src.tools.routines.BotRepository.get_with_chat_state",
+                new=AsyncMock(return_value=SimpleNamespace(chat_id="canonical-bot-chat")),
+            ),
             patch("src.tools.routines.try_defer_routine", defer_mock),
             patch("src.tools.routines.publish_bot_updated") as pub_mock,
         ):
@@ -126,6 +139,7 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(created, RoutineSuccess)
             assert isinstance(created, RoutineSuccess) and created.routine is not None
             rid = created.routine.id
+            self.assertEqual(store.rows[0].chat_id, "canonical-bot-chat")
             self.assertEqual(created.routine.timezone, "Europe/London")
             self.assertTrue(created.routine.enabled)
             self.assertIsNotNone(created.routine.next_run_at)
@@ -210,13 +224,10 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
                 "src.background.routines.run_routine_occurrence",
                 new=AsyncMock(side_effect=RuntimeError("provider 503")),
             ),
-            patch(
-                "src.background.routines._notify_failure",
-                new=AsyncMock(),
-            ) as notify_mock,
+            patch("src.background.routines._notify_failure", new=AsyncMock()) as notify_mock,
             patch(
                 "src.background.routines.RoutineRepository.record_run_outcome",
-                new=AsyncMock(return_value=updated_row),
+                new=AsyncMock(return_value=(updated_row, True)),
             ) as record_mock,
             patch(
                 "src.background.routines.try_defer_routine",
@@ -229,10 +240,42 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
         notify_mock.assert_awaited_once()
         record_mock.assert_awaited_once()
         self.assertEqual(record_mock.await_args.kwargs["status"], "failed")
-        self.assertIn("provider 503", record_mock.await_args.kwargs["error"])
+        self.assertEqual(record_mock.await_args.kwargs["expected_run_at"], slot)
         defer_mock.assert_awaited_once_with(
             "r-1", expected_run_at=next_slot, schedule_at=next_slot
         )
+
+    async def test_edited_schedule_during_run_is_not_requeued_by_old_occurrence(
+        self,
+    ) -> None:
+        slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+        due = self._due_routine(slot)
+        edited_slot = datetime(2026, 6, 8, 9, 0, tzinfo=UTC)
+        updated_row = SimpleNamespace(id="r-1", enabled=True, next_run_at=edited_slot)
+        context = SimpleNamespace(additional_context={"run_engine": MagicMock()})
+
+        with (
+            patch(
+                "src.background.routines.RoutineRepository.get_runnable",
+                new=AsyncMock(return_value=due),
+            ),
+            patch(
+                "src.background.routines.run_routine_occurrence",
+                new=AsyncMock(return_value={"status": "completed", "error": None}),
+            ),
+            patch(
+                "src.background.routines.RoutineRepository.record_run_outcome",
+                new=AsyncMock(return_value=(updated_row, False)),
+            ),
+            patch(
+                "src.background.routines.try_defer_routine",
+                new=AsyncMock(return_value=True),
+            ) as defer_mock,
+            patch("src.background.routines.publish_bot_updated"),
+        ):
+            await run_routine(context, "r-1", slot.isoformat())
+
+        defer_mock.assert_not_awaited()
 
     async def test_stale_slot_is_ignored(self) -> None:
         current_slot = datetime(2026, 6, 2, 8, 0, tzinfo=UTC)
@@ -255,11 +298,15 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
         run_mock.assert_not_awaited()
 
     async def test_busy_chat_retries_shortly_before_next_tick(self) -> None:
-        slot = datetime.now(UTC) - timedelta(seconds=10)
+        slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+        frozen_now = datetime(2026, 6, 1, 8, 0, 10, tzinfo=UTC)
         due = self._due_routine(slot)
         context = SimpleNamespace(additional_context={"run_engine": MagicMock()})
+        fake_dt = MagicMock(wraps=datetime)
+        fake_dt.now.return_value = frozen_now
 
         with (
+            patch("src.background.routines.datetime", fake_dt),
             patch(
                 "src.background.routines.RoutineRepository.get_runnable",
                 new=AsyncMock(return_value=due),
@@ -277,6 +324,83 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
 
         defer_mock.assert_awaited_once()
         self.assertTrue(defer_mock.await_args.kwargs["retry_busy"])
+
+    async def test_busy_chat_expired_notifies_and_advances(self) -> None:
+        slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+        frozen_now = datetime(2026, 6, 2, 8, 5, tzinfo=UTC)
+        due = self._due_routine(slot)
+        next_slot = datetime(2026, 6, 3, 8, 0, tzinfo=UTC)
+        updated_row = SimpleNamespace(id="r-1", enabled=True, next_run_at=next_slot)
+        context = SimpleNamespace(additional_context={"run_engine": MagicMock()})
+        fake_dt = MagicMock(wraps=datetime)
+        fake_dt.now.return_value = frozen_now
+
+        with (
+            patch("src.background.routines.datetime", fake_dt),
+            patch(
+                "src.background.routines.RoutineRepository.get_runnable",
+                new=AsyncMock(return_value=due),
+            ),
+            patch(
+                "src.background.routines.run_routine_occurrence",
+                new=AsyncMock(side_effect=ThreadBusy("active-run")),
+            ),
+            patch("src.background.routines._notify_failure", new=AsyncMock()) as notify_mock,
+            patch(
+                "src.background.routines.RoutineRepository.record_run_outcome",
+                new=AsyncMock(return_value=(updated_row, True)),
+            ),
+            patch("src.background.routines.try_defer_routine", new=AsyncMock(return_value=True)),
+            patch("src.background.routines.publish_bot_updated"),
+        ):
+            await run_routine(context, "r-1", slot.isoformat())
+
+        notify_mock.assert_awaited_once_with(due, slot)
+
+    async def test_duplicate_failed_notification_preserves_failed_status(self) -> None:
+        slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+        due = self._due_routine(slot)
+        with patch(
+            "src.workflow.routine_run.NotificationRepository.get_kind_for_job",
+            new=AsyncMock(return_value="routine_failed"),
+        ):
+            result = await run_routine_occurrence(due, slot, MagicMock())
+        self.assertEqual(result["status"], "failed")
+
+    async def test_existing_reply_without_notification_recovers_notification(
+        self,
+    ) -> None:
+        slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+        due = self._due_routine(slot)
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        with (
+            patch(
+                "src.workflow.routine_run.NotificationRepository.get_kind_for_job",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.workflow.routine_run.MessageRepository.message_exists",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.workflow.routine_run.MessageRepository.get_run_reply",
+                new=AsyncMock(
+                    return_value=(
+                        "completed",
+                        [{"kind": "response", "parts": [{"part_kind": "text", "content": "Done"}]}],
+                    )
+                ),
+            ),
+            patch("src.workflow.routine_run._notify_routine", new=AsyncMock()) as notify_mock,
+            patch("src.workflow.routine_run.publish_chat_updated"),
+            patch("src.workflow.routine_run.publish_bot_updated"),
+        ):
+            result = await run_routine_occurrence(due, slot, engine)
+
+        engine.start.assert_not_awaited()
+        notify_mock.assert_awaited_once()
+        self.assertEqual(result["status"], "completed")
 
     async def test_defer_enabled_routines_queues_each_enabled_row(self) -> None:
         future_slot = datetime.now(UTC) + timedelta(hours=1)
@@ -299,7 +423,7 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
 
 
 class TestRoutinesApiRoutes(unittest.IsolatedAsyncioTestCase):
-    async def test_routines_http_crud_and_pause_resume(self) -> None:
+    async def test_routines_http_crud_patch_and_pause_resume(self) -> None:
         store = ScenarioRoutineStore()
         app = create_app(
             make_settings(),
@@ -343,6 +467,28 @@ class TestRoutinesApiRoutes(unittest.IsolatedAsyncioTestCase):
                 list_resp = await client.get("/api/v1/bots/bot-1/routines")
                 self.assertEqual(list_resp.status_code, 200)
                 self.assertEqual(len(list_resp.json()), 1)
+
+                # PATCH schedule and verify omitted fields remain unchanged.
+                patch_resp = await client.patch(
+                    f"/api/v1/bots/bot-1/routines/{rid}",
+                    json={"cron": "30 8 * * 1-5", "timezone": "Europe/London"},
+                )
+                self.assertEqual(patch_resp.status_code, 200)
+                patched = patch_resp.json()
+                self.assertEqual(patched["title"], "Weekly summary")
+                self.assertEqual(patched["instruction"], "Summarize the week.")
+                self.assertEqual(patched["cron"], "30 8 * * 1-5")
+                self.assertEqual(patched["timezone"], "Europe/London")
+                self.assertEqual(store.rows[0].cron, "30 8 * * 1-5")
+                self.assertEqual(store.rows[0].timezone, "Europe/London")
+
+                # Explicit null for non-nullable field returns 400 validation_error.
+                null_patch = await client.patch(
+                    f"/api/v1/bots/bot-1/routines/{rid}",
+                    json={"title": None},
+                )
+                self.assertEqual(null_patch.status_code, 400)
+                self.assertEqual(null_patch.json()["error"]["code"], "validation_error")
 
                 pause_resp = await client.post(
                     f"/api/v1/bots/bot-1/routines/{rid}/pause"

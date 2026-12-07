@@ -103,47 +103,53 @@ async def run_routine_occurrence(
     run_id = routine_trigger_message_id(job_id)
     reply_id = routine_assistant_message_id(job_id)
 
-    if await NotificationRepository.exists_for_job(
-        job_id
-    ) or await MessageRepository.message_exists(reply_id):
-        return {"status": "duplicate", "error": None}
+    existing_kind = await NotificationRepository.get_kind_for_job(job_id)
+    if existing_kind is not None:
+        failed = existing_kind == "routine_failed"
+        return {
+            "status": "failed" if failed else "completed",
+            "error": "Routine occurrence previously failed." if failed else None,
+        }
 
-    chat = await ChatRepository.get_chat(routine.chat_id)
-    if chat is None or chat.user_id != routine.user_id or chat.bot_id != routine.bot_id:
-        raise RoutineRunFailed("Bot conversation not found")
-    user = await UserRepository.get_contact(routine.user_id)
-    if user is None:
-        raise RoutineRunFailed("User not found")
+    # If the reply was persisted before a crash that prevented notification
+    # creation, skip re-running the model and settle the missing notification.
+    if not await MessageRepository.message_exists(reply_id):
+        chat = await ChatRepository.get_chat(routine.chat_id)
+        if chat is None or chat.user_id != routine.user_id or chat.bot_id != routine.bot_id:
+            raise RoutineRunFailed("Bot conversation not found")
+        user = await UserRepository.get_contact(routine.user_id)
+        if user is None:
+            raise RoutineRunFailed("User not found")
 
-    started = await engine.start(
-        RunJob(
-            id=run_id,
-            chat_id=routine.chat_id,
-            user_id=user.id,
-            messages=[
-                {
-                    "id": run_id,
-                    "role": "user",
-                    "parts": [{"type": "text", "text": routine.instruction}],
-                }
-            ],
-            user_message=UserMessage(
-                role="data", parts=routine_trigger_parts(routine, scheduled_for)
-            ),
-            assistant_message_id=reply_id,
-            kind="scheduled_job",
-            timezone=routine.timezone,
-            is_incognito=False,
+        started = await engine.start(
+            RunJob(
+                id=run_id,
+                chat_id=routine.chat_id,
+                user_id=user.id,
+                messages=[
+                    {
+                        "id": run_id,
+                        "role": "user",
+                        "parts": [{"type": "text", "text": routine.instruction}],
+                    }
+                ],
+                user_message=UserMessage(
+                    role="data", parts=routine_trigger_parts(routine, scheduled_for)
+                ),
+                assistant_message_id=reply_id,
+                kind="scheduled_job",
+                timezone=routine.timezone,
+                is_incognito=False,
+            )
         )
-    )
-    if started.kind in ("busy", "attached"):
-        raise ThreadBusy(started.run.id if started.run else None)
-    if started.kind == "started":
-        assert started.run is not None
-        await started.run.finished.wait()
-        outcome = started.run.outcome
-        if outcome is not None and outcome.status == "rejected":
-            raise RoutineRunFailed(f"Agent run rejected: {outcome.reason}")
+        if started.kind in ("busy", "attached"):
+            raise ThreadBusy(started.run.id if started.run else None)
+        if started.kind == "started":
+            assert started.run is not None
+            await started.run.finished.wait()
+            outcome = started.run.outcome
+            if outcome is not None and outcome.status == "rejected":
+                raise RoutineRunFailed(f"Agent run rejected: {outcome.reason}")
 
     run_status, contents = await MessageRepository.get_run_reply(reply_id)
     completed = run_status == "completed" and bool(contents)

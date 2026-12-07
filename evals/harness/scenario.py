@@ -182,6 +182,8 @@ class Scenario:
     initial_consecutive_handoffs: int = 0
     goal_objective: str | None = None
     goal_verifier_results: list[dict[str, Any]] = field(default_factory=list)
+    initial_routines: list[dict[str, Any]] = field(default_factory=list)
+    routine_limit: int | None = None
 
     @property
     def label(self) -> str:
@@ -283,6 +285,14 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                     dict(item) for item in raw.get("searchable_chats", [])
                 ],
                 initial_todos=[dict(item) for item in raw.get("initial_todos", [])],
+                initial_routines=[
+                    dict(item) for item in raw.get("initial_routines", [])
+                ],
+                routine_limit=(
+                    int(raw["routine_limit"])
+                    if raw.get("routine_limit") is not None
+                    else None
+                ),
                 todo_store_faults=[
                     dict(item) for item in raw.get("todo_store_faults", [])
                 ],
@@ -1226,13 +1236,30 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         stack.enter_context(
             patch("src.workflow.bot_consult.BotRepository", bot_store)
         )
-        routine_store = ScenarioRoutineStore()
+        routine_store = ScenarioRoutineStore(
+            scenario.initial_routines,
+            default_user_id="scenario-user",
+            default_bot_id=scenario.bot_id or "scenario-bot",
+            default_chat_id=f"chat-{scenario.bot_id or 'scenario-bot'}",
+            max_routines=scenario.routine_limit,
+        )
 
         async def _noop_defer_routine(*_args: Any, **_kwargs: Any) -> bool:
             return True
 
+        async def _scenario_bot_chat_state(
+            bot_id: str, _user_id: str
+        ) -> SimpleNamespace:
+            return SimpleNamespace(chat_id=f"chat-{bot_id}")
+
         stack.enter_context(
             patch("src.tools.routines.RoutineRepository", routine_store)
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.routines.BotRepository.get_with_chat_state",
+                side_effect=_scenario_bot_chat_state,
+            )
         )
         stack.enter_context(
             patch("src.tools.routines.try_defer_routine", _noop_defer_routine)

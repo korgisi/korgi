@@ -109,11 +109,6 @@ class RoutinesService:
         body: UpdateRoutineRequest,
     ) -> RoutineResponse:
         await self._require_bot_chat_id(bot_id, user_id)
-        existing = await RoutineRepository.get_owned(
-            routine_id, user_id, bot_id=bot_id
-        )
-        if existing is None:
-            raise ApiError(ApiErrorCode.NOT_FOUND, ROUTINE_NOT_FOUND)
 
         fields: dict[str, Any] = {}
         if "title" in body.model_fields_set:
@@ -129,23 +124,17 @@ class RoutinesService:
                 )
             fields["instruction"] = body.instruction
 
-        new_cron = existing.cron
-        new_tz = existing.timezone
-        new_enabled = bool(existing.enabled)
         recompute_schedule = False
-
         try:
             if "cron" in body.model_fields_set:
                 if body.cron is None:
                     raise ApiError(
                         ApiErrorCode.VALIDATION_ERROR, "Routine cron cannot be null"
                     )
-                new_cron = normalize_cron(body.cron)
-                fields["cron"] = new_cron
+                fields["cron"] = normalize_cron(body.cron)
                 recompute_schedule = True
             if "timezone" in body.model_fields_set:
-                new_tz = normalize_timezone(body.timezone)
-                fields["timezone"] = new_tz
+                fields["timezone"] = normalize_timezone(body.timezone)
                 recompute_schedule = True
             if "enabled" in body.model_fields_set:
                 if body.enabled is None:
@@ -153,19 +142,19 @@ class RoutinesService:
                         ApiErrorCode.VALIDATION_ERROR,
                         "Routine enabled flag cannot be null",
                     )
-                new_enabled = body.enabled
-                fields["enabled"] = new_enabled
+                fields["enabled"] = body.enabled
                 recompute_schedule = True
 
-            if recompute_schedule:
-                computed = compute_next_run_at(new_cron, new_tz)
-                fields["next_run_at"] = computed if new_enabled else None
+            updated = await RoutineRepository.update_owned(
+                routine_id,
+                user_id,
+                bot_id=bot_id,
+                fields=fields,
+                recompute_schedule=recompute_schedule,
+            )
         except (InvalidCronError, InvalidTimezoneError) as exc:
             raise ApiError(ApiErrorCode.VALIDATION_ERROR, str(exc)) from exc
 
-        updated = await RoutineRepository.update_owned(
-            routine_id, user_id, bot_id=bot_id, fields=fields
-        )
         if updated is None:
             raise ApiError(ApiErrorCode.NOT_FOUND, ROUTINE_NOT_FOUND)
 
@@ -197,21 +186,12 @@ class RoutinesService:
         self, routine_id: str, user_id: str, bot_id: str
     ) -> RoutineResponse:
         await self._require_bot_chat_id(bot_id, user_id)
-        existing = await RoutineRepository.get_owned(
-            routine_id, user_id, bot_id=bot_id
-        )
-        if existing is None:
-            raise ApiError(ApiErrorCode.NOT_FOUND, ROUTINE_NOT_FOUND)
         try:
-            next_run_at = compute_next_run_at(existing.cron, existing.timezone)
+            updated = await RoutineRepository.resume_owned(
+                routine_id, user_id, bot_id=bot_id
+            )
         except (InvalidCronError, InvalidTimezoneError) as exc:
             raise ApiError(ApiErrorCode.VALIDATION_ERROR, str(exc)) from exc
-        updated = await RoutineRepository.update_owned(
-            routine_id,
-            user_id,
-            bot_id=bot_id,
-            fields={"enabled": True, "next_run_at": next_run_at},
-        )
         if updated is None:
             raise ApiError(ApiErrorCode.NOT_FOUND, ROUTINE_NOT_FOUND)
         if updated.next_run_at is not None:
