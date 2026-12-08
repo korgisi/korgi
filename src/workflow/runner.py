@@ -330,7 +330,18 @@ async def workflow_sse_source(
                 exc_info=True,
             )
     effective_limits = limits
-    if effective_limits is None:
+    goal_budget_exhausted = False
+    goal_stopped_before_turn = False
+    if goal_row is not None:
+        if goal_row.status != GOAL_ACTIVE:
+            goal_stopped_before_turn = True
+        else:
+            clamped = compute_segment_limits(goal_row, effective_limits)
+            if clamped is None:
+                goal_budget_exhausted = True
+            else:
+                effective_limits = clamped
+    elif effective_limits is None:
         base_limits = default_run_limits()
         if user_id:
             try:
@@ -346,17 +357,6 @@ async def workflow_sse_source(
                 effective_limits = base_limits
         else:
             effective_limits = base_limits
-    goal_budget_exhausted = False
-    goal_stopped_before_turn = False
-    if goal_row is not None:
-        if goal_row.status != GOAL_ACTIVE:
-            goal_stopped_before_turn = True
-        else:
-            clamped = compute_segment_limits(goal_row, effective_limits)
-            if clamped is None:
-                goal_budget_exhausted = True
-            else:
-                effective_limits = clamped
 
     context_instructions = build_chat_instructions(
         persona=persona_content,

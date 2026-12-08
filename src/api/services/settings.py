@@ -31,10 +31,7 @@ class UserSettingsService:
             "goal_max_steps",
             "goal_max_duration_seconds",
             "run_max_steps",
-            "run_max_tokens",
             "run_max_cost_usd",
-            "run_timeout_seconds",
-            "run_max_tool_failures",
         ):
             if field_name in body.model_fields_set:
                 updates[field_name] = getattr(body, field_name)

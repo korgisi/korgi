@@ -150,10 +150,7 @@ class UserRepository:
     def _run_overrides(row: User) -> RunLimitOverrides:
         return RunLimitOverrides(
             max_steps=row.run_max_steps,
-            max_tokens=row.run_max_tokens,
             max_cost_usd=row.run_max_cost_usd,
-            timeout_seconds=row.run_timeout_seconds,
-            max_tool_failures=row.run_max_tool_failures,
         )
 
     @staticmethod
@@ -191,10 +188,7 @@ class UserRepository:
         goal_max_steps: int | None | object = _UNSET,
         goal_max_duration_seconds: int | None | object = _UNSET,
         run_max_steps: int | None | object = _UNSET,
-        run_max_tokens: int | None | object = _UNSET,
         run_max_cost_usd: Decimal | None | object = _UNSET,
-        run_timeout_seconds: float | None | object = _UNSET,
-        run_max_tool_failures: int | None | object = _UNSET,
     ) -> (
         tuple[tuple[Decimal | None, int | None, int | None], RunLimitOverrides] | None
     ):
@@ -212,14 +206,8 @@ class UserRepository:
                 row.goal_max_duration_seconds = goal_max_duration_seconds  # type: ignore[assignment]
             if run_max_steps is not _UNSET:
                 row.run_max_steps = run_max_steps  # type: ignore[assignment]
-            if run_max_tokens is not _UNSET:
-                row.run_max_tokens = run_max_tokens  # type: ignore[assignment]
             if run_max_cost_usd is not _UNSET:
                 row.run_max_cost_usd = run_max_cost_usd  # type: ignore[assignment]
-            if run_timeout_seconds is not _UNSET:
-                row.run_timeout_seconds = run_timeout_seconds  # type: ignore[assignment]
-            if run_max_tool_failures is not _UNSET:
-                row.run_max_tool_failures = run_max_tool_failures  # type: ignore[assignment]
             await session.flush()
             return (
                 (

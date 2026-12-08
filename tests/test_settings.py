@@ -16,13 +16,9 @@ from src.core.config import resolve_database_url
 from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
     DEFAULT_CHILD_MAX_STEPS,
-    DEFAULT_CHILD_MAX_TOKENS,
-    DEFAULT_CHILD_MAX_TOOL_FAILURES,
     DEFAULT_CHILD_TIMEOUT_SECONDS,
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_MAX_TOOL_FAILURES,
     DEFAULT_TIMEOUT_SECONDS,
 )
 from src.core.settings import Settings
@@ -312,43 +308,31 @@ class TestSettings(unittest.TestCase):
     def test_run_limits_defaults_and_overrides(self) -> None:
         defaults = make(database_url="x")
         self.assertEqual(defaults.run_limits.max_steps, DEFAULT_MAX_STEPS)
-        self.assertEqual(defaults.run_limits.max_tokens, DEFAULT_MAX_TOKENS)
         self.assertEqual(defaults.run_limits.max_cost_usd, DEFAULT_MAX_COST_USD)
         self.assertEqual(defaults.run_limits.timeout_seconds, DEFAULT_TIMEOUT_SECONDS)
-        self.assertEqual(
-            defaults.run_limits.max_tool_failures, DEFAULT_MAX_TOOL_FAILURES
-        )
 
         blank = make(
             database_url="x",
             run_max_steps=" ",
-            run_max_tokens="",
             run_max_cost_usd="  ",
             run_timeout_seconds="",
-            run_max_tool_failures="",
         )
         self.assertEqual(blank.run_limits, defaults.run_limits)
 
         custom = make(
             database_url="x",
             run_max_steps="12",
-            run_max_tokens="50000",
             run_max_cost_usd="0.75",
             run_timeout_seconds="90",
-            run_max_tool_failures="5",
         )
         self.assertEqual(custom.run_limits.max_steps, 12)
-        self.assertEqual(custom.run_limits.max_tokens, 50_000)
         self.assertEqual(custom.run_limits.max_cost_usd, Decimal("0.75"))
         self.assertEqual(custom.run_limits.timeout_seconds, 90.0)
-        self.assertEqual(custom.run_limits.max_tool_failures, 5)
 
         for bad in (
             {"run_max_steps": 0},
-            {"run_max_tokens": 0},
             {"run_max_cost_usd": 0},
             {"run_timeout_seconds": 0},
-            {"run_max_tool_failures": 0},
         ):
             with self.assertRaises(ValidationError):
                 make(database_url="x", **bad)
@@ -356,48 +340,35 @@ class TestSettings(unittest.TestCase):
     def test_child_run_limits_defaults_and_overrides(self) -> None:
         defaults = make(database_url="x")
         self.assertEqual(defaults.child_run_limits.max_steps, DEFAULT_CHILD_MAX_STEPS)
-        self.assertEqual(defaults.child_run_limits.max_tokens, DEFAULT_CHILD_MAX_TOKENS)
         self.assertEqual(
             defaults.child_run_limits.max_cost_usd, DEFAULT_CHILD_MAX_COST_USD
         )
         self.assertEqual(
             defaults.child_run_limits.timeout_seconds, DEFAULT_CHILD_TIMEOUT_SECONDS
         )
-        self.assertEqual(
-            defaults.child_run_limits.max_tool_failures,
-            DEFAULT_CHILD_MAX_TOOL_FAILURES,
-        )
 
         blank = make(
             database_url="x",
             child_run_max_steps=" ",
-            child_run_max_tokens="",
             child_run_max_cost_usd="  ",
             child_run_timeout_seconds="",
-            child_run_max_tool_failures="",
         )
         self.assertEqual(blank.child_run_limits, defaults.child_run_limits)
 
         custom = make(
             database_url="x",
             child_run_max_steps="6",
-            child_run_max_tokens="25000",
             child_run_max_cost_usd="0.25",
             child_run_timeout_seconds="45",
-            child_run_max_tool_failures="2",
         )
         self.assertEqual(custom.child_run_limits.max_steps, 6)
-        self.assertEqual(custom.child_run_limits.max_tokens, 25_000)
         self.assertEqual(custom.child_run_limits.max_cost_usd, Decimal("0.25"))
         self.assertEqual(custom.child_run_limits.timeout_seconds, 45.0)
-        self.assertEqual(custom.child_run_limits.max_tool_failures, 2)
 
         for bad in (
             {"child_run_max_steps": 0},
-            {"child_run_max_tokens": 0},
             {"child_run_max_cost_usd": 0},
             {"child_run_timeout_seconds": 0},
-            {"child_run_max_tool_failures": 0},
         ):
             with self.assertRaises(ValidationError):
                 make(database_url="x", **bad)

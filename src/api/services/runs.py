@@ -13,7 +13,6 @@ from src.api.schemas.runs import (
     SendMessageRequest,
 )
 from src.api.services.goals import GoalsService
-from src.api.services.settings import UserSettingsService
 from src.core.messages import AttachmentNotAllowed
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
@@ -115,10 +114,7 @@ class RunsService:
                 is_incognito=body.is_incognito,
             )
             goal_id = goal.id
-            base_limits = await UserSettingsService(self._settings).resolve_run_limits(
-                user_id
-            )
-            goal_limits = compute_segment_limits(goal, base_limits)
+            goal_limits = compute_segment_limits(goal)
         try:
             result = await self._engine.start(
                 RunJob(

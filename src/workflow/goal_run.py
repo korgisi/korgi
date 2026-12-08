@@ -23,7 +23,7 @@ from src.core.realtime import (
     publish_goal_updated,
     publish_notification_created,
 )
-from src.core.run_limits import RunLimits, default_run_limits, merge_run_limits
+from src.core.run_limits import RunLimits, default_run_limits
 from src.db.models import Goal
 from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import (
@@ -53,7 +53,6 @@ from src.domain.goal.repository import GoalRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.notification.repository import NotificationRepository
 from src.domain.todo.repository import TodoRepository
-from src.domain.user.repository import UserRepository
 from src.runs.models import RunJob, ThreadBusy, UserMessage
 from src.workflow.goal_progress import (
     STAGNANT_SEGMENTS_LIMIT,
@@ -297,19 +296,7 @@ async def run_goal_segment(
     if goal is None or goal.status != GOAL_ACTIVE:
         return {"status": goal.status if goal is not None else "missing"}
 
-    base_limits = limits
-    if base_limits is None:
-        try:
-            overrides = await UserRepository.get_run_settings(goal.user_id)
-            base_limits = merge_run_limits(default_run_limits(), overrides)
-        except Exception:
-            logger.warning(
-                "Failed to load run limits for goal_id=%s user_id=%s",
-                goal_id,
-                goal.user_id,
-                exc_info=True,
-            )
-            base_limits = default_run_limits()
+    base_limits = limits or default_run_limits()
 
     segment_limits = compute_segment_limits(goal, base_limits)
     if segment_limits is None:

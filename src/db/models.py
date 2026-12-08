@@ -17,7 +17,6 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
-    Float,
     ForeignKey,
     Index,
     Integer,
@@ -137,10 +136,7 @@ class User(TimestampsMixin, Base):
     goal_max_duration_seconds: Mapped[int | None] = mapped_column(Integer)
     # Nullable per-turn/per-run limit overrides; null falls back to server Settings defaults.
     run_max_steps: Mapped[int | None] = mapped_column(Integer)
-    run_max_tokens: Mapped[int | None] = mapped_column(Integer)
     run_max_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8))
-    run_timeout_seconds: Mapped[float | None] = mapped_column(Float)
-    run_max_tool_failures: Mapped[int | None] = mapped_column(Integer)
 
     __table_args__ = (
         CheckConstraint(
@@ -160,20 +156,8 @@ class User(TimestampsMixin, Base):
             name="run_max_steps_check",
         ),
         CheckConstraint(
-            "run_max_tokens IS NULL OR run_max_tokens >= 1",
-            name="run_max_tokens_check",
-        ),
-        CheckConstraint(
             "run_max_cost_usd IS NULL OR run_max_cost_usd > 0",
             name="run_max_cost_usd_check",
-        ),
-        CheckConstraint(
-            "run_timeout_seconds IS NULL OR run_timeout_seconds > 0",
-            name="run_timeout_seconds_check",
-        ),
-        CheckConstraint(
-            "run_max_tool_failures IS NULL OR run_max_tool_failures >= 1",
-            name="run_max_tool_failures_check",
         ),
     )
 

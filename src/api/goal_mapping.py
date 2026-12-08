@@ -6,8 +6,6 @@ from src.api.schemas.goals import GoalDetail
 from src.api.schemas.settings import UserSettingsResponse
 from src.core.run_limits import (
     DEFAULT_MAX_COST_USD,
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_TIMEOUT_SECONDS,
     RunLimits,
 )
 from src.db.models import Goal
@@ -29,20 +27,9 @@ def settings_to_response(
         goal_max_steps=caps.max_steps,
         goal_max_duration_seconds=caps.max_duration_seconds,
         run_max_steps=run_limits.max_steps,
-        run_max_tokens=(
-            run_limits.max_tokens
-            if run_limits.max_tokens is not None
-            else DEFAULT_MAX_TOKENS
-        ),
         run_max_cost_usd=float(
             run_limits.max_cost_usd
             if run_limits.max_cost_usd is not None
             else DEFAULT_MAX_COST_USD
         ),
-        run_timeout_seconds=(
-            run_limits.timeout_seconds
-            if run_limits.timeout_seconds is not None
-            else DEFAULT_TIMEOUT_SECONDS
-        ),
-        run_max_tool_failures=run_limits.max_tool_failures,
     )

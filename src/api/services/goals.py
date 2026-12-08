@@ -102,7 +102,6 @@ class GoalsService:
 
             run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
             user_parts = [{"type": "text", "text": goal.objective}]
-            base_limits = await self._settings_service.resolve_run_limits(user_id)
             started = await self._engine.start(
                 RunJob(
                     id=run_id,
@@ -116,7 +115,7 @@ class GoalsService:
                     bot_id=chat.bot_id,
                     timezone=timezone,
                     is_incognito=False,
-                    limits=compute_segment_limits(goal, base_limits),
+                    limits=compute_segment_limits(goal),
                 )
             )
             if started.kind in ("busy", "duplicate"):

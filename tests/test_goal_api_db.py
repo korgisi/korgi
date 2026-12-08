@@ -68,14 +68,21 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         resp = await self.client.get(f"{V1}/settings")
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()
+        self.assertEqual(
+            set(data.keys()),
+            {
+                "goalMaxCostUsd",
+                "goalMaxSteps",
+                "goalMaxDurationSeconds",
+                "runMaxSteps",
+                "runMaxCostUsd",
+            },
+        )
         self.assertEqual(data["goalMaxCostUsd"], 5.0)
         self.assertEqual(data["goalMaxSteps"], 200)
         self.assertEqual(data["goalMaxDurationSeconds"], 3600)
         self.assertEqual(data["runMaxSteps"], 25)
-        self.assertEqual(data["runMaxTokens"], 200_000)
         self.assertEqual(data["runMaxCostUsd"], 2.0)
-        self.assertEqual(data["runTimeoutSeconds"], 300.0)
-        self.assertEqual(data["runMaxToolFailures"], 3)
 
         patched = await self.client.patch(
             f"{V1}/settings",
@@ -83,10 +90,7 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
                 "goalMaxCostUsd": 12.5,
                 "goalMaxSteps": 400,
                 "runMaxSteps": 40,
-                "runMaxTokens": 500_000,
                 "runMaxCostUsd": 4.5,
-                "runTimeoutSeconds": 600,
-                "runMaxToolFailures": 5,
             },
         )
         self.assertEqual(patched.status_code, 200, patched.text)
@@ -95,33 +99,24 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         self.assertEqual(body["goalMaxSteps"], 400)
         self.assertEqual(body["goalMaxDurationSeconds"], 3600)
         self.assertEqual(body["runMaxSteps"], 40)
-        self.assertEqual(body["runMaxTokens"], 500_000)
         self.assertEqual(body["runMaxCostUsd"], 4.5)
-        self.assertEqual(body["runTimeoutSeconds"], 600.0)
-        self.assertEqual(body["runMaxToolFailures"], 5)
 
         # Reset individual fields back to server defaults via null
         reset = await self.client.patch(
             f"{V1}/settings",
-            json={"goalMaxSteps": None, "runMaxTokens": None, "runMaxCostUsd": None},
+            json={"goalMaxSteps": None, "runMaxCostUsd": None},
         )
         self.assertEqual(reset.status_code, 200, reset.text)
         self.assertEqual(reset.json()["goalMaxSteps"], 200)
         self.assertEqual(reset.json()["goalMaxCostUsd"], 12.5)
-        self.assertEqual(reset.json()["runMaxTokens"], 200_000)
         self.assertEqual(reset.json()["runMaxCostUsd"], 2.0)
         self.assertEqual(reset.json()["runMaxSteps"], 40)
-        self.assertEqual(reset.json()["runTimeoutSeconds"], 600.0)
-        self.assertEqual(reset.json()["runMaxToolFailures"], 5)
 
         # Invalid caps rejected with 400 validation_error
         for bad_payload in (
             {"goalMaxSteps": 0},
             {"runMaxSteps": 0},
-            {"runMaxTokens": 0},
             {"runMaxCostUsd": 0},
-            {"runTimeoutSeconds": 0},
-            {"runMaxToolFailures": 0},
         ):
             bad = await self.client.patch(f"{V1}/settings", json=bad_payload)
             self.assertEqual(bad.status_code, 400, bad_payload)
@@ -134,10 +129,7 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
             f"{V1}/settings",
             json={
                 "runMaxSteps": 12,
-                "runMaxTokens": 123_456,
                 "runMaxCostUsd": 1.5,
-                "runTimeoutSeconds": 90,
-                "runMaxToolFailures": 4,
             },
         )
 
@@ -169,10 +161,7 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
                 f"{V1}/settings",
                 json={
                     "runMaxSteps": None,
-                    "runMaxTokens": None,
                     "runMaxCostUsd": None,
-                    "runTimeoutSeconds": None,
-                    "runMaxToolFailures": None,
                 },
             )
             events2 = [
@@ -194,20 +183,16 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
             first,
             RunLimits(
                 max_steps=12,
-                max_tokens=123_456,
                 max_cost_usd=Decimal("1.50000000"),
-                timeout_seconds=90.0,
-                max_tool_failures=4,
+                timeout_seconds=300.0,
             ),
         )
         self.assertEqual(
             second,
             RunLimits(
                 max_steps=25,
-                max_tokens=200_000,
                 max_cost_usd=Decimal("2.00"),
                 timeout_seconds=300.0,
-                max_tool_failures=3,
             ),
         )
 
