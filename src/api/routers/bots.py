@@ -6,6 +6,7 @@ from src.api.dependencies import (
     CurrentUser,
     get_bots_service,
     get_memory_service,
+    get_routines_service,
     require_user,
 )
 from src.api.schemas.base import OkResponse
@@ -16,8 +17,14 @@ from src.api.schemas.memory import (
     MemoryItem,
     UpdateMemoryRequest,
 )
+from src.api.schemas.routines import (
+    CreateRoutineRequest,
+    RoutineResponse,
+    UpdateRoutineRequest,
+)
 from src.api.services.bots import BotsService
 from src.api.services.memory import MemoryService
+from src.api.services.routines import RoutinesService
 
 router = APIRouter(tags=["bots"])
 
@@ -34,6 +41,7 @@ CONFLICT = {
 CurrentUserDep = Annotated[CurrentUser, Depends(require_user)]
 BotsServiceDep = Annotated[BotsService, Depends(get_bots_service)]
 MemoryServiceDep = Annotated[MemoryService, Depends(get_memory_service)]
+RoutinesServiceDep = Annotated[RoutinesService, Depends(get_routines_service)]
 
 
 @router.get(
@@ -186,4 +194,94 @@ async def clear_bot_memories(
     bot_id: str, user: CurrentUserDep, service: MemoryServiceDep
 ) -> OkResponse:
     await service.clear(user.id, bot_id=bot_id)
+    return OkResponse()
+
+
+@router.get(
+    "/bots/{bot_id}/routines",
+    operation_id="listBotRoutines",
+    summary="List a bot's recurring routines",
+    responses=NOT_FOUND,
+)
+async def list_bot_routines(
+    bot_id: str, user: CurrentUserDep, service: RoutinesServiceDep
+) -> list[RoutineResponse]:
+    return await service.list(user.id, bot_id)
+
+
+@router.post(
+    "/bots/{bot_id}/routines",
+    operation_id="createBotRoutine",
+    summary="Create a recurring routine for a bot",
+    status_code=201,
+    responses={**NOT_FOUND, **CONFLICT},
+)
+async def create_bot_routine(
+    bot_id: str,
+    body: CreateRoutineRequest,
+    user: CurrentUserDep,
+    service: RoutinesServiceDep,
+) -> RoutineResponse:
+    return await service.create(user.id, bot_id, body)
+
+
+@router.patch(
+    "/bots/{bot_id}/routines/{routine_id}",
+    operation_id="updateBotRoutine",
+    summary="Update one of a bot's recurring routines",
+    responses=NOT_FOUND,
+)
+async def update_bot_routine(
+    bot_id: str,
+    routine_id: str,
+    body: UpdateRoutineRequest,
+    user: CurrentUserDep,
+    service: RoutinesServiceDep,
+) -> RoutineResponse:
+    return await service.update(routine_id, user.id, bot_id, body)
+
+
+@router.post(
+    "/bots/{bot_id}/routines/{routine_id}/pause",
+    operation_id="pauseBotRoutine",
+    summary="Pause one of a bot's recurring routines",
+    responses=NOT_FOUND,
+)
+async def pause_bot_routine(
+    bot_id: str,
+    routine_id: str,
+    user: CurrentUserDep,
+    service: RoutinesServiceDep,
+) -> RoutineResponse:
+    return await service.pause(routine_id, user.id, bot_id)
+
+
+@router.post(
+    "/bots/{bot_id}/routines/{routine_id}/resume",
+    operation_id="resumeBotRoutine",
+    summary="Resume one of a bot's paused routines",
+    responses=NOT_FOUND,
+)
+async def resume_bot_routine(
+    bot_id: str,
+    routine_id: str,
+    user: CurrentUserDep,
+    service: RoutinesServiceDep,
+) -> RoutineResponse:
+    return await service.resume(routine_id, user.id, bot_id)
+
+
+@router.delete(
+    "/bots/{bot_id}/routines/{routine_id}",
+    operation_id="deleteBotRoutine",
+    summary="Delete one of a bot's recurring routines",
+    responses=NOT_FOUND,
+)
+async def delete_bot_routine(
+    bot_id: str,
+    routine_id: str,
+    user: CurrentUserDep,
+    service: RoutinesServiceDep,
+) -> OkResponse:
+    await service.delete(routine_id, user.id, bot_id)
     return OkResponse()

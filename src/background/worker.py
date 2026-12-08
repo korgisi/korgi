@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import logging
 
-from src.background import chat_titles, follow_ups, goals, maintenance  # noqa: F401
+from src.background import (  # noqa: F401
+    chat_titles,
+    follow_ups,
+    goals,
+    maintenance,
+    routines,
+)
 from src.background.app import app
 from src.runs.engine import RunEngine
 
@@ -32,6 +38,12 @@ async def run_worker(run_engine: RunEngine) -> None:
             logger.info("Queued %s active goal segment(s)", queued_goals)
     except Exception:
         logger.exception("Failed to queue active goal segments")
+    try:
+        queued_routines = await routines.defer_enabled_routines()
+        if queued_routines:
+            logger.info("Queued %s enabled bot routine(s)", queued_routines)
+    except Exception:
+        logger.exception("Failed to queue enabled bot routines")
     await app.run_worker_async(
         name="server",
         concurrency=CONCURRENCY,
