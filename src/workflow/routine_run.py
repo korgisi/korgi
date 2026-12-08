@@ -18,12 +18,14 @@ from src.core.realtime import (
     publish_notification_created,
 )
 from src.domain.chat.repository import ChatRepository
+from src.domain.chat_run.models import RUN_RUNNING, RUN_WAITING_INPUT
+from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.notification.repository import NotificationRepository
 from src.domain.routine.models import DueRoutine
 from src.domain.user.repository import UserRepository
 from src.runs.engine import RunEngine
-from src.runs.models import RunJob, ThreadBusy, UserMessage
+from src.runs.models import ActiveRun, RunJob, ThreadBusy, UserMessage
 from src.workflow.push_notifications import notification_body, push_notification
 from src.workflow.scheduled_run import serialize_notification
 
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 ROUTINE_TRIGGER_PREFIX = "routine-trigger"
 ROUTINE_ASSISTANT_PREFIX = "routine-assistant"
+NON_TERMINAL_RUN_STATUSES = (RUN_RUNNING, RUN_WAITING_INPUT)
 
 
 class RoutineRunFailed(Exception):
@@ -96,8 +99,8 @@ async def run_routine_occurrence(
 ) -> dict[str, Any]:
     """Execute one scheduled occurrence of `routine` on `engine`.
 
-    Returns `{"status": "completed" | "failed" | "duplicate", "error": str | None}`.
-    Raises `ThreadBusy` when the bot's chat already has an active run.
+    Returns `{"status": "completed" | "failed" | "in_progress", "error": str | None}`.
+    Raises `ThreadBusy` when the bot's chat already has a different active run.
     """
     job_id = occurrence_job_id(routine.id, scheduled_for)
     run_id = routine_trigger_message_id(job_id)
@@ -111,11 +114,21 @@ async def run_routine_occurrence(
             "error": "Routine occurrence previously failed." if failed else None,
         }
 
+    active = engine.get(run_id)
+    if isinstance(active, ActiveRun):
+        await active.finished.wait()
+        outcome = active.outcome
+        if outcome is not None and outcome.status == "rejected":
+            raise RoutineRunFailed(f"Agent run rejected: {outcome.reason}")
     # If the reply was persisted before a crash that prevented notification
     # creation, skip re-running the model and settle the missing notification.
-    if not await MessageRepository.message_exists(reply_id):
+    elif not await MessageRepository.message_exists(reply_id):
         chat = await ChatRepository.get_chat(routine.chat_id)
-        if chat is None or chat.user_id != routine.user_id or chat.bot_id != routine.bot_id:
+        if (
+            chat is None
+            or chat.user_id != routine.user_id
+            or chat.bot_id != routine.bot_id
+        ):
             raise RoutineRunFailed("Bot conversation not found")
         user = await UserRepository.get_contact(routine.user_id)
         if user is None:
@@ -142,9 +155,9 @@ async def run_routine_occurrence(
                 is_incognito=False,
             )
         )
-        if started.kind in ("busy", "attached"):
+        if started.kind == "busy":
             raise ThreadBusy(started.run.id if started.run else None)
-        if started.kind == "started":
+        if started.kind in ("started", "attached"):
             assert started.run is not None
             await started.run.finished.wait()
             outcome = started.run.outcome
@@ -152,6 +165,11 @@ async def run_routine_occurrence(
                 raise RoutineRunFailed(f"Agent run rejected: {outcome.reason}")
 
     run_status, contents = await MessageRepository.get_run_reply(reply_id)
+    if run_status is None:
+        run_status = await ChatRunRepository.get_status(run_id)
+    if run_status in NON_TERMINAL_RUN_STATUSES:
+        return {"status": "in_progress", "error": None}
+
     completed = run_status == "completed" and bool(contents)
     await _notify_routine(
         routine,
@@ -163,5 +181,7 @@ async def run_routine_occurrence(
     publish_bot_updated(routine.user_id, routine.bot_id)
     return {
         "status": "completed" if completed else "failed",
-        "error": None if completed else f"Run ended with status: {run_status or 'unknown'}",
+        "error": None
+        if completed
+        else f"Run ended with status: {run_status or 'unknown'}",
     }

@@ -94,14 +94,16 @@ class TestRoutineSchedule(unittest.TestCase):
 class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
     async def test_guards_reject_incognito_and_non_bot_chats(self) -> None:
         res_incognito = await routine(
-            _make_ctx(incognito=True), action="list"  # type: ignore[arg-type]
+            _make_ctx(incognito=True),
+            action="list",  # type: ignore[arg-type]
         )
         self.assertIsInstance(res_incognito, RoutineError)
         assert isinstance(res_incognito, RoutineError)
         self.assertEqual(res_incognito.error, "routine_disabled_in_incognito")
 
         res_regular = await routine(
-            _make_ctx(bot_id=None), action="list"  # type: ignore[arg-type]
+            _make_ctx(bot_id=None),
+            action="list",  # type: ignore[arg-type]
         )
         self.assertIsInstance(res_regular, RoutineError)
         assert isinstance(res_regular, RoutineError)
@@ -124,7 +126,9 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
             patch("src.tools.routines.RoutineRepository", store),
             patch(
                 "src.tools.routines.BotRepository.get_with_chat_state",
-                new=AsyncMock(return_value=SimpleNamespace(chat_id="canonical-bot-chat")),
+                new=AsyncMock(
+                    return_value=SimpleNamespace(chat_id="canonical-bot-chat")
+                ),
             ),
             patch("src.tools.routines.try_defer_routine", defer_mock),
             patch("src.tools.routines.publish_bot_updated") as pub_mock,
@@ -146,7 +150,9 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(defer_mock.await_count, 1)
 
             paused = await routine(
-                ctx, action="pause", routine_id=rid  # type: ignore[arg-type]
+                ctx,
+                action="pause",
+                routine_id=rid,  # type: ignore[arg-type]
             )
             self.assertIsInstance(paused, RoutineSuccess)
             assert isinstance(paused, RoutineSuccess) and paused.routine is not None
@@ -154,7 +160,9 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(paused.routine.next_run_at)
 
             resumed = await routine(
-                ctx, action="resume", routine_id=rid  # type: ignore[arg-type]
+                ctx,
+                action="resume",
+                routine_id=rid,  # type: ignore[arg-type]
             )
             self.assertIsInstance(resumed, RoutineSuccess)
             assert isinstance(resumed, RoutineSuccess) and resumed.routine is not None
@@ -175,7 +183,9 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(updated.routine.cron, "30 8 * * 1-5")
 
             deleted = await routine(
-                ctx, action="delete", routine_id=rid  # type: ignore[arg-type]
+                ctx,
+                action="delete",
+                routine_id=rid,  # type: ignore[arg-type]
             )
             self.assertIsInstance(deleted, RoutineSuccess)
             assert isinstance(deleted, RoutineSuccess)
@@ -193,6 +203,34 @@ class TestRoutineTool(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(e["type"] == "data-routine" for e in emitted))
 
+    async def test_rejected_schedule_update_preserves_fake_store_fields(self) -> None:
+        store = ScenarioRoutineStore(
+            initial=[
+                {
+                    "id": "r-1",
+                    "bot_id": "bot-1",
+                    "user_id": "user-1",
+                    "title": "Original title",
+                    "cron": "0 8 * * 1-5",
+                    "timezone": "UTC",
+                }
+            ]
+        )
+        ctx = _make_ctx(thread_id="chat-1")
+        with patch("src.tools.routines.RoutineRepository", store):
+            res = await routine(
+                ctx,  # type: ignore[arg-type]
+                action="update",
+                routine_id="r-1",
+                title="Mutated title",
+                cron="* * * * *",
+            )
+        self.assertIsInstance(res, RoutineError)
+        assert isinstance(res, RoutineError)
+        self.assertEqual(res.error, "invalid_cron")
+        self.assertEqual(store.rows[0].title, "Original title")
+        self.assertEqual(store.rows[0].cron, "0 8 * * 1-5")
+
 
 class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
     def _due_routine(self, next_run_at: datetime) -> DueRoutine:
@@ -208,7 +246,9 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
             next_run_at=next_run_at,
         )
 
-    async def test_failed_occurrence_still_advances_and_requeues_next_tick(self) -> None:
+    async def test_failed_occurrence_still_advances_and_requeues_next_tick(
+        self,
+    ) -> None:
         slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
         due = self._due_routine(slot)
         next_slot = datetime(2026, 6, 2, 8, 0, tzinfo=UTC)
@@ -224,7 +264,9 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
                 "src.background.routines.run_routine_occurrence",
                 new=AsyncMock(side_effect=RuntimeError("provider 503")),
             ),
-            patch("src.background.routines._notify_failure", new=AsyncMock()) as notify_mock,
+            patch(
+                "src.background.routines._notify_failure", new=AsyncMock()
+            ) as notify_mock,
             patch(
                 "src.background.routines.RoutineRepository.record_run_outcome",
                 new=AsyncMock(return_value=(updated_row, True)),
@@ -345,12 +387,17 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
                 "src.background.routines.run_routine_occurrence",
                 new=AsyncMock(side_effect=ThreadBusy("active-run")),
             ),
-            patch("src.background.routines._notify_failure", new=AsyncMock()) as notify_mock,
+            patch(
+                "src.background.routines._notify_failure", new=AsyncMock()
+            ) as notify_mock,
             patch(
                 "src.background.routines.RoutineRepository.record_run_outcome",
                 new=AsyncMock(return_value=(updated_row, True)),
             ),
-            patch("src.background.routines.try_defer_routine", new=AsyncMock(return_value=True)),
+            patch(
+                "src.background.routines.try_defer_routine",
+                new=AsyncMock(return_value=True),
+            ),
             patch("src.background.routines.publish_bot_updated"),
         ):
             await run_routine(context, "r-1", slot.isoformat())
@@ -388,11 +435,18 @@ class TestRoutineBackgroundRunner(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(
                     return_value=(
                         "completed",
-                        [{"kind": "response", "parts": [{"part_kind": "text", "content": "Done"}]}],
+                        [
+                            {
+                                "kind": "response",
+                                "parts": [{"part_kind": "text", "content": "Done"}],
+                            }
+                        ],
                     )
                 ),
             ),
-            patch("src.workflow.routine_run._notify_routine", new=AsyncMock()) as notify_mock,
+            patch(
+                "src.workflow.routine_run._notify_routine", new=AsyncMock()
+            ) as notify_mock,
             patch("src.workflow.routine_run.publish_chat_updated"),
             patch("src.workflow.routine_run.publish_bot_updated"),
         ):

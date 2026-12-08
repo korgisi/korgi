@@ -66,9 +66,7 @@ class ScenarioRoutineStore:
 
     async def list_for_bot(self, user_id: str, bot_id: str) -> list[FakeRoutineRow]:
         return [
-            row
-            for row in self.rows
-            if row.user_id == user_id and row.bot_id == bot_id
+            row for row in self.rows if row.user_id == user_id and row.bot_id == bot_id
         ]
 
     async def get_owned(
@@ -140,11 +138,17 @@ class ScenarioRoutineStore:
         row = await self.get_owned(routine_id, user_id, bot_id=bot_id)
         if row is None:
             return None
+        computed_next: datetime | None = None
+        if recompute_schedule:
+            candidate_cron = str(fields.get("cron", row.cron))
+            candidate_tz = str(fields.get("timezone", row.timezone))
+            candidate_enabled = bool(fields.get("enabled", row.enabled))
+            computed = compute_next_run_at(candidate_cron, candidate_tz)
+            computed_next = computed if candidate_enabled else None
         for key, value in fields.items():
             setattr(row, key, value)
         if recompute_schedule:
-            computed = compute_next_run_at(row.cron, row.timezone)
-            row.next_run_at = computed if row.enabled else None
+            row.next_run_at = computed_next
         row.updated_at = datetime.now(UTC)
         return row
 

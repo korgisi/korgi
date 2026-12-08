@@ -227,6 +227,14 @@ async def run_routine(
         )
         return
 
+    if result["status"] == "in_progress":
+        logger.info(
+            "Routine %s slot %s is still in progress; skipping settlement",
+            routine_id,
+            expected_run_at,
+        )
+        return
+
     status = "completed" if result["status"] == "completed" else "failed"
     await _advance_and_requeue(
         routine,
