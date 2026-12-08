@@ -29,6 +29,7 @@ from src.domain.chat_run.models import (
     RUN_RUNNING,
     RUN_WAITING_INPUT,
     STOP_ERROR,
+    STOP_TIMEOUT,
     STOP_USER_ABORT,
     ChatBusyError,
     DuplicateMessageIdError,
@@ -152,6 +153,37 @@ class ChatRunRepository:
                     .values(status=REQUEST_STATUS_CANCELLED)
                 )
             return run_id
+
+    @staticmethod
+    async def abort_waiting_run(run_id: str) -> bool:
+        """Abort a `waiting_input` run by `run_id` and cancel its pending
+        `run_request` rows so the chat's active-run slot is released."""
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            aborted_id = await session.scalar(
+                update(ChatRun)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.status == RUN_WAITING_INPUT,
+                )
+                .values(
+                    status=RUN_ABORTED,
+                    stop_reason=STOP_TIMEOUT,
+                    completed_at=now,
+                )
+                .returning(ChatRun.id)
+            )
+            if aborted_id is None:
+                return False
+            await session.execute(
+                update(RunRequest)
+                .where(
+                    RunRequest.run_id == run_id,
+                    RunRequest.status == REQUEST_STATUS_PENDING,
+                )
+                .values(status=REQUEST_STATUS_CANCELLED)
+            )
+            return True
 
     @staticmethod
     async def list_children_for_user(parent_run_id: str, user_id: str) -> list[ChatRun]:

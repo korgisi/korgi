@@ -18,11 +18,12 @@ from src.core.realtime import (
     publish_notification_created,
 )
 from src.domain.chat.repository import ChatRepository
-from src.domain.chat_run.models import RUN_RUNNING, RUN_WAITING_INPUT
+from src.domain.chat_run.models import RUN_ABORTED, RUN_RUNNING, RUN_WAITING_INPUT
 from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.notification.repository import NotificationRepository
 from src.domain.routine.models import DueRoutine
+from src.domain.routine.schedule import compute_next_run_at
 from src.domain.user.repository import UserRepository
 from src.runs.engine import RunEngine
 from src.runs.models import ActiveRun, RunJob, ThreadBusy, UserMessage
@@ -33,7 +34,6 @@ logger = logging.getLogger(__name__)
 
 ROUTINE_TRIGGER_PREFIX = "routine-trigger"
 ROUTINE_ASSISTANT_PREFIX = "routine-assistant"
-NON_TERMINAL_RUN_STATUSES = (RUN_RUNNING, RUN_WAITING_INPUT)
 
 
 class RoutineRunFailed(Exception):
@@ -167,8 +167,19 @@ async def run_routine_occurrence(
     run_status, contents = await MessageRepository.get_run_reply(reply_id)
     if run_status is None:
         run_status = await ChatRunRepository.get_status(run_id)
-    if run_status in NON_TERMINAL_RUN_STATUSES:
+    if run_status == RUN_RUNNING:
         return {"status": "in_progress", "error": None}
+    if run_status == RUN_WAITING_INPUT:
+        next_after_slot = compute_next_run_at(
+            routine.cron,
+            routine.timezone,
+            after=scheduled_for,
+            enforce_min_interval=False,
+        )
+        if datetime.now(UTC) < next_after_slot:
+            return {"status": "in_progress", "error": None}
+        await ChatRunRepository.abort_waiting_run(run_id)
+        run_status = RUN_ABORTED
 
     completed = run_status == "completed" and bool(contents)
     await _notify_routine(
