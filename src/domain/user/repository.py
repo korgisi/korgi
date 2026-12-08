@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 
 from src.core.run_limits import RunLimitOverrides
 from src.db.engine import session_scope
@@ -194,21 +194,31 @@ class UserRepository:
     ):
         """Update nullable per-user goal cap and run limit overrides atomically;
         omitted fields stay unchanged and `None` clears back to server default."""
+        values: dict[str, object] = {}
+        if goal_max_cost_usd is not _UNSET:
+            values["goal_max_cost_usd"] = goal_max_cost_usd
+        if goal_max_steps is not _UNSET:
+            values["goal_max_steps"] = goal_max_steps
+        if goal_max_duration_seconds is not _UNSET:
+            values["goal_max_duration_seconds"] = goal_max_duration_seconds
+        if run_max_steps is not _UNSET:
+            values["run_max_steps"] = run_max_steps
+        if run_max_cost_usd is not _UNSET:
+            values["run_max_cost_usd"] = run_max_cost_usd
+
         async with session_scope() as session:
-            row = await session.get(User, user_id)
+            if values:
+                stmt = (
+                    update(User)
+                    .where(User.id == user_id)
+                    .values(**values)
+                    .returning(User)
+                )
+                row = (await session.scalars(stmt)).first()
+            else:
+                row = await session.get(User, user_id)
             if row is None:
                 return None
-            if goal_max_cost_usd is not _UNSET:
-                row.goal_max_cost_usd = goal_max_cost_usd  # type: ignore[assignment]
-            if goal_max_steps is not _UNSET:
-                row.goal_max_steps = goal_max_steps  # type: ignore[assignment]
-            if goal_max_duration_seconds is not _UNSET:
-                row.goal_max_duration_seconds = goal_max_duration_seconds  # type: ignore[assignment]
-            if run_max_steps is not _UNSET:
-                row.run_max_steps = run_max_steps  # type: ignore[assignment]
-            if run_max_cost_usd is not _UNSET:
-                row.run_max_cost_usd = run_max_cost_usd  # type: ignore[assignment]
-            await session.flush()
             return (
                 (
                     row.goal_max_cost_usd,

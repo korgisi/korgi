@@ -16,6 +16,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+from src.core.run_limits import RunLimitOverrides
 from src.workflow.runner import workflow_sse_source
 
 
@@ -39,8 +40,13 @@ class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
         self.history_rows = AsyncMock(return_value=[])
         self.user_persona = AsyncMock(return_value=("", None))
         self.user_memories = AsyncMock(return_value=[])
+        self.user_run_settings = AsyncMock(return_value=RunLimitOverrides())
         for p in (
             patch("src.workflow.runner.UserRepository.get_persona", self.user_persona),
+            patch(
+                "src.workflow.runner.UserRepository.get_run_settings",
+                self.user_run_settings,
+            ),
             patch(
                 "src.workflow.runner.UserMemoryRepository.list_for_user",
                 self.user_memories,
@@ -888,6 +894,15 @@ class TestRunLifecycle(RunnerTestCase):
         self.assertEqual(pending_req.tool_name, "mcp__slack__post_message")
         self.assertEqual(self.record.status, "waiting_input")
         self.assertTrue(any(c.get("type") == "data-permission" for c in chunks))
+
+    async def test_run_settings_lookup_failure_propagates_without_falling_back(
+        self,
+    ) -> None:
+        self.user_run_settings.side_effect = RuntimeError("db read failed")
+        chat_turn = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, "db read failed"):
+            await self.collect(chat_turn)
+        chat_turn.assert_not_awaited()
 
 
 if __name__ == "__main__":

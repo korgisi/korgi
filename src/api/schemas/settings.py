@@ -41,6 +41,7 @@ class UpdateUserSettingsRequest(ApiModel):
         default=None,
         gt=0,
         le=MAX_GOAL_COST_USD,
+        decimal_places=8,
         description="Default max USD cost per goal (`null` resets to server default).",
     )
     goal_max_steps: int | None = Field(
@@ -68,5 +69,6 @@ class UpdateUserSettingsRequest(ApiModel):
         default=None,
         gt=0,
         le=MAX_RUN_COST_USD,
+        decimal_places=8,
         description="Per-turn max USD cost (`null` resets to server default).",
     )

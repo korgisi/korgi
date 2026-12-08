@@ -344,17 +344,8 @@ async def workflow_sse_source(
     elif effective_limits is None:
         base_limits = default_run_limits()
         if user_id:
-            try:
-                overrides = await UserRepository.get_run_settings(user_id)
-                effective_limits = merge_run_limits(base_limits, overrides)
-            except Exception:
-                logger.warning(
-                    "Failed to load run limits for user_id=%s run_id=%s",
-                    user_id,
-                    run_id,
-                    exc_info=True,
-                )
-                effective_limits = base_limits
+            overrides = await UserRepository.get_run_settings(user_id)
+            effective_limits = merge_run_limits(base_limits, overrides)
         else:
             effective_limits = base_limits
 

@@ -115,8 +115,10 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         # Invalid caps rejected with 400 validation_error
         for bad_payload in (
             {"goalMaxSteps": 0},
+            {"goalMaxCostUsd": "0.000000001"},
             {"runMaxSteps": 0},
             {"runMaxCostUsd": 0},
+            {"runMaxCostUsd": "0.000000001"},
         ):
             bad = await self.client.patch(f"{V1}/settings", json=bad_payload)
             self.assertEqual(bad.status_code, 400, bad_payload)
