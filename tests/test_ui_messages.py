@@ -300,6 +300,97 @@ class TestToChatMessages(unittest.TestCase):
             ["user", "assistant", "user", "assistant"],
         )
 
+    def test_failed_run_without_assistant_rows_emits_separate_failed_assistant_message(
+        self,
+    ) -> None:
+        failed_completed_at = datetime(2026, 1, 1, 10, 1)
+        failed_run = ChatRun(
+            id="r-failed",
+            status="failed",
+            stop_reason="error",
+            model="openrouter:x-ai/grok",
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            total_tokens=0,
+            completed_at=failed_completed_at,
+        )
+        rows = [
+            row(
+                "u-failed",
+                "user",
+                0,
+                {
+                    "kind": "request",
+                    "parts": [{"part_kind": "user-prompt", "content": "Hello?"}],
+                },
+                run_id="r-failed",
+                run=failed_run,
+            )
+        ]
+        messages = to_chat_messages(rows)
+        self.assertEqual(len(messages), 2)
+        user_msg, assistant_msg = messages
+
+        self.assertEqual(user_msg.id, "u-failed")
+        self.assertEqual(user_msg.role, "user")
+        self.assertEqual(user_msg.parts, [{"type": "text", "text": "Hello?"}])
+        self.assertEqual(user_msg.run_id, "r-failed")
+
+        self.assertEqual(assistant_msg.id, "failed:r-failed")
+        self.assertEqual(assistant_msg.role, "assistant")
+        self.assertEqual(assistant_msg.parts, [])
+        self.assertEqual(assistant_msg.run_id, "r-failed")
+        self.assertEqual(assistant_msg.created_at, failed_completed_at)
+        self.assertIsNone(assistant_msg.bookmarked_at)
+        self.assertEqual(assistant_msg.metadata["runStatus"], "failed")
+        self.assertEqual(assistant_msg.metadata["finishReason"], "error")
+        self.assertEqual(assistant_msg.metadata["stopReason"], "error")
+
+    def test_failed_run_with_partial_assistant_rows_does_not_duplicate(self) -> None:
+        failed_run = ChatRun(
+            id="r-partial-fail",
+            status="failed",
+            stop_reason="error",
+            model="openrouter:x-ai/grok",
+            input_tokens=10,
+            output_tokens=5,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            total_tokens=15,
+        )
+        rows = [
+            row(
+                "u-partial",
+                "user",
+                0,
+                {
+                    "kind": "request",
+                    "parts": [{"part_kind": "user-prompt", "content": "Start"}],
+                },
+                run_id="r-partial-fail",
+                run=failed_run,
+            ),
+            row(
+                "a-partial",
+                "assistant",
+                1,
+                {
+                    "kind": "response",
+                    "parts": [{"part_kind": "text", "content": "Partial answer"}],
+                },
+                run_id="r-partial-fail",
+                run=failed_run,
+            ),
+        ]
+        messages = to_chat_messages(rows)
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0].id, "u-partial")
+        self.assertEqual(messages[1].id, "a-partial")
+        self.assertEqual(messages[1].parts, [{"type": "text", "text": "Partial answer"}])
+        self.assertEqual(messages[1].metadata["runStatus"], "failed")
+
 
 class TestRunMessageMetadata(unittest.TestCase):
     def test_no_run_has_no_metadata(self) -> None:
