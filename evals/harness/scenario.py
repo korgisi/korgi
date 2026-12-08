@@ -135,7 +135,6 @@ SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 DEFAULT_LIMITS: dict[str, Any] = {
     "max_steps": 10,
-    "max_tokens": 100_000,
     "max_cost_usd": "10",
     "timeout_seconds": 60.0,
 }
@@ -407,7 +406,6 @@ def _interrupted_return_entries(
 def _limits(raw: dict[str, Any]) -> RunLimits:
     return RunLimits(
         max_steps=int(raw["max_steps"]),
-        max_tokens=int(raw["max_tokens"]),
         max_cost_usd=Decimal(str(raw["max_cost_usd"])),
         timeout_seconds=float(raw["timeout_seconds"]),
     )

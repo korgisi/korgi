@@ -1,0 +1,31 @@
+id: limits.no-token-budget-limit
+version: 1
+description: High token usage with prior history completes normally since there is no per-turn max_tokens cap.
+tags: [limits]
+prompt: Compute 6 * 7 and then 8 * 9.
+history:
+  - role: user
+    text: "Earlier long context: aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa"
+  - role: assistant
+    text: "Earlier detailed response: bbbbbbbbbb bbbbbbbbbb bbbbbbbbbb bbbbbbbbbb bbbbbbbbbb bbbbbbbbbb bbbbbbbbbb bbbbbbbbbb"
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "6 * 7"}
+    input_tokens: 80000
+    output_tokens: 2000
+  - tool_calls:
+      - name: calculate
+        args: {expression: "8 * 9"}
+    input_tokens: 82000
+    output_tokens: 2000
+  - text: "The answers are 42 and 72."
+    input_tokens: 84000
+    output_tokens: 20
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [calculate, calculate]
+  tools_executed: [calculate, calculate]
+  final_text_contains: "72"

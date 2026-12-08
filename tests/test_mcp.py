@@ -50,6 +50,7 @@ from src.mcp.pool import (
     default_mcp_client_factory,
 )
 from src.mcp.toolset import ResilientMcpToolset
+from src.core.run_limits import RunLimitOverrides
 from src.workflow import workflow_sse_source
 from src.workflow.loop import run_step_loop
 from src.workflow.state import WorkflowDeps
@@ -734,6 +735,10 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("src.workflow.runner.ChatRunRepository.start", new=AsyncMock()),
+            patch(
+                "src.workflow.runner.UserRepository.get_run_settings",
+                new=AsyncMock(return_value=RunLimitOverrides()),
+            ),
             patch(
                 "src.workflow.runner.MessageRepository.list_history_rows",
                 new=AsyncMock(return_value=[]),

@@ -190,7 +190,7 @@ class TestGoalEngineDb(SharedDbTestCase):
 
         verifier = AsyncMock(return_value=GoalVerification(verified=True, missing=[]))
         push_mock = AsyncMock(return_value=1)
-        seg_limits = RunLimits(max_steps=2, max_tokens=100_000, max_cost_usd=Decimal("2.00"))
+        seg_limits = RunLimits(max_steps=2, max_cost_usd=Decimal("2.00"))
 
         with (
             patch("src.runs.admission.defer_chat_title", AsyncMock()),
@@ -225,7 +225,7 @@ class TestGoalEngineDb(SharedDbTestCase):
         self.assertEqual(mid_goal.total_steps, 2)
 
         # Now run segment 2 with 4-step cap
-        seg2_limits = RunLimits(max_steps=4, max_tokens=100_000, max_cost_usd=Decimal("2.00"))
+        seg2_limits = RunLimits(max_steps=4, max_cost_usd=Decimal("2.00"))
         with (
             patch("src.runs.engine.try_defer_goal_segment", side_effect=fake_defer),
             patch("src.workflow.goal_run.push_notification", push_mock),
@@ -346,7 +346,7 @@ class TestGoalEngineDb(SharedDbTestCase):
             ),
         )
         push_mock = AsyncMock(return_value=1)
-        seg_limits = RunLimits(max_steps=2, max_tokens=100_000, max_cost_usd=Decimal("1.00"))
+        seg_limits = RunLimits(max_steps=2, max_cost_usd=Decimal("1.00"))
 
         with (
             patch("src.runs.admission.defer_chat_title", AsyncMock()),
