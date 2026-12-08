@@ -26,6 +26,7 @@ Usage and cost are stored on `chat_run` (`run_record.py`), never on
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
@@ -80,6 +81,76 @@ def total_tokens(usage_entries: Sequence[dict[str, Any]]) -> int:
     """Total input + output tokens across a run's usage records."""
     input_t, output_t, _, _ = usage_totals(usage_entries)
     return input_t + output_t
+
+
+@dataclass
+class TurnTokenBudget:
+    """Tracks in-flight turn tokens for `max_tokens` enforcement without mutating
+    `usage_collector`.
+
+    Because the provider re-bills prior conversation history on every step of a
+    turn, counting raw `input_tokens` across multi-step runs would exhaust a
+    per-turn `max_tokens` cap on historical context alone. We calibrate the
+    prior-history baseline from the first main-loop model call's `input_tokens`
+    (using the estimated share of prior history vs. current turn) and subtract
+    up to that baseline from each main-loop call's `input_tokens`.
+    """
+
+    has_prior_history: bool = False
+    history_share: float = 0.0
+    history_baseline: int | None = None
+    excluded_tokens: int = 0
+
+    @classmethod
+    def from_token_estimates(
+        cls, prior_history_tokens: int, current_turn_tokens: int
+    ) -> TurnTokenBudget:
+        hist_est = max(0, prior_history_tokens)
+        turn_est = max(0, current_turn_tokens)
+        has_prior = hist_est > 0
+        total_est = hist_est + turn_est
+        share = (hist_est / total_est) if (has_prior and total_est > 0) else 0.0
+        return cls(has_prior_history=has_prior, history_share=share)
+
+    def seed_resumed_usage(
+        self, usage_entries: Sequence[dict[str, Any]], usage_agent_name: str
+    ) -> None:
+        if not self.has_prior_history:
+            return
+        for entry in usage_entries:
+            if entry.get("agent") != usage_agent_name:
+                continue
+            tokens = entry.get("tokens") or {}
+            call_input = max(0, int(tokens.get("input") or 0))
+            self.excluded_tokens += min(call_input, int(call_input * self.history_share))
+
+    def record_step_response(self, input_tokens: int) -> None:
+        if not self.has_prior_history:
+            return
+        clamped_in = max(0, input_tokens)
+        if self.history_baseline is None:
+            self.history_baseline = min(clamped_in, int(clamped_in * self.history_share))
+        self.excluded_tokens += min(clamped_in, self.history_baseline)
+
+    def reset_after_compaction(self) -> None:
+        self.has_prior_history = False
+        self.history_share = 0.0
+        self.history_baseline = 0
+
+    def recompute_preflight(
+        self, prior_history_tokens: int, current_turn_tokens: int
+    ) -> None:
+        hist_est = max(0, prior_history_tokens)
+        turn_est = max(0, current_turn_tokens)
+        self.has_prior_history = hist_est > 0
+        total_est = hist_est + turn_est
+        self.history_share = (
+            (hist_est / total_est) if (self.has_prior_history and total_est > 0) else 0.0
+        )
+        self.history_baseline = None
+
+    def in_flight_tokens(self, usage_entries: Sequence[dict[str, Any]]) -> int:
+        return max(0, total_tokens(usage_entries) - self.excluded_tokens)
 
 
 def build_usage_delta_record(

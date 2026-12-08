@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy import delete, select, text
 
+from src.core.run_limits import RunLimitOverrides
 from src.db.engine import session_scope
 from src.db.models import AuthSession, User
 
@@ -144,6 +145,90 @@ class UserRepository:
             row.persona = content or None
             row.persona_updated_at = now
             return content, now
+
+    @staticmethod
+    def _run_overrides(row: User) -> RunLimitOverrides:
+        return RunLimitOverrides(
+            max_steps=row.run_max_steps,
+            max_tokens=row.run_max_tokens,
+            max_cost_usd=row.run_max_cost_usd,
+            timeout_seconds=row.run_timeout_seconds,
+            max_tool_failures=row.run_max_tool_failures,
+        )
+
+    @staticmethod
+    async def get_run_settings(user_id: str) -> RunLimitOverrides:
+        """Return nullable per-user overrides for per-turn run limits."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return RunLimitOverrides()
+            return UserRepository._run_overrides(row)
+
+    @staticmethod
+    async def get_settings(
+        user_id: str,
+    ) -> tuple[tuple[Decimal | None, int | None, int | None], RunLimitOverrides]:
+        """Return both nullable goal cap overrides and per-turn run limit overrides."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return (None, None, None), RunLimitOverrides()
+            return (
+                (
+                    row.goal_max_cost_usd,
+                    row.goal_max_steps,
+                    row.goal_max_duration_seconds,
+                ),
+                UserRepository._run_overrides(row),
+            )
+
+    @staticmethod
+    async def update_settings(
+        user_id: str,
+        *,
+        goal_max_cost_usd: Decimal | None | object = _UNSET,
+        goal_max_steps: int | None | object = _UNSET,
+        goal_max_duration_seconds: int | None | object = _UNSET,
+        run_max_steps: int | None | object = _UNSET,
+        run_max_tokens: int | None | object = _UNSET,
+        run_max_cost_usd: Decimal | None | object = _UNSET,
+        run_timeout_seconds: float | None | object = _UNSET,
+        run_max_tool_failures: int | None | object = _UNSET,
+    ) -> (
+        tuple[tuple[Decimal | None, int | None, int | None], RunLimitOverrides] | None
+    ):
+        """Update nullable per-user goal cap and run limit overrides atomically;
+        omitted fields stay unchanged and `None` clears back to server default."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return None
+            if goal_max_cost_usd is not _UNSET:
+                row.goal_max_cost_usd = goal_max_cost_usd  # type: ignore[assignment]
+            if goal_max_steps is not _UNSET:
+                row.goal_max_steps = goal_max_steps  # type: ignore[assignment]
+            if goal_max_duration_seconds is not _UNSET:
+                row.goal_max_duration_seconds = goal_max_duration_seconds  # type: ignore[assignment]
+            if run_max_steps is not _UNSET:
+                row.run_max_steps = run_max_steps  # type: ignore[assignment]
+            if run_max_tokens is not _UNSET:
+                row.run_max_tokens = run_max_tokens  # type: ignore[assignment]
+            if run_max_cost_usd is not _UNSET:
+                row.run_max_cost_usd = run_max_cost_usd  # type: ignore[assignment]
+            if run_timeout_seconds is not _UNSET:
+                row.run_timeout_seconds = run_timeout_seconds  # type: ignore[assignment]
+            if run_max_tool_failures is not _UNSET:
+                row.run_max_tool_failures = run_max_tool_failures  # type: ignore[assignment]
+            await session.flush()
+            return (
+                (
+                    row.goal_max_cost_usd,
+                    row.goal_max_steps,
+                    row.goal_max_duration_seconds,
+                ),
+                UserRepository._run_overrides(row),
+            )
 
     @staticmethod
     async def get_goal_settings(

@@ -45,6 +45,46 @@ class RunLimits:
     max_tool_failures: int = DEFAULT_MAX_TOOL_FAILURES
 
 
+@dataclass(frozen=True)
+class RunLimitOverrides:
+    """Nullable per-user overrides for per-turn run limits."""
+
+    max_steps: int | None = None
+    max_tokens: int | None = None
+    max_cost_usd: Decimal | None = None
+    timeout_seconds: float | None = None
+    max_tool_failures: int | None = None
+
+
+def merge_run_limits(base: RunLimits, overrides: RunLimitOverrides) -> RunLimits:
+    """Combine base server `RunLimits` with nullable per-user overrides."""
+    return RunLimits(
+        max_steps=(
+            overrides.max_steps if overrides.max_steps is not None else base.max_steps
+        ),
+        max_tokens=(
+            overrides.max_tokens
+            if overrides.max_tokens is not None
+            else base.max_tokens
+        ),
+        max_cost_usd=(
+            overrides.max_cost_usd
+            if overrides.max_cost_usd is not None
+            else base.max_cost_usd
+        ),
+        timeout_seconds=(
+            overrides.timeout_seconds
+            if overrides.timeout_seconds is not None
+            else base.timeout_seconds
+        ),
+        max_tool_failures=(
+            overrides.max_tool_failures
+            if overrides.max_tool_failures is not None
+            else base.max_tool_failures
+        ),
+    )
+
+
 _default_limits = RunLimits()
 _default_child_limits = RunLimits(
     max_steps=DEFAULT_CHILD_MAX_STEPS,

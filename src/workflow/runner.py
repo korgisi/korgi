@@ -41,7 +41,7 @@ from pydantic_ai import DeferredToolResults
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from src.core.observability import record_run_usage, record_span_error
-from src.core.run_limits import RunLimits
+from src.core.run_limits import RunLimits, default_run_limits, merge_run_limits
 from src.domain.bot.repository import BotRepository
 from src.domain.goal.models import GOAL_ACTIVE
 from src.domain.goal.repository import GoalRepository
@@ -330,13 +330,29 @@ async def workflow_sse_source(
                 exc_info=True,
             )
     effective_limits = limits
+    if effective_limits is None:
+        base_limits = default_run_limits()
+        if user_id:
+            try:
+                overrides = await UserRepository.get_run_settings(user_id)
+                effective_limits = merge_run_limits(base_limits, overrides)
+            except Exception:
+                logger.warning(
+                    "Failed to load run limits for user_id=%s run_id=%s",
+                    user_id,
+                    run_id,
+                    exc_info=True,
+                )
+                effective_limits = base_limits
+        else:
+            effective_limits = base_limits
     goal_budget_exhausted = False
     goal_stopped_before_turn = False
     if goal_row is not None:
         if goal_row.status != GOAL_ACTIVE:
             goal_stopped_before_turn = True
         else:
-            clamped = compute_segment_limits(goal_row, limits)
+            clamped = compute_segment_limits(goal_row, effective_limits)
             if clamped is None:
                 goal_budget_exhausted = True
             else:

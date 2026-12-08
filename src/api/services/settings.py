@@ -5,6 +5,7 @@ from decimal import Decimal
 from src.api.errors import ApiError, ApiErrorCode
 from src.api.goal_mapping import settings_to_response
 from src.api.schemas.settings import UpdateUserSettingsRequest, UserSettingsResponse
+from src.core.run_limits import RunLimitOverrides, RunLimits, merge_run_limits
 from src.core.settings import Settings
 from src.domain.goal.models import GoalCaps
 from src.domain.user.repository import UserRepository
@@ -15,32 +16,48 @@ class UserSettingsService:
         self._settings = settings
 
     async def get(self, user_id: str) -> UserSettingsResponse:
-        caps = await self.resolve_goal_caps(user_id)
-        return settings_to_response(caps, self._settings)
+        goal_overrides, run_overrides = await UserRepository.get_settings(user_id)
+        return settings_to_response(
+            self._merge_caps(goal_overrides),
+            self._merge_run_limits(run_overrides),
+        )
 
     async def update(
         self, user_id: str, body: UpdateUserSettingsRequest
     ) -> UserSettingsResponse:
         updates: dict[str, object] = {}
-        if "goal_max_cost_usd" in body.model_fields_set:
-            updates["goal_max_cost_usd"] = body.goal_max_cost_usd
-        if "goal_max_steps" in body.model_fields_set:
-            updates["goal_max_steps"] = body.goal_max_steps
-        if "goal_max_duration_seconds" in body.model_fields_set:
-            updates["goal_max_duration_seconds"] = body.goal_max_duration_seconds
+        for field_name in (
+            "goal_max_cost_usd",
+            "goal_max_steps",
+            "goal_max_duration_seconds",
+            "run_max_steps",
+            "run_max_tokens",
+            "run_max_cost_usd",
+            "run_timeout_seconds",
+            "run_max_tool_failures",
+        ):
+            if field_name in body.model_fields_set:
+                updates[field_name] = getattr(body, field_name)
 
         if updates:
-            updated = await UserRepository.update_goal_settings(user_id, **updates)
+            updated = await UserRepository.update_settings(user_id, **updates)
             if updated is None:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "User not found")
-            caps = self._merge_caps(updated)
+            goal_overrides, run_overrides = updated
         else:
-            caps = await self.resolve_goal_caps(user_id)
-        return settings_to_response(caps, self._settings)
+            goal_overrides, run_overrides = await UserRepository.get_settings(user_id)
+        return settings_to_response(
+            self._merge_caps(goal_overrides),
+            self._merge_run_limits(run_overrides),
+        )
 
     async def resolve_goal_caps(self, user_id: str) -> GoalCaps:
         overrides = await UserRepository.get_goal_settings(user_id)
         return self._merge_caps(overrides)
+
+    async def resolve_run_limits(self, user_id: str) -> RunLimits:
+        overrides = await UserRepository.get_run_settings(user_id)
+        return self._merge_run_limits(overrides)
 
     def _merge_caps(
         self, overrides: tuple[Decimal | None, int | None, int | None]
@@ -55,3 +72,6 @@ class UserSettingsService:
             if duration is not None
             else self._settings.goal_max_duration_seconds,
         )
+
+    def _merge_run_limits(self, overrides: RunLimitOverrides) -> RunLimits:
+        return merge_run_limits(self._settings.run_limits, overrides)
