@@ -250,6 +250,84 @@ class TestRoutineOverlapAndRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notify_mock.await_args.kwargs["kind"], "routine_failed")
         self.assertEqual(after_result["status"], "failed")
 
+    async def test_waiting_input_abort_race_reloads_outcome(self) -> None:
+        slot = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+        due = self._due_routine(slot)
+        engine = MagicMock()
+        engine.get.return_value = None
+        fake_dt = MagicMock(wraps=datetime)
+        fake_dt.now.return_value = datetime(2026, 6, 2, 8, 5, tzinfo=UTC)
+
+        # Case 1: user answered right before abort, so run is now running.
+        with (
+            patch("src.workflow.routine_run.datetime", fake_dt),
+            patch(
+                "src.workflow.routine_run.NotificationRepository.get_kind_for_job",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.workflow.routine_run.MessageRepository.message_exists",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.workflow.routine_run.MessageRepository.get_run_reply",
+                new=AsyncMock(side_effect=[("waiting_input", []), ("running", [])]),
+            ),
+            patch(
+                "src.workflow.routine_run.ChatRunRepository.abort_waiting_run",
+                new=AsyncMock(return_value=False),
+            ),
+            patch(
+                "src.workflow.routine_run._notify_routine", new=AsyncMock()
+            ) as notify_mock,
+        ):
+            resumed = await run_routine_occurrence(due, slot, engine)
+
+        self.assertEqual(resumed, {"status": "in_progress", "error": None})
+        notify_mock.assert_not_awaited()
+
+        # Case 2: user answered and run already completed before abort ran.
+        completed_contents = [
+            {
+                "kind": "response",
+                "parts": [{"part_kind": "text", "content": "Answered and done"}],
+            }
+        ]
+        with (
+            patch("src.workflow.routine_run.datetime", fake_dt),
+            patch(
+                "src.workflow.routine_run.NotificationRepository.get_kind_for_job",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.workflow.routine_run.MessageRepository.message_exists",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.workflow.routine_run.MessageRepository.get_run_reply",
+                new=AsyncMock(
+                    side_effect=[
+                        ("waiting_input", []),
+                        ("completed", completed_contents),
+                    ]
+                ),
+            ),
+            patch(
+                "src.workflow.routine_run.ChatRunRepository.abort_waiting_run",
+                new=AsyncMock(return_value=False),
+            ),
+            patch(
+                "src.workflow.routine_run._notify_routine", new=AsyncMock()
+            ) as notify_mock,
+            patch("src.workflow.routine_run.publish_chat_updated"),
+            patch("src.workflow.routine_run.publish_bot_updated"),
+        ):
+            finished = await run_routine_occurrence(due, slot, engine)
+
+        self.assertEqual(finished["status"], "completed")
+        notify_mock.assert_awaited_once()
+        self.assertEqual(notify_mock.await_args.kwargs["kind"], "routine_completed")
+
 
 class TestRoutineRepositoryDb(SharedDbTestCase):
     async def _create_bot_and_routine(self, *, next_run_at: datetime):

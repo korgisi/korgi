@@ -178,8 +178,14 @@ async def run_routine_occurrence(
         )
         if datetime.now(UTC) < next_after_slot:
             return {"status": "in_progress", "error": None}
-        await ChatRunRepository.abort_waiting_run(run_id)
-        run_status = RUN_ABORTED
+        if await ChatRunRepository.abort_waiting_run(run_id):
+            run_status = RUN_ABORTED
+        else:
+            run_status, contents = await MessageRepository.get_run_reply(reply_id)
+            if run_status is None:
+                run_status = await ChatRunRepository.get_status(run_id)
+            if run_status in (RUN_RUNNING, RUN_WAITING_INPUT):
+                return {"status": "in_progress", "error": None}
 
     completed = run_status == "completed" and bool(contents)
     await _notify_routine(
