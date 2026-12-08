@@ -10,11 +10,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from shared_db_case import SharedDbTestCase
 
+from evals.harness.routine_fakes import ScenarioRoutineStore
 from src.background.routines import run_routine
+from src.deps import RunDeps
 from src.domain.bot.repository import BotRepository
 from src.domain.routine.models import DueRoutine
 from src.domain.routine.repository import RoutineRepository
 from src.runs.models import ActiveRun, StartResult
+from src.tools.routines import RoutineSuccess, routine
 from src.workflow.routine_run import (
     occurrence_job_id,
     routine_trigger_message_id,
@@ -327,6 +330,40 @@ class TestRoutineOverlapAndRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finished["status"], "completed")
         notify_mock.assert_awaited_once()
         self.assertEqual(notify_mock.await_args.kwargs["kind"], "routine_completed")
+
+    async def test_create_defaults_omitted_instruction_to_title(self) -> None:
+        store = ScenarioRoutineStore()
+        ctx = SimpleNamespace(
+            deps=RunDeps(
+                thread_id="chat-1",
+                resource_id="user-1",
+                bot_id="bot-1",
+                incognito=False,
+                timezone="UTC",
+                run_id="run-1",
+            ),
+            tool_call_id="call-1",
+        )
+        with (
+            patch(
+                "src.tools.routines.BotRepository.get_with_chat_state",
+                new=AsyncMock(return_value=SimpleNamespace(chat_id="chat-1")),
+            ),
+            patch("src.tools.routines.RoutineRepository", store),
+            patch(
+                "src.tools.routines.try_defer_routine", new=AsyncMock(return_value=True)
+            ),
+            patch("src.tools.routines.publish_bot_updated"),
+        ):
+            res = await routine(
+                ctx,  # type: ignore[arg-type]
+                action="create",
+                title="Check weather",
+                cron="0 8 * * *",
+            )
+        self.assertIsInstance(res, RoutineSuccess)
+        assert isinstance(res, RoutineSuccess) and res.routine is not None
+        self.assertEqual(res.routine.instruction, "Check weather")
 
 
 class TestRoutineRepositoryDb(SharedDbTestCase):
