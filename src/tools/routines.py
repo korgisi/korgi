@@ -189,6 +189,9 @@ async def routine(
     recurring schedule (daily, weekdays, weekly, every N hours, etc.).
     Use `schedule_follow_up` only for one-shot reminders or delayed checks.
 
+    For `action='create'`, provide `title`, `instruction` (the full task prompt
+    the bot will execute on every occurrence), and `cron` (5-field cron).
+
     After creating, updating, pausing, resuming, or deleting a routine, confirm
     the change concisely without also executing the routine's task right now
     (unless the user explicitly asked for an immediate run too).
@@ -220,16 +223,11 @@ async def routine(
 
     if action == "create":
         cleaned_title = (title or "").strip()
-        cleaned_instruction = (instruction or "").strip()
+        cleaned_instruction = (instruction or "").strip() or cleaned_title
         if not cleaned_title:
             return RoutineError(
                 error="title_required",
                 message="Provide a non-empty title when creating a routine.",
-            )
-        if not cleaned_instruction:
-            return RoutineError(
-                error="instruction_required",
-                message="Provide a non-empty instruction when creating a routine.",
             )
         if not cron or not cron.strip():
             return RoutineError(
