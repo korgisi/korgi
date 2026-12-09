@@ -21,6 +21,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic_ai.mcp import MCPServerStreamableHTTP
 from pydantic_ai.toolsets.abstract import AbstractToolset
 
+from src.core.run_limits import default_run_limits
 from src.core.secrets import SecretDecryptionError
 from src.db.models import McpServer
 from src.domain.mcp_server.models import (
@@ -128,15 +129,22 @@ class OAuthMcpServerStreamableHTTP(MCPServerStreamableHTTP):
         id: str | None = None,
         tool_prefix: str | None = None,
         timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        max_retries: int | None = None,
     ) -> None:
         self._owned_auth = auth
         self._owned_headers = dict(headers) if headers else None
         self._owned_transport = http_transport
+        effective_max_retries = (
+            max_retries
+            if max_retries is not None
+            else default_run_limits().max_tool_failures
+        )
         super().__init__(
             url,
             id=id,
             tool_prefix=tool_prefix,
             timeout=timeout,
+            max_retries=effective_max_retries,
         )
 
     async def _await_or_auth_failure(self, coro: Any) -> Any:
@@ -269,6 +277,7 @@ def default_mcp_client_factory(
         raise ValueError(f"Unsupported MCP transport: {server.transport!r}")
     if not server.url:
         raise ValueError("Remote MCP server is missing a URL")
+    max_retries = default_run_limits().max_tool_failures
     if oauth_auth is not None:
         return OAuthMcpServerStreamableHTTP(
             server.url,
@@ -278,6 +287,7 @@ def default_mcp_client_factory(
             id=server.id,
             tool_prefix=prefix,
             timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
+            max_retries=max_retries,
         )
     return MCPServerStreamableHTTP(
         server.url,
@@ -285,6 +295,7 @@ def default_mcp_client_factory(
         id=server.id,
         tool_prefix=prefix,
         timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        max_retries=max_retries,
     )
 
 
