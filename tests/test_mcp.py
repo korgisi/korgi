@@ -550,8 +550,13 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, caught_retry.exception.message)
         self.assertIn("[REDACTED]", caught_retry.exception.message)
         self.assertIn("mcp__tavily__search", caught_retry.exception.message)
+        self.assertIn("returned an error", caught_retry.exception.message)
         self.assertIn(
-            "fix the missing or invalid arguments", caught_retry.exception.message
+            "fix any missing or invalid arguments", caught_retry.exception.message
+        )
+        self.assertNotIn(
+            "check the current state before repeating it",
+            caught_retry.exception.message,
         )
 
         # Repeated failures of one MCP tool in the step loop deliver structured
@@ -906,7 +911,9 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(retry_texts), 2)
         self.assertIn("title is required", retry_texts[0])
-        self.assertIn("fix the missing or invalid arguments", retry_texts[0])
+        self.assertIn("returned an error", retry_texts[0])
+        self.assertIn("fix the arguments", retry_texts[0])
+        self.assertIn("check the current state before repeating it", retry_texts[0])
 
 
 if __name__ == "__main__":

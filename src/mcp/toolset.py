@@ -161,15 +161,28 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             return await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
-            # credentials and frame the rejection so models repair the arguments
-            # rather than repeating the same invalid call.
+            # credentials and frame the error so models repair invalid arguments
+            # while verifying state before repeating potentially mutating calls.
             redacted = format_mcp_error(exc, secrets=self._current_secrets())
+            is_read_only = _read_only_from_metadata(tool.tool_def.metadata)
+            if is_read_only:
+                guidance = (
+                    "Read the error carefully, fix any missing or invalid arguments, "
+                    "and call the tool again with corrected arguments (do not repeat "
+                    "the same invalid arguments), use a different tool, or tell the "
+                    "user what went wrong."
+                )
+            else:
+                guidance = (
+                    "Read the error carefully. If it rejected missing or invalid "
+                    "arguments before making changes, fix the arguments and call the "
+                    "tool again (do not repeat the same invalid arguments). If the "
+                    "call may have already changed data, check the current state "
+                    "before repeating it, use a different tool, or tell the user "
+                    "what went wrong."
+                )
             raise ModelRetry(
-                f"MCP tool {name!r} rejected the call: {redacted}. "
-                "Read the error carefully, fix the missing or invalid arguments, "
-                "and call the tool again with corrected arguments (do not repeat "
-                "the same invalid arguments), use a different tool, or tell the "
-                "user what went wrong."
+                f"MCP tool {name!r} returned an error: {redacted}. {guidance}"
             ) from exc
         except Exception as exc:
             message, is_needs_auth = self._report_error(f"calling tool {name}", exc)
