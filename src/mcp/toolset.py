@@ -17,6 +17,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 
+from src.core.run_limits import default_run_limits
 from src.mcp.helpers import format_mcp_error
 from src.mcp.oauth import find_needs_auth_error
 
@@ -46,6 +47,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     on_error: Callable[[str], None] | None = None
     on_needs_auth: Callable[[str], None] | None = None
     tool_metadata: dict[str, dict[str, Any]] | None = None
+    max_retries: int | None = None
     _entered: bool = field(default=False, init=False, repr=False)
 
     def _current_secrets(self) -> tuple[str, ...]:
@@ -104,6 +106,11 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             self._report_error("listing tools", exc)
             return {}
 
+        effective_max_retries = (
+            self.max_retries
+            if self.max_retries is not None
+            else default_run_limits().max_tool_failures
+        )
         prefix = f"mcp__{self.slug}__"
         filtered: dict[str, ToolsetTool[Any]] = {}
         active_names: set[str] = set()
@@ -116,7 +123,11 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             existing_meta["mcp"] = True
             existing_meta["readOnlyHint"] = read_only
             updated_def = replace(tool.tool_def, metadata=existing_meta)
-            filtered[name] = replace(tool, tool_def=updated_def)
+            filtered[name] = replace(
+                tool,
+                tool_def=updated_def,
+                max_retries=max(tool.max_retries, effective_max_retries),
+            )
             active_names.add(name)
             if self.tool_metadata is not None:
                 self.tool_metadata[name] = {
@@ -150,9 +161,16 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             return await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
-            # credentials before letting the retry text reach the model.
+            # credentials and frame the rejection so models repair the arguments
+            # rather than repeating the same invalid call.
             redacted = format_mcp_error(exc, secrets=self._current_secrets())
-            raise ModelRetry(redacted) from exc
+            raise ModelRetry(
+                f"MCP tool {name!r} rejected the call: {redacted}. "
+                "Read the error carefully, fix the missing or invalid arguments, "
+                "and call the tool again with corrected arguments (do not repeat "
+                "the same invalid arguments), use a different tool, or tell the "
+                "user what went wrong."
+            ) from exc
         except Exception as exc:
             message, is_needs_auth = self._report_error(f"calling tool {name}", exc)
             if is_needs_auth:
