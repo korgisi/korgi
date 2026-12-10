@@ -307,7 +307,7 @@ class TestMcpHelpers(unittest.TestCase):
         self.assertIsInstance(http_client, MCPServerStreamableHTTP)
         self.assertEqual(http_client.tool_prefix, "mcp__tavily_")
         self.assertEqual(
-            http_client.max_retries, default_run_limits().max_tool_failures
+            http_client.max_retries, default_run_limits().max_steps
         )
 
         oauth_client = default_mcp_client_factory(
@@ -317,7 +317,7 @@ class TestMcpHelpers(unittest.TestCase):
         )
         self.assertIsInstance(oauth_client, OAuthMcpServerStreamableHTTP)
         self.assertEqual(
-            oauth_client.max_retries, default_run_limits().max_tool_failures
+            oauth_client.max_retries, default_run_limits().max_steps
         )
 
     def test_config_hash_changes_on_any_connection_field(self) -> None:
@@ -810,7 +810,7 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
             tools = await default_toolset.get_tools(None)  # type: ignore[arg-type]
         self.assertEqual(
             tools["mcp__linear__save_issue"].max_retries,
-            default_run_limits().max_tool_failures,
+            default_run_limits().max_steps,
         )
 
         override_toolset = ResilientMcpToolset(

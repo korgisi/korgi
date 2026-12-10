@@ -109,7 +109,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         effective_max_retries = (
             self.max_retries
             if self.max_retries is not None
-            else default_run_limits().max_tool_failures
+            else default_run_limits().max_steps
         )
         prefix = f"mcp__{self.slug}__"
         filtered: dict[str, ToolsetTool[Any]] = {}
@@ -164,7 +164,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             # credentials and frame the error so models repair invalid arguments
             # while verifying state before repeating potentially mutating calls.
             redacted = format_mcp_error(exc, secrets=self._current_secrets())
-            is_read_only = _read_only_from_metadata(tool.tool_def.metadata)
+            is_read_only = _read_only_from_metadata(
+                tool.tool_def.metadata if tool is not None else None
+            )
             if is_read_only:
                 guidance = (
                     "Read the error carefully, fix any missing or invalid arguments, "

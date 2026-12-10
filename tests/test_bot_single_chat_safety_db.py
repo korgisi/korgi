@@ -60,7 +60,15 @@ class TestSingleChatBotMigrationSafety(MigratedDbTestCase):
 
         base = datetime(2026, 12, 5, 12, 0, tzinfo=UTC).replace(tzinfo=None)
         async with self.Session() as session, session.begin():
-            session.add(User(id="u1", username="admin", password_hash="x"))
+            # Raw SQL required because the database is downgraded to revision
+            # 35c32994d5a7 before newer columns (e.g. run_max_steps) existed on `user`.
+            await session.execute(
+                text(
+                    'INSERT INTO "user" (id, username, password_hash) '
+                    "VALUES (:id, :username, :password_hash)"
+                ),
+                {"id": "u1", "username": "admin", "password_hash": "x"},
+            )
             await session.flush()
             session.add_all(
                 [
