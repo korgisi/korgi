@@ -25,6 +25,7 @@ from src.domain.user.repository import UserRepository
 from src.jobs.payloads import ChatTriggerJob
 from src.runs.engine import RunEngine
 from src.runs.models import RunJob, ThreadBusy, UserMessage
+from src.workflow.context import build_scheduled_trigger_prompt
 from src.workflow.push_notifications import notification_body, push_notification
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,13 @@ def trigger_message_id(job_id: str) -> str:
 
 def assistant_message_id(job_id: str) -> str:
     return f"{ASSISTANT_PREFIX}:{job_id}"
+
+
+def scheduled_trigger_prompt(job: ChatTriggerJob) -> str:
+    """Prompt sent to the model when a scheduled follow-up fires."""
+    return build_scheduled_trigger_prompt(
+        "follow_up", title=job.title, instruction=job.instruction
+    )
 
 
 def trigger_parts(job: ChatTriggerJob) -> list[dict[str, Any]]:
@@ -123,7 +131,7 @@ async def run_scheduled_job(job: ChatTriggerJob, engine: RunEngine) -> dict[str,
                 {
                     "id": run_id,
                     "role": "user",
-                    "parts": [{"type": "text", "text": job.instruction}],
+                    "parts": [{"type": "text", "text": scheduled_trigger_prompt(job)}],
                 }
             ],
             user_message=UserMessage(role="data", parts=trigger_parts(job)),

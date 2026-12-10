@@ -75,7 +75,10 @@ DEFERRED_TASK_RULES = """\
 
 - If the user asks you to do something later, at a specific future time, or after a delay, schedule it and stop.
 - Do NOT perform the scheduled task in the current turn.
-- Only do both now and later if the user explicitly asks for both an immediate result and a scheduled follow-up.\
+- Only do both now and later if the user explicitly asks for both an immediate result and a scheduled follow-up.
+- When a turn is a triggered scheduled routine or follow-up (`[Scheduled routine triggered: ...]` or `[Scheduled follow-up triggered: ...]`), the scheduled time has arrived: **the trigger is the task to execute now**.
+- Execute the instruction immediately using your tools when needed and reply directly with the actual output.
+- Never reply with a bare acknowledgement, greeting, or request for confirmation instead of doing the work, and do not re-schedule the task.\
 """
 
 ATTACHMENT_HANDLING = """\

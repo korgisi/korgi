@@ -1,0 +1,35 @@
+id: routines.trigger-executes-instruction
+version: 1
+description: A scheduled routine trigger frames the routine instruction as an immediate task in both the user prompt and system instructions rather than mere history.
+tags: [routines, critical]
+bot_id: bot-1
+bot_name: OpsBot
+history:
+  - role: user
+    text: Set up a daily morning briefing routine at 8am.
+  - role: assistant
+    text: Created your Morning briefing routine for 08:00 daily.
+scheduled_trigger:
+  kind: routine
+  title: Morning briefing
+prompt: Check the current time and report the morning briefing.
+turns:
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "Morning briefing: checked current time and prepared today's summary."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [get_current_datetime]
+  tools_executed: [get_current_datetime]
+  retry_tools: []
+  last_user_prompt_contains:
+    - "[Scheduled routine triggered: Morning briefing]"
+    - "Execute this routine now"
+    - "Check the current time and report the morning briefing."
+  instructions_contain:
+    - "Scheduled run:"
+    - "Do NOT reply with a bare acknowledgement"
+  final_text_contains: "Morning briefing"

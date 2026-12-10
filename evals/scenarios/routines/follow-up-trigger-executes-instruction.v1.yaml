@@ -1,0 +1,33 @@
+id: routines.follow-up-trigger-executes-instruction
+version: 1
+description: A scheduled follow-up trigger frames the follow-up instruction as an immediate task in both the user prompt and system instructions.
+tags: [routines]
+history:
+  - role: user
+    text: Remind me later this afternoon to do a check-in.
+  - role: assistant
+    text: Scheduled your Afternoon check-in follow-up.
+scheduled_trigger:
+  kind: follow_up
+  title: Afternoon check-in
+prompt: Check the current time and deliver the afternoon check-in.
+turns:
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "Afternoon check-in: time verified, here is your check-in update."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [get_current_datetime]
+  tools_executed: [get_current_datetime]
+  retry_tools: []
+  last_user_prompt_contains:
+    - "[Scheduled follow-up triggered: Afternoon check-in]"
+    - "Execute this scheduled follow-up now"
+    - "Check the current time and deliver the afternoon check-in."
+  instructions_contain:
+    - "Scheduled run:"
+    - "Execute the triggered scheduled instruction now"
+  final_text_contains: "Afternoon check-in"

@@ -1,7 +1,8 @@
 import unittest
 from types import SimpleNamespace
 
-from src.workflow.context import build_chat_instructions
+from src.domain.chat_run.models import TRIGGER_SCHEDULED, TRIGGER_USER
+from src.workflow.context import build_chat_instructions, build_scheduled_trigger_prompt
 
 
 class TestBuildChatInstructions(unittest.TestCase):
@@ -11,6 +12,7 @@ class TestBuildChatInstructions(unittest.TestCase):
         self.assertIn("Response task:", instructions)
         self.assertNotIn("Persona:", instructions)
         self.assertNotIn("User memory:", instructions)
+        self.assertNotIn("Scheduled run:", instructions)
 
     def test_default_today_is_rendered(self):
         instructions = build_chat_instructions()
@@ -41,6 +43,47 @@ class TestBuildChatInstructions(unittest.TestCase):
         )
         self.assertNotIn("Persona:", instructions)
         self.assertNotIn("User memory:", instructions)
+
+    def test_scheduled_trigger_adds_scheduled_run_instructions(self):
+        instructions = build_chat_instructions(
+            today="1 December 2026",
+            trigger=TRIGGER_SCHEDULED,
+        )
+        self.assertIn("Scheduled run:", instructions)
+        self.assertIn("Do NOT reply with a bare acknowledgement", instructions)
+        self.assertIn("do NOT re-schedule this task", instructions)
+        self.assertIn("Execute the triggered scheduled instruction now", instructions)
+        self.assertNotIn("Answer the latest user message", instructions)
+
+        user_instructions = build_chat_instructions(
+            today="1 December 2026",
+            trigger=TRIGGER_USER,
+        )
+        self.assertNotIn("Scheduled run:", user_instructions)
+        self.assertIn("Answer the latest user message", user_instructions)
+
+    def test_build_scheduled_trigger_prompt_formats_routine_and_follow_up(self):
+        routine_prompt = build_scheduled_trigger_prompt(
+            "routine",
+            title="  Morning briefing  ",
+            instruction="  Check updates and summarize.  ",
+        )
+        self.assertTrue(
+            routine_prompt.startswith("[Scheduled routine triggered: Morning briefing]\n")
+        )
+        self.assertIn("Execute this routine now", routine_prompt)
+        self.assertTrue(routine_prompt.endswith("\n\nCheck updates and summarize."))
+
+        follow_up_prompt = build_scheduled_trigger_prompt(
+            "follow_up",
+            title="",
+            instruction="Send reminder.",
+        )
+        self.assertTrue(
+            follow_up_prompt.startswith("[Scheduled follow-up triggered]\n")
+        )
+        self.assertIn("Execute this scheduled follow-up now", follow_up_prompt)
+        self.assertTrue(follow_up_prompt.endswith("\n\nSend reminder."))
 
 
 if __name__ == "__main__":

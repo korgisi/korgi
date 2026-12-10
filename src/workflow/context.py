@@ -10,7 +10,38 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
+
+from src.domain.chat_run.models import TRIGGER_SCHEDULED, TRIGGER_USER
+
+ScheduledTriggerKind = Literal["routine", "follow_up"]
+
+
+def build_scheduled_trigger_prompt(
+    kind: ScheduledTriggerKind,
+    *,
+    title: str,
+    instruction: str,
+) -> str:
+    """Wrap a routine or follow-up instruction as an actionable trigger prompt."""
+    cleaned_title = title.strip()
+    cleaned_instruction = instruction.strip()
+    label = "Scheduled routine" if kind == "routine" else "Scheduled follow-up"
+    header = (
+        f"[{label} triggered: {cleaned_title}]"
+        if cleaned_title
+        else f"[{label} triggered]"
+    )
+    directive = (
+        "Execute this routine now and reply directly with the completed output. "
+        "Do not acknowledge the trigger, confirm the schedule, or ask for confirmation."
+        if kind == "routine"
+        else "Execute this scheduled follow-up now and reply directly with the completed output. "
+        "Do not acknowledge the trigger, confirm the schedule, or ask for confirmation."
+    )
+    if not cleaned_instruction:
+        return f"{header}\n{directive}"
+    return f"{header}\n{directive}\n\n{cleaned_instruction}"
 
 
 def _format_memories(memories: Sequence[Any] | None) -> str:
@@ -47,6 +78,7 @@ def build_chat_instructions(
     bot_name: str | None = None,
     goal_objective: str | None = None,
     goal_segment: int | None = None,
+    trigger: str = TRIGGER_USER,
 ) -> str:
     """Build per-run instructions sent alongside message history."""
     date_label = today or datetime.now(UTC).strftime("%-d %B %Y")
@@ -73,22 +105,36 @@ def build_chat_instructions(
             "- If you are genuinely blocked on a user decision or missing information, call `question`.\n"
             "- When every requirement and todo is complete, call `goal_complete(summary)` to verify and finish the goal."
         )
+    scheduled_section = ""
+    if trigger == TRIGGER_SCHEDULED:
+        scheduled_section = (
+            "This turn was triggered automatically on schedule, not by a live user typing in chat.\n"
+            "- Treat the triggered instruction as the task to execute right now.\n"
+            "- Use your available tools as needed and reply directly with the actual result.\n"
+            '- Do NOT reply with a bare acknowledgement, greeting, or schedule confirmation (e.g. "Got it", "Acknowledged", "Sure, I can help with that").\n'
+            "- Do NOT ask the user for confirmation before acting, and do NOT re-schedule this task — the scheduled time has already arrived.\n"
+            "- Only call `question` if you are genuinely blocked by missing required information or a decision that cannot be resolved from context or tools."
+        )
+        response_task = (
+            "Execute the triggered scheduled instruction now using the conversation "
+            "context and your tools, and reply directly with the completed output."
+        )
+    else:
+        response_task = (
+            "Answer the latest user message using the conversation so far "
+            "and this context. If you need fresh or verified information, "
+            "use your tools before composing the answer. Preserve "
+            "continuity with the chat and resolve follow-up references "
+            "before asking for clarification."
+        )
     return _join_sections(
         ("Bot identity", bot_identity),
         ("Persona", cleaned_persona),
         ("User memory", formatted_memories),
         ("Goal mode", goal_section),
+        ("Scheduled run", scheduled_section),
         ("Today's date", date_label),
-        (
-            "Response task",
-            (
-                "Answer the latest user message using the conversation so far "
-                "and this context. If you need fresh or verified information, "
-                "use your tools before composing the answer. Preserve "
-                "continuity with the chat and resolve follow-up references "
-                "before asking for clarification."
-            ),
-        ),
+        ("Response task", response_task),
     )
 
 

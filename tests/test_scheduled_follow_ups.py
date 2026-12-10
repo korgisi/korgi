@@ -155,7 +155,13 @@ class TestRunScheduledJob(unittest.IsolatedAsyncioTestCase):
                 "timezone": "Europe/London",
             },
         )
-        self.assertEqual(job.messages[0]["parts"][0]["text"], "Say hi")
+        expected_prompt = scheduled_run.scheduled_trigger_prompt(
+            ChatTriggerJob.model_validate(JOB)
+        )
+        self.assertEqual(job.messages[0]["parts"][0]["text"], expected_prompt)
+        self.assertIn("Check in", expected_prompt)
+        self.assertIn("Execute this scheduled follow-up now", expected_prompt)
+        self.assertIn("Say hi", expected_prompt)
         kwargs = self.create_notification.await_args.kwargs
         self.assertEqual(kwargs["kind"], "scheduled_follow_up_completed")
         self.assertEqual(kwargs["body"], "Hi there")

@@ -334,7 +334,10 @@ class TestWorkflowRunnerPersistence(RunnerTestCase):
         )
 
     async def test_scheduled_run_stores_trigger_request_row(self) -> None:
+        captured_instructions: list[str] = []
+
         async def chat_turn(deps):
+            captured_instructions.append(deps.context_instructions)
             _complete(deps, "done")
 
         trigger = {"type": "data-scheduled-trigger", "data": {"jobId": "job-1"}}
@@ -349,6 +352,9 @@ class TestWorkflowRunnerPersistence(RunnerTestCase):
         record = self.record
         self.assertEqual(record.trigger, "scheduled")
         self.assertEqual(self.start.await_args.args[0].trigger, "scheduled")
+        self.assertEqual(len(captured_instructions), 1)
+        self.assertIn("Scheduled run:", captured_instructions[0])
+        self.assertIn("Do NOT reply with a bare acknowledgement", captured_instructions[0])
         self.assertEqual(
             (record.user_message.id, record.user_message.role, record.user_message.seq),
             ("scheduled-trigger:job-1", "data", 0),
