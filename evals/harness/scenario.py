@@ -1138,7 +1138,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             or scenario.memories
             or scenario.bot_name
             or scenario.goal_objective
-            or scenario.scheduled_trigger
+            or scenario.scheduled_trigger is not None
         )
         else ""
     )
