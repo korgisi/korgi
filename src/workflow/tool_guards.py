@@ -1,5 +1,4 @@
-"""Pure checks over a run's stored steps: repeated identical tool calls and
-consecutive failed tool steps."""
+"""Pure check over a run's stored steps for repeated identical tool calls."""
 
 from __future__ import annotations
 
@@ -8,11 +7,8 @@ from collections.abc import Sequence
 
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
-    RetryPromptPart,
     ToolCallPart,
-    ToolReturnPart,
 )
 
 from src.workflow.events import jsonable_tool_args
@@ -42,23 +38,3 @@ def repeats_identical_tool_call(
     if len(signatures) < threshold:
         return False
     return len(set(signatures[-threshold:])) == 1
-
-
-def consecutive_failed_tool_steps(messages: Sequence[ModelMessage]) -> int:
-    streak = 0
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            continue
-        results = [
-            part
-            for part in message.parts
-            if isinstance(part, ToolReturnPart)
-            or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
-        ]
-        if not results:
-            continue
-        if all(isinstance(part, RetryPromptPart) for part in results):
-            streak += 1
-        else:
-            streak = 0
-    return streak

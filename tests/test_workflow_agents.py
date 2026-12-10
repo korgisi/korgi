@@ -7,7 +7,6 @@ from pydantic_ai import DeferredToolRequests
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_skills import SkillsCapability
 
-from src.core.run_limits import DEFAULT_MAX_TOOL_FAILURES
 from src.deps import RunDeps
 from src.workflow import agents, prompts
 from src.workflow.tool_errors import ToolErrorRepair
@@ -54,9 +53,8 @@ class TestWorkflowAgents(unittest.TestCase):
                 for capability in chat_kwargs["capabilities"]
             )
         )
-        # pydantic-ai's per-tool retry limit must not end a run before the
-        # loop's own consecutive-failure limit does.
-        self.assertGreaterEqual(chat_kwargs["retries"], DEFAULT_MAX_TOOL_FAILURES)
+        # pydantic-ai's per-tool retry limit should allow several self-corrections.
+        self.assertGreaterEqual(chat_kwargs["retries"], 3)
 
     def test_chat_agent_tools(self) -> None:
         with patch(

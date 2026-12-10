@@ -20,7 +20,7 @@ from src.core.observability import setup_telemetry, shutdown_telemetry
 from src.core.openrouter import OpenRouterClient, configure_openrouter
 from src.core.push import close_push_client, configure_push_relay
 from src.core.realtime import UserEventHub, user_events
-from src.core.run_limits import configure_goal_limits
+from src.core.run_limits import configure_goal_limits, configure_run_limits
 from src.core.scheduler import Scheduler
 from src.core.secrets import SecretStore, configure_secrets
 from src.core.settings import Settings
@@ -68,6 +68,7 @@ def create_app(
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         setup_telemetry(fastapi_app)
         configure_secrets(settings.secret_key.get_secret_value())
+        configure_run_limits(settings.run_limits)
         configure_goal_limits(settings.goal_limits)
         configure_openrouter(openrouter)
         configure_mcp_pool(mcp_pool)

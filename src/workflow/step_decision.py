@@ -13,7 +13,6 @@ from src.domain.chat_run.models import (
     STOP_BUDGET,
     STOP_DOOM_LOOP,
     STOP_END_TURN,
-    STOP_ERROR,
     STOP_MAX_STEPS,
     STOP_TIMEOUT,
     STOP_USER_ABORT,
@@ -21,10 +20,6 @@ from src.domain.chat_run.models import (
 
 MAX_STEPS_NOTICE = (
     "I stopped here because this run reached the maximum number of steps. "
-    "Send another message if you'd like me to continue."
-)
-MAX_TOKENS_NOTICE = (
-    "I stopped here because this run reached its token limit. "
     "Send another message if you'd like me to continue."
 )
 MAX_COST_NOTICE = (
@@ -60,7 +55,6 @@ class StepState:
     """Snapshot of the loop after a step, used to pick the next action."""
 
     steps: int
-    total_tokens: int
     cost_usd: Decimal
     elapsed_seconds: float
     has_tool_calls: bool
@@ -68,7 +62,6 @@ class StepState:
     pending_requests: tuple[PendingToolRequest, ...] = ()
     needs_compaction: bool = False
     doom_loop: bool = False
-    consecutive_tool_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -109,7 +102,6 @@ class StepLoopResult:
 def check_pre_step_limits(
     *,
     steps: int,
-    total_tokens: int,
     cost_usd: Decimal,
     elapsed_seconds: float,
     limits: RunLimits,
@@ -122,8 +114,6 @@ def check_pre_step_limits(
         return StopRun(STOP_TIMEOUT, TIMEOUT_NOTICE)
     if steps >= limits.max_steps:
         return StopRun(STOP_MAX_STEPS, MAX_STEPS_NOTICE)
-    if limits.max_tokens is not None and total_tokens >= limits.max_tokens:
-        return StopRun(STOP_BUDGET, MAX_TOKENS_NOTICE)
     if limits.max_cost_usd is not None and cost_usd >= limits.max_cost_usd:
         return StopRun(STOP_BUDGET, MAX_COST_NOTICE)
     return None
@@ -131,7 +121,6 @@ def check_pre_step_limits(
 
 def check_tool_execution_limits(
     *,
-    total_tokens: int,
     cost_usd: Decimal,
     elapsed_seconds: float,
     limits: RunLimits,
@@ -145,22 +134,14 @@ def check_tool_execution_limits(
         return StopRun(STOP_DOOM_LOOP, DOOM_LOOP_NOTICE)
     if limits.timeout_seconds is not None and elapsed_seconds >= limits.timeout_seconds:
         return StopRun(STOP_TIMEOUT, TIMEOUT_NOTICE)
-    if limits.max_tokens is not None and total_tokens >= limits.max_tokens:
-        return StopRun(STOP_BUDGET, MAX_TOKENS_NOTICE)
     if limits.max_cost_usd is not None and cost_usd >= limits.max_cost_usd:
         return StopRun(STOP_BUDGET, MAX_COST_NOTICE)
     return None
 
 
-def classify_usage_limit_error(
-    exc: Exception, *, total_tokens: int, limits: RunLimits
-) -> StopRun:
+def classify_usage_limit_error(exc: Exception) -> StopRun:
     """Map pydantic-ai `UsageLimitExceeded` to our `stop_reason` and user notice."""
-    is_token_limit = limits.max_tokens is not None and (
-        "token" in str(exc).lower() or total_tokens >= limits.max_tokens
-    )
-    if is_token_limit:
-        return StopRun(STOP_BUDGET, MAX_TOKENS_NOTICE)
+    del exc
     return StopRun(STOP_MAX_STEPS, MAX_STEPS_NOTICE)
 
 
@@ -174,8 +155,6 @@ def decide_next_step(state: StepState, limits: RunLimits) -> StepDecision:
         return StopRun(STOP_END_TURN)
     if state.doom_loop:
         return StopRun(STOP_DOOM_LOOP, DOOM_LOOP_NOTICE)
-    if state.consecutive_tool_failures >= limits.max_tool_failures:
-        return StopRun(STOP_ERROR, TOOL_FAILURES_NOTICE)
     if (
         limits.timeout_seconds is not None
         and state.elapsed_seconds >= limits.timeout_seconds
@@ -183,8 +162,6 @@ def decide_next_step(state: StepState, limits: RunLimits) -> StepDecision:
         return StopRun(STOP_TIMEOUT, TIMEOUT_NOTICE)
     if state.steps >= limits.max_steps:
         return StopRun(STOP_MAX_STEPS, MAX_STEPS_NOTICE)
-    if limits.max_tokens is not None and state.total_tokens >= limits.max_tokens:
-        return StopRun(STOP_BUDGET, MAX_TOKENS_NOTICE)
     if limits.max_cost_usd is not None and state.cost_usd >= limits.max_cost_usd:
         return StopRun(STOP_BUDGET, MAX_COST_NOTICE)
     if state.needs_compaction:

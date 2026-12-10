@@ -68,7 +68,7 @@ from typing import Any
 from unittest.mock import patch
 
 import yaml
-from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -135,7 +135,6 @@ SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 DEFAULT_LIMITS: dict[str, Any] = {
     "max_steps": 10,
-    "max_tokens": 100_000,
     "max_cost_usd": "10",
     "timeout_seconds": 60.0,
 }
@@ -407,7 +406,6 @@ def _interrupted_return_entries(
 def _limits(raw: dict[str, Any]) -> RunLimits:
     return RunLimits(
         max_steps=int(raw["max_steps"]),
-        max_tokens=int(raw["max_tokens"]),
         max_cost_usd=Decimal(str(raw["max_cost_usd"])),
         timeout_seconds=float(raw["timeout_seconds"]),
     )
@@ -791,7 +789,10 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
         self.counts[name] = self.counts.get(name, 0) + 1
         for fault in self.faults:
             if fault["tool"] == name and int(fault["call"]) == self.counts[name]:
-                raise RuntimeError(str(fault["error"]))
+                message = str(fault["error"])
+                if fault.get("kind") == "model_retry":
+                    raise ModelRetry(message)
+                raise RuntimeError(message)
         prefix = f"mcp__{self.slug}__"
         raw_name = name.removeprefix(prefix)
         for spec in self.tools_spec:

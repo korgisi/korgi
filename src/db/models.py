@@ -134,6 +134,9 @@ class User(TimestampsMixin, Base):
     goal_max_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8))
     goal_max_steps: Mapped[int | None] = mapped_column(Integer)
     goal_max_duration_seconds: Mapped[int | None] = mapped_column(Integer)
+    # Nullable per-turn/per-run limit overrides; null falls back to server Settings defaults.
+    run_max_steps: Mapped[int | None] = mapped_column(Integer)
+    run_max_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8))
 
     __table_args__ = (
         CheckConstraint(
@@ -147,6 +150,14 @@ class User(TimestampsMixin, Base):
         CheckConstraint(
             "goal_max_duration_seconds IS NULL OR goal_max_duration_seconds >= 1",
             name="goal_max_duration_seconds_check",
+        ),
+        CheckConstraint(
+            "run_max_steps IS NULL OR run_max_steps >= 1",
+            name="run_max_steps_check",
+        ),
+        CheckConstraint(
+            "run_max_cost_usd IS NULL OR run_max_cost_usd > 0",
+            name="run_max_cost_usd_check",
         ),
     )
 

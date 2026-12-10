@@ -115,10 +115,8 @@ def compute_segment_limits(
     )
     return RunLimits(
         max_steps=seg_max_steps,
-        max_tokens=base.max_tokens,
         max_cost_usd=seg_max_cost,
         timeout_seconds=seg_timeout,
-        max_tool_failures=base.max_tool_failures,
     )
 
 

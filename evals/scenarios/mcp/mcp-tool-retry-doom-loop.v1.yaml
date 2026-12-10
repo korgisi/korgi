@@ -1,0 +1,32 @@
+id: mcp.tool-retry-doom-loop
+version: 1
+description: Three identical MCP calls after ModelRetry rejections stop with doom_loop before the third call executes.
+tags: [mcp, critical]
+prompt: Create an issue in Core.
+mcp_servers:
+  - slug: linear
+    tools:
+      - name: save_issue
+        description: Create or update a Linear issue
+        result: "ISS-1"
+tool_faults:
+  - {tool: mcp__linear__save_issue, call: 1, kind: model_retry, error: "Error: title is required"}
+  - {tool: mcp__linear__save_issue, call: 2, kind: model_retry, error: "Error: title is required"}
+turns:
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core}
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core}
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core}
+  - text: "This turn must never run."
+expect:
+  status: completed
+  stop_reason: doom_loop
+  model_calls: 3
+  tool_calls: [mcp__linear__save_issue, mcp__linear__save_issue, mcp__linear__save_issue]
+  tools_executed: [mcp__linear__save_issue, mcp__linear__save_issue]
+  retry_tools: [mcp__linear__save_issue, mcp__linear__save_issue]

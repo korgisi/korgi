@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from evals.harness.scripted import ScriptedModel, ScriptedTurn
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.mcp import MCPServerStreamableHTTP
@@ -18,10 +19,11 @@ from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
 from src.api.mcp_mapping import mcp_server_response, mcp_tool_infos
+from src.core.run_limits import default_run_limits
 from src.core.secrets import configure_secrets
 from src.db.models import McpServer, McpToolConfig
 from src.deps import RunDeps
-from src.domain.chat_run.models import RUN_INTERRUPTED
+from src.domain.chat_run.models import RUN_INTERRUPTED, STOP_END_TURN
 from src.domain.mcp_server.models import (
     MCP_AUTH_STATE_NEEDS_AUTH,
     MCP_STATUS_CONNECTED,
@@ -45,11 +47,13 @@ from src.mcp.helpers import (
 )
 from src.mcp.pool import (
     McpConnectionPool,
+    OAuthMcpServerStreamableHTTP,
     PoolSnapshot,
     configure_mcp_pool,
     default_mcp_client_factory,
 )
 from src.mcp.toolset import ResilientMcpToolset
+from src.core.run_limits import RunLimitOverrides
 from src.workflow import workflow_sse_source
 from src.workflow.loop import run_step_loop
 from src.workflow.state import WorkflowDeps
@@ -302,6 +306,19 @@ class TestMcpHelpers(unittest.TestCase):
         )
         self.assertIsInstance(http_client, MCPServerStreamableHTTP)
         self.assertEqual(http_client.tool_prefix, "mcp__tavily_")
+        self.assertEqual(
+            http_client.max_retries, default_run_limits().max_tool_failures
+        )
+
+        oauth_client = default_mcp_client_factory(
+            http_server,
+            {},
+            oauth_auth=httpx.BasicAuth("user", "pass"),
+        )
+        self.assertIsInstance(oauth_client, OAuthMcpServerStreamableHTTP)
+        self.assertEqual(
+            oauth_client.max_retries, default_run_limits().max_tool_failures
+        )
 
     def test_config_hash_changes_on_any_connection_field(self) -> None:
         base = _make_server()
@@ -533,6 +550,15 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertNotIn(secret, caught_retry.exception.message)
         self.assertIn("[REDACTED]", caught_retry.exception.message)
+        self.assertIn("mcp__tavily__search", caught_retry.exception.message)
+        self.assertIn("returned an error", caught_retry.exception.message)
+        self.assertIn(
+            "fix any missing or invalid arguments", caught_retry.exception.message
+        )
+        self.assertNotIn(
+            "check the current state before repeating it",
+            caught_retry.exception.message,
+        )
 
         # Repeated failures of one MCP tool in the step loop deliver structured
         # ToolReturnParts back to the model without exhausting retries or failing
@@ -735,6 +761,10 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         with (
             patch("src.workflow.runner.ChatRunRepository.start", new=AsyncMock()),
             patch(
+                "src.workflow.runner.UserRepository.get_run_settings",
+                new=AsyncMock(return_value=RunLimitOverrides()),
+            ),
+            patch(
                 "src.workflow.runner.MessageRepository.list_history_rows",
                 new=AsyncMock(return_value=[]),
             ),
@@ -768,6 +798,127 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         mark_failed.assert_not_awaited()
         self.assertEqual(len(saved_records), 1)
         self.assertEqual(saved_records[0].status, RUN_INTERRUPTED)
+
+    async def test_resilient_toolset_aligns_max_retries_with_run_limits(self) -> None:
+        client = FakeMcpClient(slug="linear", tools=[("save_issue", "Save issue", False)])
+        default_toolset = ResilientMcpToolset(
+            wrapped=client,
+            server_id="srv-linear",
+            slug="linear",
+        )
+        async with default_toolset:
+            tools = await default_toolset.get_tools(None)  # type: ignore[arg-type]
+        self.assertEqual(
+            tools["mcp__linear__save_issue"].max_retries,
+            default_run_limits().max_tool_failures,
+        )
+
+        override_toolset = ResilientMcpToolset(
+            wrapped=client,
+            server_id="srv-linear",
+            slug="linear",
+            max_retries=5,
+        )
+        async with override_toolset:
+            override_tools = await override_toolset.get_tools(None)  # type: ignore[arg-type]
+        self.assertEqual(override_tools["mcp__linear__save_issue"].max_retries, 5)
+
+    async def test_mcp_model_retry_recovers_beyond_one_failure_in_step_loop(
+        self,
+    ) -> None:
+        attempts: list[dict[str, Any]] = []
+
+        class FlakyValidationClient(FakeMcpClient):
+            async def call_tool(
+                self,
+                name: str,
+                tool_args: dict[str, Any],
+                ctx: Any,
+                tool: ToolsetTool[Any],
+            ) -> Any:
+                attempts.append(dict(tool_args))
+                if not tool_args.get("title"):
+                    raise ModelRetry(
+                        "Error: title is required when creating an issue"
+                    )
+                return {"id": "ISS-1", "title": tool_args["title"]}
+
+        client = FlakyValidationClient(
+            slug="linear", tools=[("save_issue", "Save issue", False)]
+        )
+        toolset = ResilientMcpToolset(
+            wrapped=client,
+            server_id="srv-linear",
+            slug="linear",
+        )
+        seen_requests: list[list[Any]] = []
+        model = ScriptedModel(
+            [
+                ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="mcp__linear__save_issue",
+                            args={"team": "Core"},
+                            tool_call_id="tc-1",
+                        )
+                    ]
+                ),
+                ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="mcp__linear__save_issue",
+                            args={"team": "Core", "description": "Still no title"},
+                            tool_call_id="tc-2",
+                        )
+                    ]
+                ),
+                ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="mcp__linear__save_issue",
+                            args={"team": "Core", "title": "Fixed title"},
+                            tool_call_id="tc-3",
+                        )
+                    ]
+                ),
+                ScriptedTurn(text="Created ISS-1."),
+            ],
+            on_request=lambda msgs: seen_requests.append(list(msgs)),
+        )
+        agent: Agent[RunDeps, str] = Agent(model, deps_type=RunDeps)
+        deps = WorkflowDeps(
+            event_queue=asyncio.Queue(),
+            abort_event=asyncio.Event(),
+            thread_id="t1",
+            resource_id="u1",
+            prompt="Create an issue",
+            context_instructions="",
+            final_text_collector=[],
+            toolsets=[toolset],
+        )
+        result = await run_step_loop(
+            deps,
+            agent_factory=lambda: agent,
+            prompt="Create an issue",
+            usage_agent_name="chat",
+            usage_model_name="",
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.stop_reason, STOP_END_TURN)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(result.output, "Created ISS-1.")
+        retry_texts = [
+            part.model_response()
+            for msg in seen_requests[-1]
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if hasattr(part, "model_response") and part.part_kind == "retry-prompt"
+        ]
+        self.assertEqual(len(retry_texts), 2)
+        self.assertIn("title is required", retry_texts[0])
+        self.assertIn("returned an error", retry_texts[0])
+        self.assertIn("fix the arguments", retry_texts[0])
+        self.assertIn("check the current state before repeating it", retry_texts[0])
 
 
 if __name__ == "__main__":

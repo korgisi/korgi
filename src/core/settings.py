@@ -17,16 +17,12 @@ from src.core.config import PACKAGE_DIR, build_database_url
 from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
     DEFAULT_CHILD_MAX_STEPS,
-    DEFAULT_CHILD_MAX_TOKENS,
-    DEFAULT_CHILD_MAX_TOOL_FAILURES,
     DEFAULT_CHILD_TIMEOUT_SECONDS,
     DEFAULT_GOAL_MAX_COST_USD,
     DEFAULT_GOAL_MAX_DURATION_SECONDS,
     DEFAULT_GOAL_MAX_STEPS,
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_MAX_TOOL_FAILURES,
     DEFAULT_TIMEOUT_SECONDS,
     GoalLimits,
     RunLimits,
@@ -73,18 +69,12 @@ class Settings(BaseSettings):
     default_model: str = Field(default=DEFAULT_CHAT_MODEL_ID, min_length=1)
     small_model: str = Field(default=DEFAULT_SMALL_MODEL_ID, min_length=1)
     run_max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
-    run_max_tokens: int = Field(default=DEFAULT_MAX_TOKENS, ge=1)
     run_max_cost_usd: Decimal = Field(default=DEFAULT_MAX_COST_USD, gt=0)
     run_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
-    run_max_tool_failures: int = Field(default=DEFAULT_MAX_TOOL_FAILURES, ge=1)
     child_run_max_steps: int = Field(default=DEFAULT_CHILD_MAX_STEPS, ge=1)
-    child_run_max_tokens: int = Field(default=DEFAULT_CHILD_MAX_TOKENS, ge=1)
     child_run_max_cost_usd: Decimal = Field(default=DEFAULT_CHILD_MAX_COST_USD, gt=0)
     child_run_timeout_seconds: float = Field(
         default=DEFAULT_CHILD_TIMEOUT_SECONDS, gt=0
-    )
-    child_run_max_tool_failures: int = Field(
-        default=DEFAULT_CHILD_MAX_TOOL_FAILURES, ge=1
     )
     goal_max_cost_usd: Decimal = Field(default=DEFAULT_GOAL_MAX_COST_USD, gt=0)
     goal_max_steps: int = Field(default=DEFAULT_GOAL_MAX_STEPS, ge=1)
@@ -345,15 +335,11 @@ class Settings(BaseSettings):
 
     @field_validator(
         "run_max_steps",
-        "run_max_tokens",
         "run_max_cost_usd",
         "run_timeout_seconds",
-        "run_max_tool_failures",
         "child_run_max_steps",
-        "child_run_max_tokens",
         "child_run_max_cost_usd",
         "child_run_timeout_seconds",
-        "child_run_max_tool_failures",
         "goal_max_cost_usd",
         "goal_max_steps",
         "goal_max_duration_seconds",
@@ -364,15 +350,11 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             defaults = {
                 "run_max_steps": DEFAULT_MAX_STEPS,
-                "run_max_tokens": DEFAULT_MAX_TOKENS,
                 "run_max_cost_usd": DEFAULT_MAX_COST_USD,
                 "run_timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
-                "run_max_tool_failures": DEFAULT_MAX_TOOL_FAILURES,
                 "child_run_max_steps": DEFAULT_CHILD_MAX_STEPS,
-                "child_run_max_tokens": DEFAULT_CHILD_MAX_TOKENS,
                 "child_run_max_cost_usd": DEFAULT_CHILD_MAX_COST_USD,
                 "child_run_timeout_seconds": DEFAULT_CHILD_TIMEOUT_SECONDS,
-                "child_run_max_tool_failures": DEFAULT_CHILD_MAX_TOOL_FAILURES,
                 "goal_max_cost_usd": DEFAULT_GOAL_MAX_COST_USD,
                 "goal_max_steps": DEFAULT_GOAL_MAX_STEPS,
                 "goal_max_duration_seconds": DEFAULT_GOAL_MAX_DURATION_SECONDS,
@@ -384,20 +366,16 @@ class Settings(BaseSettings):
     def run_limits(self) -> RunLimits:
         return RunLimits(
             max_steps=self.run_max_steps,
-            max_tokens=self.run_max_tokens,
             max_cost_usd=self.run_max_cost_usd,
             timeout_seconds=self.run_timeout_seconds,
-            max_tool_failures=self.run_max_tool_failures,
         )
 
     @property
     def child_run_limits(self) -> RunLimits:
         return RunLimits(
             max_steps=self.child_run_max_steps,
-            max_tokens=self.child_run_max_tokens,
             max_cost_usd=self.child_run_max_cost_usd,
             timeout_seconds=self.child_run_timeout_seconds,
-            max_tool_failures=self.child_run_max_tool_failures,
         )
 
     @property

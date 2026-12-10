@@ -1,0 +1,33 @@
+id: mcp.tool-retry-limit
+version: 1
+description: Three consecutive distinct MCP calls failing with ModelRetry stop cleanly via max_tool_failures.
+tags: [mcp]
+prompt: Create an issue in Core.
+mcp_servers:
+  - slug: linear
+    tools:
+      - name: save_issue
+        description: Create or update a Linear issue
+        result: "ISS-1"
+tool_faults:
+  - {tool: mcp__linear__save_issue, call: 1, kind: model_retry, error: "Error: title is required"}
+  - {tool: mcp__linear__save_issue, call: 2, kind: model_retry, error: "Error: title is required"}
+  - {tool: mcp__linear__save_issue, call: 3, kind: model_retry, error: "Error: title is required"}
+turns:
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core, description: "attempt 1"}
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core, description: "attempt 2"}
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core, description: "attempt 3"}
+  - text: "This turn must never run."
+expect:
+  status: completed
+  stop_reason: error
+  model_calls: 3
+  tool_calls: [mcp__linear__save_issue, mcp__linear__save_issue, mcp__linear__save_issue]
+  tools_executed: [mcp__linear__save_issue, mcp__linear__save_issue, mcp__linear__save_issue]
+  retry_tools: [mcp__linear__save_issue, mcp__linear__save_issue, mcp__linear__save_issue]

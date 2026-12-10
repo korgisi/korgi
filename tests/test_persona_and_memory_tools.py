@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from src.core.run_limits import RunLimitOverrides
 from src.deps import RunDeps
 from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
 from src.domain.user_memory.models import MAX_MEMORY_CONTENT_CHARS, AddMemoryResult
@@ -197,6 +198,10 @@ class TestRunnerPersonaAndMemoryLoading(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=[]),
             ),
             patch("src.workflow.runner.UserRepository.get_persona", persona_mock),
+            patch(
+                "src.workflow.runner.UserRepository.get_run_settings",
+                AsyncMock(return_value=RunLimitOverrides()),
+            ),
             patch(
                 "src.workflow.runner.UserMemoryRepository.list_for_user",
                 memories_mock,
