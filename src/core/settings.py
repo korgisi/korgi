@@ -32,10 +32,12 @@ from src.core.run_limits import (
 )
 from src.core.secrets import validate_secret_key
 from src.core.urls import (
+    DEFAULT_MCP_CATALOG_URL,
     DEFAULT_MCP_OAUTH_CLIENT_URI,
     DEFAULT_MCP_OAUTH_LOGO_URI,
     validate_https_metadata_url,
 )
+from src.mcp.catalog import DEFAULT_MCP_CATALOG_TTL_SECONDS
 
 LogLevel = Literal["critical", "error", "warning", "info", "debug"]
 
@@ -97,6 +99,10 @@ class Settings(BaseSettings):
     mcp_oauth_logo_uri: str = Field(default=DEFAULT_MCP_OAUTH_LOGO_URI, min_length=1)
     mcp_oauth_client_uri: str = Field(
         default=DEFAULT_MCP_OAUTH_CLIENT_URI, min_length=1
+    )
+    mcp_catalog_url: str | None = Field(default=DEFAULT_MCP_CATALOG_URL)
+    mcp_catalog_ttl_seconds: int = Field(
+        default=DEFAULT_MCP_CATALOG_TTL_SECONDS, ge=60
     )
 
     @model_validator(mode="before")
@@ -267,6 +273,30 @@ class Settings(BaseSettings):
                 value, field_name=(info.field_name or "URL").upper()
             )
         return value
+
+    @field_validator("mcp_catalog_url", mode="before")
+    @classmethod
+    def _normalize_mcp_catalog_url(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            parsed = urlparse(cleaned)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError("must be an http:// or https:// URL with a hostname")
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("must not include credentials")
+            if parsed.fragment:
+                raise ValueError("must not include a fragment")
+            return cleaned
+        return value
+
+    @field_validator("mcp_catalog_ttl_seconds", mode="before")
+    @classmethod
+    def _blank_mcp_catalog_ttl_is_default(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_MCP_CATALOG_TTL_SECONDS
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("push_relay_secret", mode="before")
     @classmethod
