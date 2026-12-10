@@ -8,6 +8,8 @@ import re
 from collections.abc import Collection, Iterable, Mapping
 from urllib.parse import parse_qsl, urlparse
 
+import httpx
+
 from src.core.secrets import (
     SecretDecryptionError,
     decrypt_secret_mapping,
@@ -87,6 +89,11 @@ def validate_remote_url(url: str) -> str:
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("must be an http:// or https:// URL with a hostname")
+    try:
+        _ = parsed.port
+        httpx.URL(cleaned)
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise ValueError("must be a valid http:// or https:// URL") from exc
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(
             "must not include credentials in the URL; pass secrets in headers instead"

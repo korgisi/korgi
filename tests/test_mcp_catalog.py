@@ -5,6 +5,7 @@ import unittest
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
@@ -150,29 +151,88 @@ class McpCatalogClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(third.stale)
             self.assertEqual(len(third.servers), 2)
 
-            # After TTL when offline: serves stale cache gracefully.
+            # After TTL when offline: serves stale cache gracefully and keeps stale=True during backoff.
             now += 350.0
             mode = "offline"
             fourth = await client.get_catalog()
             self.assertEqual(len(calls), 3)
             self.assertTrue(fourth.stale)
             self.assertEqual(len(fourth.servers), 2)
+
+            now += 10.0
+            fifth = await client.get_catalog()
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(fifth.stale)
+            self.assertEqual(len(fifth.servers), 2)
         finally:
             await client.aclose()
 
-    async def test_cold_offline_returns_empty_stale_snapshot(self) -> None:
+    async def test_clears_etag_when_replacement_response_omits_etag(self) -> None:
+        now = 1000.0
+        seen_if_none_match: list[str | None] = []
+        step = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal step
+            step += 1
+            seen_if_none_match.append(request.headers.get("if-none-match"))
+            if step == 1:
+                return httpx.Response(
+                    200,
+                    json=SAMPLE_CATALOG_PAYLOAD,
+                    headers={"ETag": '"v1"'},
+                )
+            return httpx.Response(200, json=SAMPLE_CATALOG_PAYLOAD)
+
+        client = McpCatalogClient(
+            "https://korgi.si/catalog/mcps.json",
+            ttl_seconds=300,
+            transport=httpx.MockTransport(handler),
+            clock=lambda: now,
+        )
+        try:
+            await client.get_catalog()
+            now += 350.0
+            await client.get_catalog()
+            now += 350.0
+            await client.get_catalog()
+            self.assertEqual(seen_if_none_match, [None, '"v1"', None])
+        finally:
+            await client.aclose()
+
+    async def test_cold_offline_returns_empty_stale_snapshot_and_backs_off(self) -> None:
+        now = 1000.0
+        calls = 0
+
         def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
             raise httpx.ConnectError("unreachable")
 
         client = McpCatalogClient(
             "https://korgi.si/catalog/mcps.json",
+            ttl_seconds=300,
             transport=httpx.MockTransport(handler),
+            clock=lambda: now,
         )
         try:
             snapshot = await client.get_catalog()
             self.assertTrue(snapshot.enabled)
             self.assertTrue(snapshot.stale)
             self.assertEqual(snapshot.servers, ())
+            self.assertEqual(calls, 1)
+
+            # Within retry backoff window: suppressed without hitting network.
+            now += 20.0
+            second = await client.get_catalog()
+            self.assertTrue(second.stale)
+            self.assertEqual(calls, 1)
+
+            # After retry backoff expires: retries network fetch.
+            now += 50.0
+            third = await client.get_catalog()
+            self.assertTrue(third.stale)
+            self.assertEqual(calls, 2)
         finally:
             await client.aclose()
 
@@ -245,6 +305,30 @@ class McpProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.detected_auth_type, "headers")
         self.assertFalse(result.oauth_supported)
 
+    async def test_probe_detects_open_sse_server_without_reading_full_stream(self) -> None:
+        class _NeverEndingStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                raise httpx.ReadTimeout("stream stays open")
+                yield b""  # pragma: no cover
+
+            async def aclose(self) -> None:
+                return None
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_NeverEndingStream(),
+            )
+
+        result = await probe_remote_mcp(
+            "https://sse.example.com/mcp",
+            http_transport=httpx.MockTransport(handler),
+        )
+        self.assertTrue(result.reachable)
+        self.assertEqual(result.detected_auth_type, "none")
+        self.assertFalse(result.oauth_supported)
+
     async def test_probe_handles_unreachable_endpoint(self) -> None:
         def handler(_request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("connection refused")
@@ -270,6 +354,9 @@ class McpCatalogSettingsAndApiTests(unittest.IsolatedAsyncioTestCase):
 
         custom = _test_settings(mcp_catalog_url="http://catalog.internal/mcps.json")
         self.assertEqual(custom.mcp_catalog_url, "http://catalog.internal/mcps.json")
+
+        with self.assertRaises(ValidationError):
+            _test_settings(mcp_catalog_url="http://catalog.internal:bad/mcps.json")
 
     async def test_catalog_and_probe_endpoints(self) -> None:
         def catalog_handler(_request: httpx.Request) -> httpx.Response:
@@ -322,5 +409,12 @@ class McpCatalogSettingsAndApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(probe_body["reachable"])
                 self.assertEqual(probe_body["detectedAuthType"], "headers")
                 self.assertFalse(probe_body["oauthSupported"])
+
+                bad_port_resp = await client.post(
+                    "/api/v1/mcp-servers/probe",
+                    json={"url": "http://example.com:bad/mcp"},
+                )
+                self.assertEqual(bad_port_resp.status_code, 400)
+                self.assertEqual(bad_port_resp.json()["error"]["code"], "validation_error")
         finally:
             await catalog_client.aclose()

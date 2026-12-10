@@ -315,9 +315,7 @@ class McpCatalogClient:
                         response=response,
                     )
                 snapshot = parse_catalog_document(response.json())
-                etag = response.headers.get("etag")
-                if etag:
-                    self._etag = etag
+                self._etag = response.headers.get("etag") or None
                 self._cached = snapshot
                 self._fetched_at = self._clock()
                 return snapshot
@@ -327,10 +325,11 @@ class McpCatalogClient:
                     self._catalog_url,
                     exc,
                 )
-                retry_at = self._clock() - self._ttl_seconds + CATALOG_RETRY_SECONDS
-                self._fetched_at = retry_at
+                self._fetched_at = (
+                    self._clock() - self._ttl_seconds + CATALOG_RETRY_SECONDS
+                )
                 if self._cached is not None:
-                    return CatalogSnapshot(
+                    self._cached = CatalogSnapshot(
                         schema_version=self._cached.schema_version,
                         generated_at=self._cached.generated_at,
                         enabled=True,
@@ -338,4 +337,6 @@ class McpCatalogClient:
                         categories=self._cached.categories,
                         servers=self._cached.servers,
                     )
-                return CatalogSnapshot(enabled=True, stale=True)
+                    return self._cached
+                self._cached = CatalogSnapshot(enabled=True, stale=True)
+                return self._cached

@@ -117,22 +117,27 @@ async def probe_remote_mcp(
         follow_redirects=True,
     ) as client:
         try:
-            response = await client.post(
+            async with client.stream(
+                "POST",
                 validated_url,
                 json=probe_payload,
                 headers={
                     "Accept": "application/json, text/event-stream",
                     MCP_PROTOCOL_VERSION: LATEST_PROTOCOL_VERSION,
                 },
-            )
+            ) as response:
+                status = response.status_code
+                www_auth_prm_url = (
+                    extract_resource_metadata_from_www_auth(response)
+                    if status in (401, 403)
+                    else None
+                )
         except httpx.HTTPError as exc:
             return McpProbeResult(
                 reachable=False,
                 detected_auth_type=None,
                 error=format_mcp_error(exc),
             )
-
-        status = response.status_code
 
         if 200 <= status < 300:
             return McpProbeResult(
@@ -143,7 +148,6 @@ async def probe_remote_mcp(
             )
 
         if status in (401, 403):
-            www_auth_prm_url = extract_resource_metadata_from_www_auth(response)
             prm, asm = await _discover_oauth_metadata(
                 client, validated_url, www_auth_prm_url
             )

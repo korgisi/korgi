@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -250,6 +251,11 @@ class Settings(BaseSettings):
             parsed = urlparse(cleaned)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError("must be an http:// or https:// URL with a hostname")
+            try:
+                _ = parsed.port
+                httpx.URL(cleaned)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise ValueError("must be a valid http:// or https:// URL") from exc
             if parsed.username is not None or parsed.password is not None:
                 raise ValueError("must not include credentials")
             if parsed.query or parsed.fragment:
@@ -284,6 +290,11 @@ class Settings(BaseSettings):
             parsed = urlparse(cleaned)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError("must be an http:// or https:// URL with a hostname")
+            try:
+                _ = parsed.port
+                httpx.URL(cleaned)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise ValueError("must be a valid http:// or https:// URL") from exc
             if parsed.username is not None or parsed.password is not None:
                 raise ValueError("must not include credentials")
             if parsed.fragment:
