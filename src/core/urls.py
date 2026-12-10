@@ -9,6 +9,7 @@ from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 DEFAULT_MCP_OAUTH_LOGO_URI = "https://korgi.si/icon.png"
 DEFAULT_MCP_OAUTH_CLIENT_URI = "https://korgi.si"
+DEFAULT_MCP_CATALOG_URL = "https://korgi.si/catalog/mcps.json"
 
 _ANY_HTTP_URL_ADAPTER = TypeAdapter(AnyHttpUrl)
 _LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})

@@ -137,7 +137,7 @@ class OAuthMcpServerStreamableHTTP(MCPServerStreamableHTTP):
         effective_max_retries = (
             max_retries
             if max_retries is not None
-            else default_run_limits().max_tool_failures
+            else default_run_limits().max_steps
         )
         super().__init__(
             url,
@@ -277,7 +277,7 @@ def default_mcp_client_factory(
         raise ValueError(f"Unsupported MCP transport: {server.transport!r}")
     if not server.url:
         raise ValueError("Remote MCP server is missing a URL")
-    max_retries = default_run_limits().max_tool_failures
+    max_retries = default_run_limits().max_steps
     if oauth_auth is not None:
         return OAuthMcpServerStreamableHTTP(
             server.url,

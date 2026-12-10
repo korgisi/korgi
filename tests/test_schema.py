@@ -46,6 +46,7 @@ EXPECTED_TABLES = {
     "device_token",
     "user_memory",
     "todo",
+    "routine",
     "mcp_server",
     "mcp_tool_config",
 }

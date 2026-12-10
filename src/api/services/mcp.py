@@ -5,13 +5,21 @@ import logging
 from uuid import uuid4
 
 from src.api.errors import ApiError, ApiErrorCode
-from src.api.mcp_mapping import mcp_server_response, mcp_tool_infos
+from src.api.mcp_mapping import (
+    mcp_catalog_response,
+    mcp_probe_response,
+    mcp_server_response,
+    mcp_tool_infos,
+)
 from src.api.schemas.mcp import (
     CreateMcpServerRequest,
+    McpCatalogResponse,
     McpOAuthStartResponse,
+    McpProbeResponse,
     McpServerResponse,
     McpTestResponse,
     McpToolInfo,
+    ProbeMcpServerRequest,
     StartMcpOAuthRequest,
     UpdateMcpServerRequest,
 )
@@ -49,8 +57,10 @@ from src.mcp.oauth import (
     build_app_auth_redirect_url,
     validate_oauth_endpoint_url,
 )
+from src.mcp.catalog import CatalogSnapshot, McpCatalogClient
 from src.mcp.oauth_storage import decrypt_oauth_state, encrypt_oauth_state
 from src.mcp.pool import McpConnectionPool, PoolSnapshot
+from src.mcp.probe import probe_remote_mcp
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +73,24 @@ class McpServersService:
         pool: McpConnectionPool,
         *,
         oauth_manager: McpOAuthManager | None = None,
+        catalog_client: McpCatalogClient | None = None,
     ) -> None:
         self._pool = pool
         self._oauth = oauth_manager or McpOAuthManager()
+        self._catalog = catalog_client
+
+    async def get_catalog(self) -> McpCatalogResponse:
+        if self._catalog is None:
+            return mcp_catalog_response(CatalogSnapshot(enabled=False, stale=False))
+        snapshot = await self._catalog.get_catalog()
+        return mcp_catalog_response(snapshot)
+
+    async def probe(self, body: ProbeMcpServerRequest) -> McpProbeResponse:
+        result = await probe_remote_mcp(
+            body.url,
+            http_transport=self._oauth._http_transport,
+        )
+        return mcp_probe_response(result)
 
     async def _connect_and_sync(
         self,

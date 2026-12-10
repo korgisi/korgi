@@ -25,6 +25,7 @@ from src.core.scheduler import Scheduler
 from src.core.secrets import SecretStore, configure_secrets
 from src.core.settings import Settings
 from src.db.engine import get_engine
+from src.mcp.catalog import McpCatalogClient
 from src.mcp.oauth import McpOAuthManager
 from src.mcp.pool import McpConnectionPool, configure_mcp_pool
 from src.runs.engine import RunEngine
@@ -42,6 +43,7 @@ def create_app(
     openrouter: OpenRouterClient | None = None,
     mcp_pool: McpConnectionPool | None = None,
     mcp_oauth: McpOAuthManager | None = None,
+    mcp_catalog: McpCatalogClient | None = None,
     on_startup: Callable[[], Awaitable[object]] | None = None,
 ) -> FastAPI:
     scheduler = scheduler or Scheduler()
@@ -56,6 +58,10 @@ def create_app(
     mcp_oauth = mcp_oauth or McpOAuthManager(
         logo_uri=settings.mcp_oauth_logo_uri,
         client_uri=settings.mcp_oauth_client_uri,
+    )
+    mcp_catalog = mcp_catalog or McpCatalogClient(
+        settings.mcp_catalog_url,
+        ttl_seconds=settings.mcp_catalog_ttl_seconds,
     )
 
     @asynccontextmanager
@@ -92,6 +98,7 @@ def create_app(
             configure_openrouter(None)
             configure_secrets(None)
             await openrouter.aclose()
+            await mcp_catalog.aclose()
             await engine.dispose()
             shutdown_telemetry(fastapi_app)
 
@@ -111,6 +118,7 @@ def create_app(
     app.state.secrets = secrets
     app.state.mcp_pool = mcp_pool
     app.state.mcp_oauth = mcp_oauth
+    app.state.mcp_catalog = mcp_catalog
     app.state.login_throttle = login_throttle or LoginThrottle()
 
     app.add_middleware(UploadSizeLimitMiddleware)

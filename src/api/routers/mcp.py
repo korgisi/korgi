@@ -13,10 +13,13 @@ from src.api.schemas.base import OkResponse
 from src.api.schemas.errors import ErrorResponse
 from src.api.schemas.mcp import (
     CreateMcpServerRequest,
+    McpCatalogResponse,
     McpOAuthStartResponse,
+    McpProbeResponse,
     McpServerResponse,
     McpTestResponse,
     McpToolInfo,
+    ProbeMcpServerRequest,
     SetMcpToolEnabledRequest,
     StartMcpOAuthRequest,
     UpdateMcpServerRequest,
@@ -43,6 +46,33 @@ OAUTH_START_ERRORS = {
 CurrentUserDep = Annotated[CurrentUser, Depends(require_user)]
 McpServiceDep = Annotated[McpServersService, Depends(get_mcp_service)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
+
+
+@router.get(
+    "/mcp-catalog",
+    operation_id="getMcpCatalog",
+    summary="Discoverable remote MCP servers catalog",
+    responses=UNAUTHORIZED,
+)
+async def get_mcp_catalog(
+    _user: CurrentUserDep, service: McpServiceDep
+) -> McpCatalogResponse:
+    """Fetches and caches the remote MCP catalog with graceful offline fallback."""
+    return await service.get_catalog()
+
+
+@router.post(
+    "/mcp-servers/probe",
+    operation_id="probeMcpServer",
+    summary="Probe a remote MCP URL to detect its authentication mode",
+    responses=UNAUTHORIZED,
+)
+async def probe_mcp_server(
+    body: ProbeMcpServerRequest, _user: CurrentUserDep, service: McpServiceDep
+) -> McpProbeResponse:
+    """Detects whether a remote Streamable HTTP MCP endpoint uses OAuth 2.1,
+    custom headers/API keys, or open unauthenticated access."""
+    return await service.probe(body)
 
 
 @router.get(

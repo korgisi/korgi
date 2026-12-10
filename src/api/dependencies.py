@@ -36,6 +36,7 @@ from src.core.scheduler import Scheduler
 from src.core.settings import Settings
 from src.core.tokens import hash_token
 from src.domain.auth_session.repository import AuthSessionRepository
+from src.mcp.catalog import McpCatalogClient
 from src.mcp.oauth import McpOAuthManager
 from src.mcp.pool import McpConnectionPool
 from src.runs.engine import RunEngine
@@ -143,10 +144,15 @@ def get_mcp_oauth(request: Request) -> McpOAuthManager:
     return request.app.state.mcp_oauth
 
 
+def get_mcp_catalog(request: Request) -> McpCatalogClient:
+    return request.app.state.mcp_catalog
+
+
 def get_mcp_service(request: Request) -> McpServersService:
     return McpServersService(
         get_mcp_pool(request),
         oauth_manager=get_mcp_oauth(request),
+        catalog_client=get_mcp_catalog(request),
     )
 
 
