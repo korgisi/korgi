@@ -355,6 +355,7 @@ async def workflow_sse_source(
         bot_name=bot_name,
         goal_objective=goal_row.objective if goal_row is not None else None,
         goal_segment=(goal_row.runs_count or 0) + 1 if goal_row is not None else None,
+        trigger=trigger,
     )
 
     if not resume:
