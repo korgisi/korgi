@@ -889,7 +889,13 @@ class TestHumanInTheLoopQuestionDb(SharedDbTestCase):
             await self._wait_settled()
 
         self.assertEqual(answer_res.status_code, 200, answer_res.text)
-        self.assertTrue(any("Environment: Production" in str(ret) for turns in seen_returns for _, ret in turns))
+        self.assertTrue(
+            any(
+                "Environment (env): Production" in str(ret)
+                for turns in seen_returns
+                for _, ret in turns
+            )
+        )
 
         detail = (await self.client.get("/api/v1/chats/c-ui")).json()
         self.assertEqual(detail["pendingRequests"], [])

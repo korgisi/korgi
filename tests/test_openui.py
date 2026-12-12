@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from pydantic_ai import CallDeferred, ModelRetry
+from pydantic_ai import Agent, CallDeferred, ModelRetry
 
 from src.api.services.chats import ChatsService
 from src.core.openui import (
@@ -121,8 +121,50 @@ class TestOpenUICapabilitiesAndParser(unittest.TestCase):
                 require_interactive=True,
             )
 
+    def test_memoizes_shared_dag_references_and_enforces_expansion_and_signature_bounds(
+        self,
+    ) -> None:
+        # 30-level diamond DAG has >1B leaves if expanded naively, but only 32 bindings.
+        # Memoized traversal rejects it immediately on expanded-node budget and extracts
+        # field labels in linear O(V + E) time without hanging.
+        lines = ['n0 = Input("x", "Label X")']
+        for idx in range(1, 31):
+            lines.append(f"n{idx} = Stack([n{idx - 1}, n{idx - 1}])")
+        lines.append("root = Stack([n30])")
+        diamond = "\n".join(lines)
+
+        with self.assertRaisesRegex(OpenUIParseError, "maximum node count"):
+            parse_openui_program(diamond)
+        self.assertEqual(extract_openui_field_labels(diamond), {"x": "Label X"})
+
+        # Interactive controls hidden in unrendered kwargs or non-submitting buttons
+        # alone must not pass `require_interactive=True`.
+        with self.assertRaisesRegex(OpenUIParseError, "submittable interactive"):
+            validate_openui_program(
+                't = Text("Hello", extra=Button("OK"))\nroot = Stack([t])',
+                require_interactive=True,
+            )
+        with self.assertRaisesRegex(OpenUIParseError, "submittable interactive"):
+            validate_openui_program(
+                'b = Button("Cancel", submit=false)\nroot = Stack([b])',
+                require_interactive=True,
+            )
+        with self.assertRaisesRegex(OpenUIParseError, "Choice `options`"):
+            validate_openui_program(
+                'c = Choice("env", "Environment", [])\nroot = Stack([c])',
+                require_interactive=True,
+            )
+
 
 class TestUiPromptToolAndAnswerLifecycle(unittest.TestCase):
+    def test_ui_prompt_schema_marks_both_prompt_and_ui_required(self) -> None:
+        agent = Agent("test", tools=[ui_prompt])
+        tool_def = agent._function_toolset.tools["ui_prompt"].tool_def
+        self.assertEqual(
+            set(tool_def.parameters_json_schema.get("required") or ()),
+            {"prompt", "ui"},
+        )
+
     def test_ui_prompt_raises_call_deferred_with_clean_payload(self) -> None:
         dsl = """
         choice = Choice("mode", "Execution mode", ["Fast", "Thorough"])
@@ -243,8 +285,10 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
             patch("src.api.services.chats.ChatRepository.get_owned", AsyncMock(return_value=fake_chat)),
             patch("src.api.services.chats.MessageRepository.list_chat_and_queued_rows", AsyncMock(return_value=([], []))),
             patch("src.api.services.chats.BookmarkRepository.created_at_by_message", AsyncMock(return_value={})),
-            patch("src.api.services.chats.RunRequestRepository.list_pending_for_chat", AsyncMock(return_value=[])),
-            patch("src.api.services.chats.RunRequestRepository.list_answered_for_chat", AsyncMock(return_value=[fake_answered])),
+            patch(
+                "src.api.services.chats.RunRequestRepository.list_chat_requests_snapshot",
+                AsyncMock(return_value=([], [fake_answered])),
+            ),
             patch("src.api.services.chats.TodoRepository.list_for_user_chat", AsyncMock(return_value=[])),
             patch("src.api.services.chats.GoalRepository.get_active_for_chat", AsyncMock(return_value=None)),
         ):

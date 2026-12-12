@@ -314,18 +314,24 @@ class MessageRepository:
             return row
 
     @staticmethod
-    async def claim_next_queued_human(chat_id: str) -> Message | None:
+    async def claim_next_queued_human(
+        chat_id: str,
+        *,
+        created_after: datetime | None = None,
+    ) -> Message | None:
         """Atomically claim the oldest pending human-authored queued message
-        (`target_bot_id IS NULL`) for `chat_id`, skipping bot handoffs."""
+        (`target_bot_id IS NULL`) for `chat_id`, skipping bot handoffs (and
+        messages queued before `created_after`, when set)."""
         async with session_scope() as session:
+            stmt = select(Message).where(
+                Message.chat_id == chat_id,
+                Message.queue_status == QUEUE_STATUS_QUEUED,
+                Message.target_bot_id.is_(None),
+            )
+            if created_after is not None:
+                stmt = stmt.where(Message.created_at >= created_after)
             row = await session.scalar(
-                select(Message)
-                .where(
-                    Message.chat_id == chat_id,
-                    Message.queue_status == QUEUE_STATUS_QUEUED,
-                    Message.target_bot_id.is_(None),
-                )
-                .order_by(Message.created_at, Message.id)
+                stmt.order_by(Message.created_at, Message.id)
                 .limit(1)
                 .with_for_update(skip_locked=True)
             )

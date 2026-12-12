@@ -60,11 +60,8 @@ class ChatsService:
             chat_id, user_id
         )
         bookmarks = await BookmarkRepository.created_at_by_message(chat_id, user_id)
-        pending_requests = await RunRequestRepository.list_pending_for_chat(
-            chat_id, user_id
-        )
-        answered_requests = await RunRequestRepository.list_answered_for_chat(
-            chat_id, user_id
+        pending_requests, answered_requests = (
+            await RunRequestRepository.list_chat_requests_snapshot(chat_id, user_id)
         )
         todos = await TodoRepository.list_for_user_chat(chat_id, user_id)
         active_goal_row = await GoalRepository.get_active_for_chat(chat_id, user_id)

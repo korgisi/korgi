@@ -853,6 +853,18 @@ class RunEngine:
         run.steer_event.set()
         self._register(run)
 
+        try:
+            run_rows = await MessageRepository.list_run_rows(waiting.id)
+            resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
+            all_answered = await RunRequestRepository.list_answered(waiting.id)
+            deferred_results = build_deferred_tool_results(all_answered, resolved)
+        except BaseException:
+            self._finish_unstarted(run)
+            await self._recover_unstarted_running(
+                waiting.id, "Run chat-reply resume failed before starting"
+            )
+            raise
+
         run.task = asyncio.create_task(
             self._execute_resumed(
                 run,
@@ -860,6 +872,7 @@ class RunEngine:
                 chat,
                 timezone=job.timezone,
                 limits=job.limits,
+                deferred_tool_results=deferred_results,
                 initial_events=initial_events,
                 client_capabilities=job.client_capabilities,
             ),
@@ -926,11 +939,27 @@ class RunEngine:
                     pending = await RunRequestRepository.list_pending(waiting.id)
                     if not any(req.kind == REQUEST_KIND_QUESTION for req in pending):
                         return None
+                    ui_prompt_times = [
+                        req.created_at
+                        for req in pending
+                        if req.kind == REQUEST_KIND_QUESTION
+                        and isinstance(req.payload, dict)
+                        and req.payload.get("ui")
+                        and getattr(req, "created_at", None) is not None
+                    ]
+                    min_created_at = max(ui_prompt_times) if ui_prompt_times else None
                     gen = self._queue_gen.get(chat_id, 0)
-                    row = await MessageRepository.claim_next_queued_human(chat_id)
+                    row = (
+                        await MessageRepository.claim_next_queued_human(
+                            chat_id, created_after=min_created_at
+                        )
+                        if min_created_at is not None
+                        else await MessageRepository.claim_next_queued_human(chat_id)
+                    )
                     if row is None:
                         if (
-                            self._queue_gen.get(chat_id, 0) == gen
+                            min_created_at is None
+                            and self._queue_gen.get(chat_id, 0) == gen
                             and chat_id not in self._handoff_queued_chats
                         ):
                             self._queued_chats.discard(chat_id)

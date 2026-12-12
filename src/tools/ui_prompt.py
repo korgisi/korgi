@@ -8,6 +8,8 @@ the client has not advertised `openui-v1`.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import Field
 from pydantic_ai import CallDeferred, ModelRetry
 
@@ -15,23 +17,29 @@ from src.core.openui import OpenUIParseError, validate_openui_program
 
 
 def ui_prompt(
-    prompt: str = Field(
-        min_length=1,
-        max_length=500,
-        description=(
-            "Short plain-text title or question summarizing what you need from "
-            "the user (also used as the push notification preview)."
+    prompt: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=500,
+            description=(
+                "Short plain-text title or question summarizing what you need from "
+                "the user (also used as the push notification preview)."
+            ),
         ),
-    ),
-    ui: str = Field(
-        min_length=1,
-        max_length=20_000,
-        description=(
-            "Valid `openui-lang` v1 program rooted at `root = Stack([...])` (no "
-            "markdown fences) containing at least one interactive component "
-            "(`Choice`, `Input`, `DateInput`, `Slider`, or `Button`)."
+    ],
+    ui: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=20_000,
+            description=(
+                "Valid `openui-lang` v1 program rooted at `root = Stack([...])` (no "
+                "markdown fences) containing at least one interactive component "
+                "(`Choice`, `Input`, `DateInput`, `Slider`, or `Button`)."
+            ),
         ),
-    ),
+    ],
 ) -> str:
     """Present a rich interactive `openui-lang` form or decision card and pause until the user submits it.
 

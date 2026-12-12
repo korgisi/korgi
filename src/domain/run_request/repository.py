@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from src.db.engine import session_scope
 from src.db.models import ChatRun, RunRequest
@@ -116,3 +116,39 @@ class RunRequestRepository:
                 .order_by(RunRequest.created_at, RunRequest.id)
             )
             return list(rows)
+
+    @staticmethod
+    async def list_chat_requests_snapshot(
+        chat_id: str, user_id: str
+    ) -> tuple[list[RunRequest], list[RunRequest]]:
+        """Read pending (`waiting_input` run) and answered requests for `chat_id`
+        in a single transaction snapshot so concurrent answers never place the
+        same request in both lists."""
+        async with session_scope() as session:
+            rows = await session.execute(
+                select(RunRequest, ChatRun.status)
+                .join(ChatRun, ChatRun.id == RunRequest.run_id)
+                .where(
+                    ChatRun.chat_id == chat_id,
+                    ChatRun.user_id == user_id,
+                    or_(
+                        and_(
+                            ChatRun.status == RUN_WAITING_INPUT,
+                            RunRequest.status == REQUEST_STATUS_PENDING,
+                        ),
+                        RunRequest.status == REQUEST_STATUS_ANSWERED,
+                    ),
+                )
+                .order_by(RunRequest.created_at, RunRequest.id)
+            )
+            pending: list[RunRequest] = []
+            answered: list[RunRequest] = []
+            for req, run_status in rows.all():
+                if (
+                    req.status == REQUEST_STATUS_PENDING
+                    and run_status == RUN_WAITING_INPUT
+                ):
+                    pending.append(req)
+                elif req.status == REQUEST_STATUS_ANSWERED:
+                    answered.append(req)
+            return pending, answered
