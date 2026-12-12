@@ -147,3 +147,5 @@ class WorkflowDeps:
     """Verified summary passed to `goal_complete`."""
     goal_verifier: Callable[..., Awaitable[Any]] | None = None
     """Optional override for `goal_complete` verification (tests/scenarios)."""
+    client_capabilities: tuple[str, ...] = ()
+    """Normalized `X-Korgi-Capabilities` tokens advertised by the caller."""

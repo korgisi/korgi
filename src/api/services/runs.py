@@ -14,6 +14,7 @@ from src.api.schemas.runs import (
 )
 from src.api.services.goals import GoalsService
 from src.core.messages import AttachmentNotAllowed
+from src.core.openui import parse_client_capabilities
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
 from src.domain.chat.repository import ChatRepository
@@ -66,6 +67,7 @@ class RunsService:
         user_id: str,
         body: SendMessageRequest,
         timezone: str | None,
+        capabilities_header: str | None = None,
     ) -> RunStream:
         """Start a run for the user's message. While another run owns the chat
         the message is queued (`steer` or `queue`) and the active run's stream
@@ -131,6 +133,9 @@ class RunsService:
                     is_incognito=body.is_incognito,
                     limits=goal_limits,
                     mode=body.mode,
+                    client_capabilities=parse_client_capabilities(
+                        capabilities_header
+                    ),
                 )
             )
         except AttachmentNotAllowed as exc:
@@ -312,6 +317,7 @@ class RunsService:
         user_id: str,
         body: RunAnswerRequest,
         timezone: str | None = None,
+        capabilities_header: str | None = None,
     ) -> RunStream:
         """Record an answer for a pending `question` `run_request` and resume the
         run once all pending requests have been answered."""
@@ -321,6 +327,7 @@ class RunsService:
             request_id=body.request_id,
             answer=body.answer,
             timezone=timezone,
+            client_capabilities=parse_client_capabilities(capabilities_header),
         )
         if result.kind == "run_not_found":
             raise ApiError(ApiErrorCode.NOT_FOUND, "Run not found")
@@ -352,10 +359,19 @@ class RunsService:
         return RunStream(self._frames(result.run), run_id=result.run.id)
 
     async def resume(
-        self, run_id: str, user_id: str, timezone: str | None = None
+        self,
+        run_id: str,
+        user_id: str,
+        timezone: str | None = None,
+        capabilities_header: str | None = None,
     ) -> RunStream:
         """Continue an `interrupted` run from its stored steps."""
-        result = await self._engine.resume(run_id, user_id, timezone=timezone)
+        result = await self._engine.resume(
+            run_id,
+            user_id,
+            timezone=timezone,
+            client_capabilities=parse_client_capabilities(capabilities_header),
+        )
         if result.kind == "not_found":
             raise ApiError(ApiErrorCode.NOT_FOUND, "Run not found")
         if result.kind == "busy":

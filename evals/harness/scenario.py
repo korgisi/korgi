@@ -110,6 +110,7 @@ from src.tools.routines import routine
 from src.tools.search_chats import search_chats
 from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
+from src.tools.ui_prompt import ui_prompt
 from src.workflow import prompts
 from src.workflow.agents import _context_instructions, hide_incognito_tools
 from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
@@ -184,6 +185,7 @@ class Scenario:
     goal_verifier_results: list[dict[str, Any]] = field(default_factory=list)
     initial_routines: list[dict[str, Any]] = field(default_factory=list)
     routine_limit: int | None = None
+    client_capabilities: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -319,6 +321,9 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 ),
                 goal_verifier_results=[
                     dict(item) for item in raw.get("goal_verifier_results", [])
+                ],
+                client_capabilities=[
+                    str(item) for item in raw.get("client_capabilities", [])
                 ],
             )
         )
@@ -886,6 +891,7 @@ def _deps(
         goal_objective=scenario.goal_objective,
         goal_active=goal_active,
         goal_verifier=goal_verifier,
+        client_capabilities=tuple(scenario.client_capabilities),
     )
 
 
@@ -1101,12 +1107,14 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             bot_name=scenario.bot_name,
             goal_objective=scenario.goal_objective,
             goal_segment=1 if scenario.goal_objective is not None else None,
+            client_capabilities=scenario.client_capabilities,
         )
         if (
             scenario.persona
             or scenario.memories
             or scenario.bot_name
             or scenario.goal_objective
+            or scenario.client_capabilities
         )
         else ""
     )
@@ -1154,6 +1162,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(calculate, executed, scenario.tool_faults, counts),
             _recording(get_current_datetime, executed, scenario.tool_faults, counts),
             _recording(question, executed, scenario.tool_faults, counts),
+            _recording(ui_prompt, executed, scenario.tool_faults, counts),
             _recording(task, executed, scenario.tool_faults, counts),
             _recording(memory, executed, scenario.tool_faults, counts),
             _recording(search_chats, executed, scenario.tool_faults, counts),

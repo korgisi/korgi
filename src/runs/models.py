@@ -73,6 +73,7 @@ class RunJob(BaseModel):
     # (attachments were already claimed and processed when it was queued).
     from_queue: bool = False
     prompt: str | None = None
+    client_capabilities: tuple[str, ...] = ()
 
 
 class ThreadBusy(Exception):

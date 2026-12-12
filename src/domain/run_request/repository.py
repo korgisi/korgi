@@ -100,3 +100,19 @@ class RunRequestRepository:
                 .order_by(RunRequest.created_at, RunRequest.id)
             )
             return list(rows)
+
+    @staticmethod
+    async def list_answered_for_chat(chat_id: str, user_id: str) -> list[RunRequest]:
+        """Answered requests across stored runs in `chat_id`, ordered chronologically."""
+        async with session_scope() as session:
+            rows = await session.scalars(
+                select(RunRequest)
+                .join(ChatRun, ChatRun.id == RunRequest.run_id)
+                .where(
+                    ChatRun.chat_id == chat_id,
+                    ChatRun.user_id == user_id,
+                    RunRequest.status == REQUEST_STATUS_ANSWERED,
+                )
+                .order_by(RunRequest.created_at, RunRequest.id)
+            )
+            return list(rows)

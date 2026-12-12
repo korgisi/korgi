@@ -12,6 +12,9 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from src.core.openui import supports_openui
+from src.workflow.prompts import OPENUI_V1_INSTRUCTIONS
+
 
 def _format_memories(memories: Sequence[Any] | None) -> str:
     if not memories:
@@ -47,6 +50,7 @@ def build_chat_instructions(
     bot_name: str | None = None,
     goal_objective: str | None = None,
     goal_segment: int | None = None,
+    client_capabilities: Sequence[str] | None = None,
 ) -> str:
     """Build per-run instructions sent alongside message history."""
     date_label = today or datetime.now(UTC).strftime("%-d %B %Y")
@@ -73,11 +77,15 @@ def build_chat_instructions(
             "- If you are genuinely blocked on a user decision or missing information, call `question`.\n"
             "- When every requirement and todo is complete, call `goal_complete(summary)` to verify and finish the goal."
         )
+    openui_section = (
+        OPENUI_V1_INSTRUCTIONS if supports_openui(client_capabilities) else ""
+    )
     return _join_sections(
         ("Bot identity", bot_identity),
         ("Persona", cleaned_persona),
         ("User memory", formatted_memories),
         ("Goal mode", goal_section),
+        ("Client UI capabilities", openui_section),
         ("Today's date", date_label),
         (
             "Response task",

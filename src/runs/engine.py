@@ -289,6 +289,7 @@ class RunEngine:
         *,
         timezone: str | None = None,
         limits: RunLimits | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> ResumeResult:
         """Continue an `interrupted` run from its stored steps."""
         existing = self._by_id.get(run_id)
@@ -374,6 +375,7 @@ class RunEngine:
                 timezone=timezone,
                 limits=limits,
                 deferred_tool_results=deferred_results,
+                client_capabilities=tuple(client_capabilities),
             ),
             name=f"run-resume:{run.id}",
             context=contextvars.copy_context(),
@@ -389,6 +391,7 @@ class RunEngine:
         answer: Any,
         timezone: str | None = None,
         limits: RunLimits | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> AnswerResult:
         """Record an answer for a pending `question` `run_request` and resume
         the run once every pending request of the run has been answered."""
@@ -503,6 +506,7 @@ class RunEngine:
                 timezone=timezone,
                 limits=limits,
                 deferred_tool_results=deferred_results,
+                client_capabilities=tuple(client_capabilities),
             ),
             name=f"run-resume:{run.id}",
             context=contextvars.copy_context(),
@@ -683,6 +687,7 @@ class RunEngine:
                 model_id=job.model_id,
                 timezone=job.timezone,
                 is_incognito=job.is_incognito,
+                client_capabilities=job.client_capabilities,
             )
             try:
                 row, created = await MessageRepository.enqueue(record)
@@ -856,6 +861,7 @@ class RunEngine:
                 timezone=job.timezone,
                 limits=job.limits,
                 initial_events=initial_events,
+                client_capabilities=job.client_capabilities,
             ),
             name=f"run-resume:{run.id}",
             context=contextvars.copy_context(),
@@ -877,6 +883,12 @@ class RunEngine:
         mode: QueueMode = (
             row.queue_mode if row.queue_mode in ("steer", "queue") else "queue"
         )
+        raw_caps = queued_run.get("clientCapabilities")
+        caps = (
+            tuple(str(c) for c in raw_caps if isinstance(c, str) and c)
+            if isinstance(raw_caps, list)
+            else ()
+        )
         return RunJob(
             id=row.id,
             chat_id=row.chat_id,
@@ -890,6 +902,7 @@ class RunEngine:
             mode=mode,
             from_queue=True,
             prompt=prompt,
+            client_capabilities=caps,
         )
 
     async def _advance_chat_queue(
@@ -1050,6 +1063,8 @@ class RunEngine:
             extra_kwargs["bot_id"] = admitted.bot_id
             extra_kwargs["bot_name"] = admitted.bot_name
             extra_kwargs["bot_persona"] = admitted.bot_persona
+        if job.client_capabilities:
+            extra_kwargs["client_capabilities"] = job.client_capabilities
         async for chunk in self._source(
             stream_id=run.id,
             prompt=admitted.prompt,
@@ -1082,6 +1097,7 @@ class RunEngine:
         limits: RunLimits | None,
         initial_events: Sequence[str] = (),
         deferred_tool_results: DeferredToolResults | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> None:
         outcome = RunOutcome("failed", incognito=bool(chat.is_incognito))
         try:
@@ -1094,6 +1110,7 @@ class RunEngine:
                     limits=limits,
                     initial_events=initial_events,
                     deferred_tool_results=deferred_tool_results,
+                    client_capabilities=client_capabilities,
                 )
         except asyncio.CancelledError:
             raise
@@ -1126,6 +1143,7 @@ class RunEngine:
         limits: RunLimits | None,
         initial_events: Sequence[str] = (),
         deferred_tool_results: DeferredToolResults | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> RunOutcome:
         publish_run_status(run.user_id, run.chat_id, run.id, "running")
         goal_id = getattr(chat_run, "goal_id", None)
@@ -1164,6 +1182,8 @@ class RunEngine:
             extra_kwargs["limits"] = limits
         if goal_id is not None:
             extra_kwargs["goal_id"] = goal_id
+        if client_capabilities:
+            extra_kwargs["client_capabilities"] = tuple(client_capabilities)
         async for chunk in self._source(
             stream_id=run.id,
             prompt="",

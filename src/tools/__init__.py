@@ -11,6 +11,7 @@ from src.tools.schedule_follow_up import schedule_follow_up
 from src.tools.search_chats import search_chats
 from src.tools.task import task
 from src.tools.todo import todo_read, todo_write
+from src.tools.ui_prompt import ui_prompt
 
 CHAT_TOOLS = [
     calculate,
@@ -18,6 +19,7 @@ CHAT_TOOLS = [
     generic_http_fetch,
     memory,
     question,
+    ui_prompt,
     routine,
     schedule_follow_up,
     search_chats,

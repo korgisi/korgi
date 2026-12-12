@@ -78,3 +78,5 @@ class RunDeps:
     """Optional override for goal verification (used by tests/scenarios)."""
     on_goal_verified: Callable[[str], None] | None = None
     """Callback invoked by `goal_complete` once todo and verifier gates pass."""
+    client_capabilities: tuple[str, ...] = ()
+    """Normalized `X-Korgi-Capabilities` tokens advertised by the caller."""

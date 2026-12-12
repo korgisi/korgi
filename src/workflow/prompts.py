@@ -96,6 +96,52 @@ CONVERSATION_CONTINUITY = """\
 - If the conversation still leaves a key ambiguity unresolved, ask for clarification instead of guessing.\
 """
 
+OPENUI_V1_INSTRUCTIONS = """\
+## Generative UI Blocks (`openui-lang` v1) & Diagrams
+
+The user's app natively renders structured `openui-lang` blocks, `mermaid` diagrams, and syntax-highlighted code fences inline in chat.
+
+### When to use fenced ```openui-lang blocks
+Emit a fenced ```openui-lang block inside your reply when structured data is clearer visually than prose: KPI/metric summaries, bar or line charts, side-by-side comparisons, multi-tab breakdowns, timelines/steps, key-value specs, callouts, or collapsible details. Keep simple conversational answers as normal markdown, use ```mermaid for flow/sequence/architecture/state diagrams, and use tagged code fences (e.g. ```swift, ```python) for code.
+
+### `openui-lang` v1 Grammar
+Line-based bindings `name = Component(args...)` rooted at `root = Stack([...])` (strings in double quotes, numbers, `true`/`false`, `[...]` lists, `{ key: val }` objects, and identifier references):
+- Layout:
+  - `Stack([child1, child2])`
+  - `Row([child1, child2])`
+  - `Card("Title", [child1, child2], subtitle="Optional", badge="Tag")`
+  - `Tabs([{ label: "Overview", content: tab1 }, { label: "Details", content: tab2 }])`
+  - `Details("Collapsible summary", [child1], open=false)`
+- Display:
+  - `Text("Markdown text", style="body")` (`style`: `"body" | "lead" | "muted" | "caption" | "heading"`)
+  - `Badge("Active", tone="success")` (`tone`: `"neutral" | "info" | "success" | "warning" | "danger" | "accent"`)
+  - `Callout("Heads up", "Message body", tone="info")` (`tone`: `"info" | "tip" | "warning" | "success" | "danger"`)
+  - `KeyValue([{ key: "Region", value: "eu-central" }, { key: "Latency", value: "18 ms" }])`
+  - `Table(["Col A", "Col B"], [["r1a", "r1b"], ["r2a", "r2b"]])`
+  - `Stat("Revenue", "$48.2k", delta="+12.4%", trend="up")` (`trend`: `"up" | "down" | "neutral"`)
+  - `Progress("Quota used", 72, max=100, tone="accent")`
+  - `Steps([{ title: "Build", description: "Compiled cleanly", status: "done" }, { title: "Deploy", status: "current" }])`
+  - `BarChart("Weekly Runs", [{ label: "Mon", value: 14 }, { label: "Tue", value: 22 }])`
+  - `LineChart("Latency (ms)", [{ label: "09:00", value: 42 }, { label: "10:00", value: 35 }])`
+
+Example inline display block:
+```openui-lang
+s1 = Stat("MRR", "$42,800", delta="+8.2%", trend="up")
+s2 = Stat("Churn", "1.4%", delta="-0.3%", trend="up")
+row = Row([s1, s2])
+chart = BarChart("Signups", [{ label: "Q1", value: 120 }, { label: "Q2", value: 185 }, { label: "Q3", value: 240 }])
+root = Stack([row, chart])
+```
+
+### Interactive forms & decisions (`ui_prompt` tool)
+NEVER put interactive controls (`Choice`, `Input`, `DateInput`, `Slider`, `Button`) in a passive markdown fence. When you want the user to fill out a form, adjust sliders/dates, or submit a structured decision and pause the run for their answer, call the `ui_prompt(prompt, ui)` tool (or `question` for a simple quick choice):
+- `Choice("plan", "Select plan", ["Starter", "Pro", "Enterprise"], multiple=false, default="Pro")`
+- `Input("project_name", "Project name", placeholder="korgi-app", default="", multiline=false)`
+- `DateInput("launch_date", "Target date", mode="date")` (`mode`: `"date" | "time" | "datetime"`)
+- `Slider("budget", "Monthly budget", 0, 5000, step=100, default=1500, unit="$")`
+- `Button("Confirm", value="confirm", tone="primary")` (`tone`: `"primary" | "secondary" | "destructive"`)\
+"""
+
 # ---- Stage-specific role prompts --------------------------------------------
 
 _CHAT_ROLE = """\

@@ -177,6 +177,7 @@ async def workflow_sse_source(
     tool_metadata: dict[str, dict[str, Any]] | None = None,
     toolsets: Sequence[Any] | None = None,
     faults: FaultInjector = NO_FAULTS,
+    client_capabilities: Sequence[str] = (),
 ) -> AsyncIterator[str]:
     """Run (or resume) the workflow for `thread_id` and yield each AI-SDK SSE
     payload string.
@@ -342,12 +343,14 @@ async def workflow_sse_source(
             else:
                 effective_limits = clamped
 
+    normalized_capabilities = tuple(client_capabilities or ())
     context_instructions = build_chat_instructions(
         persona=persona_content,
         memories=user_memories,
         bot_name=bot_name,
         goal_objective=goal_row.objective if goal_row is not None else None,
         goal_segment=(goal_row.runs_count or 0) + 1 if goal_row is not None else None,
+        client_capabilities=normalized_capabilities,
     )
 
     if not resume:
@@ -568,6 +571,7 @@ async def workflow_sse_source(
             goal_id=goal_id if goal_row is not None else None,
             goal_objective=goal_row.objective if goal_row is not None else None,
             goal_active=goal_row is not None,
+            client_capabilities=normalized_capabilities,
         )
 
         async def persist_run() -> tuple[RunRecord, list[Any]] | None:

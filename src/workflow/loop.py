@@ -346,6 +346,9 @@ async def run_step_loop(
             goal_objective=getattr(deps, "goal_objective", None),
             goal_verifier=getattr(deps, "goal_verifier", None),
             on_goal_verified=on_goal_verified if getattr(deps, "goal_active", False) else None,
+            client_capabilities=tuple(
+                getattr(deps, "client_capabilities", ()) or ()
+            ),
         ),
         **iter_kwargs,
     ) as agent_run:

@@ -52,6 +52,7 @@ from src.runs.engine import RunEngine
 from src.runs.models import ActiveRun, RunJob, RunOutcome
 from src.tools.calculator import calculate
 from src.tools.question import question
+from src.tools.ui_prompt import ui_prompt
 
 
 def _parse_sse(text: str) -> list[dict | str]:
@@ -799,6 +800,107 @@ class TestHumanInTheLoopQuestionDb(SharedDbTestCase):
 
         self.assertEqual(published, [])
         push_input.assert_not_awaited()
+
+    async def test_ui_prompt_pauses_resumes_and_surfaces_answered_requests_on_chat_detail(
+        self,
+    ) -> None:
+        seen_returns: list[list[tuple[str, object]]] = []
+        dsl = (
+            "root = Stack([env, actions])\n"
+            'env = Choice("env", "Environment", ["Staging", "Production"], multiple=false, default="Staging")\n'
+            "actions = Row([deployBtn])\n"
+            'deployBtn = Button("Deploy", value="deploy_now", tone="primary")'
+        )
+        model = _ScriptedModel(
+            [
+                _ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="ui_prompt",
+                            args={
+                                "prompt": "Choose release target",
+                                "ui": dsl,
+                            },
+                            tool_call_id="tc-ui-1",
+                        )
+                    ]
+                ),
+                _ScriptedTurn(text="Deploying to Production now."),
+            ],
+            on_request=lambda msgs: seen_returns.append(_tool_returns(msgs)),
+        )
+        agent = _hitl_agent(model, extra_tools=[ui_prompt])
+        push_input = AsyncMock(return_value=1)
+
+        with (
+            agent.override(model=model),
+            patch("src.workflow.chat.chat_agent", return_value=agent),
+            patch("src.runs.admission.defer_chat_title", AsyncMock()),
+            patch("src.runs.engine.push_input_needed", push_input),
+            patch("src.runs.engine.push_reply_ready", AsyncMock(return_value=1)),
+        ):
+            first_res = await self.client.post(
+                "/api/v1/chats/c-ui/messages",
+                headers={"X-Korgi-Capabilities": "openui-v1"},
+                json=_msg_body("run-ui-1", "Prepare release"),
+            )
+            await self._wait_settled()
+
+        self.assertEqual(first_res.status_code, 200, first_res.text)
+        first_frames = _parse_sse(first_res.text)
+        q_events = [
+            f["data"]
+            for f in first_frames
+            if isinstance(f, dict) and f.get("type") == "data-question"
+        ]
+        self.assertEqual(len(q_events), 1)
+        request_id = q_events[0]["requestId"]
+        self.assertEqual(q_events[0]["toolName"], "ui_prompt")
+        self.assertEqual(q_events[0]["prompt"], "Choose release target")
+        self.assertEqual(q_events[0]["ui"], dsl)
+
+        push_input.assert_awaited_once_with(
+            user_id="u1",
+            chat_id="c-ui",
+            run_id="run-ui-1",
+            request_id=request_id,
+            body="Choose release target",
+        )
+
+        with (
+            agent.override(model=model),
+            patch("src.workflow.chat.chat_agent", return_value=agent),
+            patch("src.runs.engine.push_input_needed", push_input),
+            patch("src.runs.engine.push_reply_ready", AsyncMock(return_value=1)),
+        ):
+            answer_res = await self.client.post(
+                "/api/v1/runs/run-ui-1/answers",
+                headers={"X-Korgi-Capabilities": "openui-v1"},
+                json={
+                    "requestId": request_id,
+                    "answer": {
+                        "button": "Deploy",
+                        "value": "deploy_now",
+                        "values": {"env": "Production"},
+                        "note": "Zero downtime",
+                    },
+                },
+            )
+            await self._wait_settled()
+
+        self.assertEqual(answer_res.status_code, 200, answer_res.text)
+        self.assertTrue(any("Environment: Production" in str(ret) for turns in seen_returns for _, ret in turns))
+
+        detail = (await self.client.get("/api/v1/chats/c-ui")).json()
+        self.assertEqual(detail["pendingRequests"], [])
+        self.assertEqual(len(detail["answeredRequests"]), 1)
+        answered = detail["answeredRequests"][0]
+        self.assertEqual(answered["id"], request_id)
+        self.assertEqual(answered["status"], REQUEST_STATUS_ANSWERED)
+        self.assertEqual(answered["toolName"], "ui_prompt")
+        self.assertEqual(answered["answer"]["button"], "Deploy")
+        self.assertEqual(answered["answer"]["values"], {"env": "Production"})
+        self.assertIsNotNone(answered["answeredAt"])
 
 
 if __name__ == "__main__":
