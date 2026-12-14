@@ -89,7 +89,11 @@ def _require_non_empty_str(val: Any, what: str) -> str:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    )
 
 
 def _validate_interactive_node(node: OpenUINode) -> bool:
@@ -112,11 +116,15 @@ def _validate_interactive_node(node: OpenUINode) -> bool:
                 if isinstance(lbl, str) and lbl.strip():
                     valid_opts += 1
         if valid_opts == 0:
-            raise OpenUIParseError("Choice `options` must contain at least one labeled option")
+            raise OpenUIParseError(
+                "Choice `options` must contain at least one labeled option"
+            )
         return True
     if comp in ("Input", "DateInput"):
         _require_non_empty_str(_node_arg(node, 0, ("id", "name")), f"{comp} `id`")
-        _require_non_empty_str(_node_arg(node, 1, ("label", "title")), f"{comp} `label`")
+        _require_non_empty_str(
+            _node_arg(node, 1, ("label", "title")), f"{comp} `label`"
+        )
         return True
     if comp == "Slider":
         _require_non_empty_str(_node_arg(node, 0, ("id", "name")), "Slider `id`")
@@ -130,7 +138,9 @@ def _validate_interactive_node(node: OpenUINode) -> bool:
             raise OpenUIParseError("Slider `step` must be a positive finite number")
         return True
     if comp == "Button":
-        _require_non_empty_str(_node_arg(node, 0, ("label", "title", "text")), "Button `label`")
+        _require_non_empty_str(
+            _node_arg(node, 0, ("label", "title", "text")), "Button `label`"
+        )
         submit_v = _node_arg(node, 3, ("submit",))
         if submit_v is not None and not isinstance(submit_v, bool):
             raise OpenUIParseError("Button `submit` must be a boolean")
@@ -157,7 +167,9 @@ def _renderable_child_slots(node: OpenUINode) -> list[Any]:
         slots: list[Any] = []
         for entry in raw_tabs:
             if isinstance(entry, dict):
-                content = entry.get("content") or entry.get("children") or entry.get("view")
+                content = (
+                    entry.get("content") or entry.get("children") or entry.get("view")
+                )
                 if isinstance(content, list):
                     slots.extend(content)
                 elif content is not None:
@@ -190,11 +202,16 @@ def _collect_reachable(
     active_stack: tuple[str, ...],
     completed: set[str],
 ) -> None:
-    """Verify all AST references resolve without cycles, memoizing completed bindings."""
+    """Verify all AST references resolve without cycles or excessive chain depth,
+    memoizing completed bindings."""
     if isinstance(value, OpenUIRef):
         if value.name in active_stack:
             cycle = " -> ".join([*active_stack, value.name])
             raise OpenUIParseError(f"Cyclic reference in `openui-lang`: {cycle}")
+        if len(active_stack) > MAX_OPENUI_NESTING_DEPTH:
+            raise OpenUIParseError(
+                f"Expanded `openui-lang` tree exceeds maximum depth ({MAX_OPENUI_NESTING_DEPTH})"
+            )
         if value.name in completed:
             return
         target = bindings.get(value.name)
@@ -232,7 +249,9 @@ def _summarize_renderable(
     if isinstance(value, str):
         return _SubtreeSummary(frozenset({"Text"}), False, 1, 1)
     if not isinstance(value, OpenUINode):
-        raise OpenUIParseError("Expected component call or reference in container children")
+        raise OpenUIParseError(
+            "Expected component call or reference in container children"
+        )
 
     submittable = _validate_interactive_node(value)
     comps: set[str] = {value.component}
@@ -242,7 +261,9 @@ def _summarize_renderable(
         child_sum = _summarize_renderable(child, bindings, memo)
         comps |= child_sum.components
         submittable = submittable or child_sum.submittable
-        total_nodes = min(MAX_OPENUI_EXPANDED_NODES + 1, total_nodes + child_sum.expanded_nodes)
+        total_nodes = min(
+            MAX_OPENUI_EXPANDED_NODES + 1, total_nodes + child_sum.expanded_nodes
+        )
         max_child_depth = max(max_child_depth, child_sum.max_depth)
     depth = 1 + max_child_depth
     if depth > MAX_OPENUI_NESTING_DEPTH:
@@ -319,14 +340,16 @@ def extract_openui_field_labels(raw_source: str) -> dict[str, str]:
     labels: dict[str, str] = {}
     visited_bindings: set[str] = {program.root_name}
 
-    def visit(val: Any) -> None:
+    def visit(val: Any, depth: int = 0) -> None:
+        if depth > MAX_OPENUI_NESTING_DEPTH:
+            return
         if isinstance(val, OpenUIRef):
             if val.name in visited_bindings:
                 return
             target = program.bindings.get(val.name)
             if target is not None:
                 visited_bindings.add(val.name)
-                visit(target)
+                visit(target, depth)
         elif isinstance(val, OpenUINode):
             if val.component in FIELD_COMPONENTS:
                 raw_id = _node_arg(val, 0, ("id", "name"))
@@ -339,7 +362,7 @@ def extract_openui_field_labels(raw_source: str) -> dict[str, str]:
                     )
                     labels.setdefault(raw_id.strip(), label)
             for child in _renderable_child_slots(val):
-                visit(child)
+                visit(child, depth + 1)
 
     visit(program.bindings[program.root_name])
     return labels

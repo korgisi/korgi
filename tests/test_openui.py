@@ -155,6 +155,14 @@ class TestOpenUICapabilitiesAndParser(unittest.TestCase):
                 require_interactive=True,
             )
 
+        # Deep acyclic reference chains are rejected cleanly before interpreter recursion exhaustion.
+        chain = ['b0 = Text("leaf")']
+        for idx in range(1, 60):
+            chain.append(f"b{idx} = Stack([b{idx - 1}])")
+        chain.append("root = Stack([b59])")
+        with self.assertRaisesRegex(OpenUIParseError, "maximum depth"):
+            parse_openui_program("\n".join(chain))
+
 
 class TestUiPromptToolAndAnswerLifecycle(unittest.TestCase):
     def test_ui_prompt_schema_marks_both_prompt_and_ui_required(self) -> None:
@@ -269,7 +277,10 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
             status="answered",
             tool_call_id="tc-ui-1",
             tool_name="ui_prompt",
-            payload={"prompt": "Choose env", "ui": 'b = Button("Deploy")\nroot = Stack([b])'},
+            payload={
+                "prompt": "Choose env",
+                "ui": 'b = Button("Deploy")\nroot = Stack([b])',
+            },
             answer={
                 "via": "ui",
                 "button": "Deploy",
@@ -282,15 +293,30 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
         )
         service = ChatsService(engine=SimpleNamespace())  # type: ignore[arg-type]
         with (
-            patch("src.api.services.chats.ChatRepository.get_owned", AsyncMock(return_value=fake_chat)),
-            patch("src.api.services.chats.MessageRepository.list_chat_and_queued_rows", AsyncMock(return_value=([], []))),
-            patch("src.api.services.chats.BookmarkRepository.created_at_by_message", AsyncMock(return_value={})),
+            patch(
+                "src.api.services.chats.ChatRepository.get_owned",
+                AsyncMock(return_value=fake_chat),
+            ),
+            patch(
+                "src.api.services.chats.MessageRepository.list_chat_and_queued_rows",
+                AsyncMock(return_value=([], [])),
+            ),
+            patch(
+                "src.api.services.chats.BookmarkRepository.created_at_by_message",
+                AsyncMock(return_value={}),
+            ),
             patch(
                 "src.api.services.chats.RunRequestRepository.list_chat_requests_snapshot",
                 AsyncMock(return_value=([], [fake_answered])),
             ),
-            patch("src.api.services.chats.TodoRepository.list_for_user_chat", AsyncMock(return_value=[])),
-            patch("src.api.services.chats.GoalRepository.get_active_for_chat", AsyncMock(return_value=None)),
+            patch(
+                "src.api.services.chats.TodoRepository.list_for_user_chat",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "src.api.services.chats.GoalRepository.get_active_for_chat",
+                AsyncMock(return_value=None),
+            ),
         ):
             detail = await service.get("c-ui", "u1")
 

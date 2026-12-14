@@ -119,7 +119,11 @@ class ChatRunRepository:
             return await session.scalar(
                 select(ChatRun)
                 .where(ChatRun.goal_id == goal_id, ChatRun.parent_run_id.is_(None))
-                .order_by(ChatRun.started_at.desc(), ChatRun.created_at.desc(), ChatRun.id.desc())
+                .order_by(
+                    ChatRun.started_at.desc(),
+                    ChatRun.created_at.desc(),
+                    ChatRun.id.desc(),
+                )
                 .limit(1)
             )
 
@@ -316,7 +320,9 @@ class ChatRunRepository:
                 )
                 return updated is not None
         except IntegrityError as exc:
-            raise ChatBusyError(f"Another active run owns the chat for {run_id}") from exc
+            raise ChatBusyError(
+                f"Another active run owns the chat for {run_id}"
+            ) from exc
 
     @staticmethod
     async def answer_waiting_questions(
@@ -327,16 +333,20 @@ class ChatRunRepository:
         prompt: str,
         build_tool_return,  # Callable[[Sequence[RunRequest]], MessageRecord | None]
         user_message: MessageRecord,
+        request_ids: Sequence[str] | None = None,
     ) -> tuple[list[RunRequest], bool, bool]:
-        """Atomically mark every pending `question` request on `run_id` as
-        `answered`, append its synthetic tool-return row (if any) and the user
-        reply row, and transition `run_id` from `waiting_input` to `running`
-        when no other pending requests remain — all in ONE transaction.
+        """Atomically mark every eligible pending `question` request on `run_id`
+        (restricted to `request_ids` when provided) as `answered`, append its
+        synthetic tool-return row (if any) and the user reply row, and
+        transition `run_id` from `waiting_input` to `running` when no other
+        pending requests remain — all in ONE transaction.
 
         Returns `(answered_requests, has_remaining_pending, resumed)`.
         Raises `DuplicateMessageIdError` (rolling back the transaction) if
         `user_message.id` already belongs to another chat, user or delivered row.
         """
+        if request_ids is not None and not request_ids:
+            return [], False, False
         now = datetime.now(UTC).replace(tzinfo=None)
         async with session_scope() as session:
             # Lock the parent `chat_run` first so concurrent message replies and
@@ -354,16 +364,18 @@ class ChatRunRepository:
             if chat_run is None:
                 return [], False, False
 
+            req_stmt = select(RunRequest).where(
+                RunRequest.run_id == run_id,
+                RunRequest.kind == REQUEST_KIND_QUESTION,
+                RunRequest.status == REQUEST_STATUS_PENDING,
+            )
+            if request_ids is not None:
+                req_stmt = req_stmt.where(RunRequest.id.in_(tuple(request_ids)))
             questions = list(
                 await session.scalars(
-                    select(RunRequest)
-                    .where(
-                        RunRequest.run_id == run_id,
-                        RunRequest.kind == REQUEST_KIND_QUESTION,
-                        RunRequest.status == REQUEST_STATUS_PENDING,
-                    )
-                    .order_by(RunRequest.created_at, RunRequest.id)
-                    .with_for_update()
+                    req_stmt.order_by(
+                        RunRequest.created_at, RunRequest.id
+                    ).with_for_update()
                 )
             )
             if not questions:
@@ -642,7 +654,9 @@ class ChatRunRepository:
                     trigger=run.trigger,
                     error=run.error,
                     model=run.model,
-                    **ChatRunRepository._usage_columns(run.usage, run.provider_cost_usd),
+                    **ChatRunRepository._usage_columns(
+                        run.usage, run.provider_cost_usd
+                    ),
                     completed_at=completed_at,
                 )
                 .returning(ChatRun.id)
@@ -663,9 +677,7 @@ class ChatRunRepository:
             assistant_message_id = run.assistant_message_id
             if assistant_message_id is not None:
                 for message in run.assistant_messages:
-                    await ChatRunRepository._insert_message(
-                        session, run, message, now
-                    )
+                    await ChatRunRepository._insert_message(session, run, message, now)
                 if run.scheduled_job_ids:
                     await session.execute(
                         update(ScheduledJob)
@@ -867,9 +879,7 @@ class ChatRunRepository:
         await session.execute(
             insert(Message)
             .values(**values)
-            .on_conflict_do_update(
-                index_elements=[Message.id], set_=update_fields
-            )
+            .on_conflict_do_update(index_elements=[Message.id], set_=update_fields)
         )
 
     @staticmethod
@@ -916,8 +926,12 @@ class ChatRunRepository:
                 bot_name,
                 func.count(distinct(ChatRun.id)).label("runs"),
                 ChatRunRepository._sum_int(call.c.value["requests"]).label("requests"),
-                ChatRunRepository._sum_int(call.c.value["tokens"]["input"]).label("input_tokens"),
-                ChatRunRepository._sum_int(call.c.value["tokens"]["output"]).label("output_tokens"),
+                ChatRunRepository._sum_int(call.c.value["tokens"]["input"]).label(
+                    "input_tokens"
+                ),
+                ChatRunRepository._sum_int(call.c.value["tokens"]["output"]).label(
+                    "output_tokens"
+                ),
                 cost_usd,
             )
             .select_from(ChatRun)

@@ -32,9 +32,7 @@ OPENUI_INTERACTIVE_COMPONENTS = frozenset(
     {"Choice", "Input", "DateInput", "Slider", "Button"}
 )
 OPENUI_ALL_COMPONENTS = (
-    OPENUI_LAYOUT_COMPONENTS
-    | OPENUI_DISPLAY_COMPONENTS
-    | OPENUI_INTERACTIVE_COMPONENTS
+    OPENUI_LAYOUT_COMPONENTS | OPENUI_DISPLAY_COMPONENTS | OPENUI_INTERACTIVE_COMPONENTS
 )
 FIELD_COMPONENTS = frozenset({"Choice", "Input", "DateInput", "Slider"})
 
@@ -267,7 +265,11 @@ class OpenUIBindingParser:
                     self.consume(")")
                     break
                 second = self.peek(1)
-                if nxt.kind == "IDENT" and second is not None and second.kind in ("=", ":"):
+                if (
+                    nxt.kind == "IDENT"
+                    and second is not None
+                    and second.kind in ("=", ":")
+                ):
                     key = self.consume("IDENT").value
                     self.consume()
                     kwargs[key] = self.parse_value()
@@ -312,7 +314,9 @@ class OpenUIBindingParser:
             while True:
                 nxt = self.peek()
                 if nxt is None:
-                    raise OpenUIParseError(f"Unclosed `[` starting on line {open_tok.line}")
+                    raise OpenUIParseError(
+                        f"Unclosed `[` starting on line {open_tok.line}"
+                    )
                 if nxt.kind == "]":
                     self.consume("]")
                     break
@@ -324,7 +328,9 @@ class OpenUIBindingParser:
                     continue
                 else:
                     line_num = after.line if after is not None else open_tok.line
-                    raise OpenUIParseError(f"Expected `,` or `]` in array on line {line_num}")
+                    raise OpenUIParseError(
+                        f"Expected `,` or `]` in array on line {line_num}"
+                    )
             return items
         finally:
             self._leave()
@@ -337,7 +343,9 @@ class OpenUIBindingParser:
             while True:
                 nxt = self.peek()
                 if nxt is None:
-                    raise OpenUIParseError(f"Unclosed `{{` starting on line {open_tok.line}")
+                    raise OpenUIParseError(
+                        f"Unclosed `{{` starting on line {open_tok.line}"
+                    )
                 if nxt.kind == "}":
                     self.consume("}")
                     break
@@ -361,7 +369,9 @@ class OpenUIBindingParser:
                     continue
                 else:
                     line_num = after.line if after is not None else open_tok.line
-                    raise OpenUIParseError(f"Expected `,` or `}}` in object on line {line_num}")
+                    raise OpenUIParseError(
+                        f"Expected `,` or `}}` in object on line {line_num}"
+                    )
             return obj
         finally:
             self._leave()
