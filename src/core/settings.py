@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,26 +17,24 @@ from src.core.config import PACKAGE_DIR, build_database_url
 from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
     DEFAULT_CHILD_MAX_STEPS,
-    DEFAULT_CHILD_MAX_TOKENS,
-    DEFAULT_CHILD_MAX_TOOL_FAILURES,
     DEFAULT_CHILD_TIMEOUT_SECONDS,
     DEFAULT_GOAL_MAX_COST_USD,
     DEFAULT_GOAL_MAX_DURATION_SECONDS,
     DEFAULT_GOAL_MAX_STEPS,
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_MAX_TOOL_FAILURES,
     DEFAULT_TIMEOUT_SECONDS,
     GoalLimits,
     RunLimits,
 )
 from src.core.secrets import validate_secret_key
 from src.core.urls import (
+    DEFAULT_MCP_CATALOG_URL,
     DEFAULT_MCP_OAUTH_CLIENT_URI,
     DEFAULT_MCP_OAUTH_LOGO_URI,
     validate_https_metadata_url,
 )
+from src.mcp.catalog import DEFAULT_MCP_CATALOG_TTL_SECONDS
 
 LogLevel = Literal["critical", "error", "warning", "info", "debug"]
 
@@ -70,18 +69,12 @@ class Settings(BaseSettings):
     default_model: str = Field(default=DEFAULT_CHAT_MODEL_ID, min_length=1)
     small_model: str = Field(default=DEFAULT_SMALL_MODEL_ID, min_length=1)
     run_max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
-    run_max_tokens: int = Field(default=DEFAULT_MAX_TOKENS, ge=1)
     run_max_cost_usd: Decimal = Field(default=DEFAULT_MAX_COST_USD, gt=0)
     run_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
-    run_max_tool_failures: int = Field(default=DEFAULT_MAX_TOOL_FAILURES, ge=1)
     child_run_max_steps: int = Field(default=DEFAULT_CHILD_MAX_STEPS, ge=1)
-    child_run_max_tokens: int = Field(default=DEFAULT_CHILD_MAX_TOKENS, ge=1)
     child_run_max_cost_usd: Decimal = Field(default=DEFAULT_CHILD_MAX_COST_USD, gt=0)
     child_run_timeout_seconds: float = Field(
         default=DEFAULT_CHILD_TIMEOUT_SECONDS, gt=0
-    )
-    child_run_max_tool_failures: int = Field(
-        default=DEFAULT_CHILD_MAX_TOOL_FAILURES, ge=1
     )
     goal_max_cost_usd: Decimal = Field(default=DEFAULT_GOAL_MAX_COST_USD, gt=0)
     goal_max_steps: int = Field(default=DEFAULT_GOAL_MAX_STEPS, ge=1)
@@ -97,6 +90,10 @@ class Settings(BaseSettings):
     mcp_oauth_logo_uri: str = Field(default=DEFAULT_MCP_OAUTH_LOGO_URI, min_length=1)
     mcp_oauth_client_uri: str = Field(
         default=DEFAULT_MCP_OAUTH_CLIENT_URI, min_length=1
+    )
+    mcp_catalog_url: str | None = Field(default=DEFAULT_MCP_CATALOG_URL)
+    mcp_catalog_ttl_seconds: int = Field(
+        default=DEFAULT_MCP_CATALOG_TTL_SECONDS, ge=60
     )
 
     @model_validator(mode="before")
@@ -244,6 +241,11 @@ class Settings(BaseSettings):
             parsed = urlparse(cleaned)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError("must be an http:// or https:// URL with a hostname")
+            try:
+                _ = parsed.port
+                httpx.URL(cleaned)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise ValueError("must be a valid http:// or https:// URL") from exc
             if parsed.username is not None or parsed.password is not None:
                 raise ValueError("must not include credentials")
             if parsed.query or parsed.fragment:
@@ -267,6 +269,35 @@ class Settings(BaseSettings):
                 value, field_name=(info.field_name or "URL").upper()
             )
         return value
+
+    @field_validator("mcp_catalog_url", mode="before")
+    @classmethod
+    def _normalize_mcp_catalog_url(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            parsed = urlparse(cleaned)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError("must be an http:// or https:// URL with a hostname")
+            try:
+                _ = parsed.port
+                httpx.URL(cleaned)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise ValueError("must be a valid http:// or https:// URL") from exc
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("must not include credentials")
+            if parsed.fragment:
+                raise ValueError("must not include a fragment")
+            return cleaned
+        return value
+
+    @field_validator("mcp_catalog_ttl_seconds", mode="before")
+    @classmethod
+    def _blank_mcp_catalog_ttl_is_default(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_MCP_CATALOG_TTL_SECONDS
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("push_relay_secret", mode="before")
     @classmethod
@@ -304,15 +335,11 @@ class Settings(BaseSettings):
 
     @field_validator(
         "run_max_steps",
-        "run_max_tokens",
         "run_max_cost_usd",
         "run_timeout_seconds",
-        "run_max_tool_failures",
         "child_run_max_steps",
-        "child_run_max_tokens",
         "child_run_max_cost_usd",
         "child_run_timeout_seconds",
-        "child_run_max_tool_failures",
         "goal_max_cost_usd",
         "goal_max_steps",
         "goal_max_duration_seconds",
@@ -323,15 +350,11 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             defaults = {
                 "run_max_steps": DEFAULT_MAX_STEPS,
-                "run_max_tokens": DEFAULT_MAX_TOKENS,
                 "run_max_cost_usd": DEFAULT_MAX_COST_USD,
                 "run_timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
-                "run_max_tool_failures": DEFAULT_MAX_TOOL_FAILURES,
                 "child_run_max_steps": DEFAULT_CHILD_MAX_STEPS,
-                "child_run_max_tokens": DEFAULT_CHILD_MAX_TOKENS,
                 "child_run_max_cost_usd": DEFAULT_CHILD_MAX_COST_USD,
                 "child_run_timeout_seconds": DEFAULT_CHILD_TIMEOUT_SECONDS,
-                "child_run_max_tool_failures": DEFAULT_CHILD_MAX_TOOL_FAILURES,
                 "goal_max_cost_usd": DEFAULT_GOAL_MAX_COST_USD,
                 "goal_max_steps": DEFAULT_GOAL_MAX_STEPS,
                 "goal_max_duration_seconds": DEFAULT_GOAL_MAX_DURATION_SECONDS,
@@ -343,20 +366,16 @@ class Settings(BaseSettings):
     def run_limits(self) -> RunLimits:
         return RunLimits(
             max_steps=self.run_max_steps,
-            max_tokens=self.run_max_tokens,
             max_cost_usd=self.run_max_cost_usd,
             timeout_seconds=self.run_timeout_seconds,
-            max_tool_failures=self.run_max_tool_failures,
         )
 
     @property
     def child_run_limits(self) -> RunLimits:
         return RunLimits(
             max_steps=self.child_run_max_steps,
-            max_tokens=self.child_run_max_tokens,
             max_cost_usd=self.child_run_max_cost_usd,
             timeout_seconds=self.child_run_timeout_seconds,
-            max_tool_failures=self.child_run_max_tool_failures,
         )
 
     @property

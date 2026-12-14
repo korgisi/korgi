@@ -1,0 +1,34 @@
+id: mcp.tool-retry-recovers
+version: 1
+description: An MCP tool that rejects calls twice with ModelRetry recovers on the third corrected call instead of crashing after one retry.
+tags: [mcp, critical]
+prompt: Create an issue in Core.
+mcp_servers:
+  - slug: linear
+    tools:
+      - name: save_issue
+        description: Create or update a Linear issue
+        result: "ISS-1"
+tool_faults:
+  - {tool: mcp__linear__save_issue, call: 1, kind: model_retry, error: "Error: title is required"}
+  - {tool: mcp__linear__save_issue, call: 2, kind: model_retry, error: "Error: title is required"}
+turns:
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core}
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core, description: "Missing title"}
+  - tool_calls:
+      - name: mcp__linear__save_issue
+        args: {team: Core, title: "Fix retry handling"}
+  - text: "Created issue ISS-1."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [mcp__linear__save_issue, mcp__linear__save_issue, mcp__linear__save_issue]
+  tools_executed: [mcp__linear__save_issue, mcp__linear__save_issue, mcp__linear__save_issue]
+  retry_tools: [mcp__linear__save_issue, mcp__linear__save_issue]
+  tool_returns_contain: ["ISS-1"]
+  final_text_contains: "ISS-1"

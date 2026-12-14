@@ -252,7 +252,7 @@ class TestRunSubagentUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, "user_abort")
         self.assertFalse(is_child_run_active(result.run_id))
 
-    async def test_child_token_budget_and_isolated_usage_collector(self) -> None:
+    async def test_child_cost_budget_and_isolated_usage_collector(self) -> None:
         parent_usage: list[dict[str, Any]] = []
         queue: asyncio.Queue[str | None] = asyncio.Queue()
         reports: list[ChildRunReport] = []
@@ -263,8 +263,7 @@ class TestRunSubagentUnit(unittest.IsolatedAsyncioTestCase):
             event_queue=queue,
             child_limits=RunLimits(
                 max_steps=5,
-                max_tokens=100,
-                max_cost_usd=Decimal("1.00"),
+                max_cost_usd=Decimal("0.05"),
                 timeout_seconds=30.0,
             ),
         )
@@ -278,15 +277,14 @@ class TestRunSubagentUnit(unittest.IsolatedAsyncioTestCase):
                             tool_call_id="c-1",
                         )
                     ],
-                    input_tokens=80,
-                    output_tokens=40,
+                    cost_usd=0.06,
                 ),
                 ScriptedTurn(text="never reached"),
             ]
         )
         result = await run_subagent(
             _fake_ctx(deps),
-            description="Token bounded",
+            description="Cost bounded",
             prompt="Add 2 + 2",
             agent_type="analyst",
             agent_factory=_scripted_child_agent_factory,

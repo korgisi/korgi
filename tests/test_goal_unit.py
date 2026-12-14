@@ -111,7 +111,6 @@ class TestGoalProgressHelpers(unittest.TestCase):
     def test_compute_segment_limits_clamps_to_remaining_budget(self) -> None:
         base = RunLimits(
             max_steps=25,
-            max_tokens=100_000,
             max_cost_usd=Decimal("2.00"),
             timeout_seconds=300.0,
         )

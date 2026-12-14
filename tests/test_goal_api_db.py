@@ -20,9 +20,11 @@ from storage_fakes import S3_SETTINGS
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
 from src.core.realtime import UserEventHub
+from src.core.run_limits import RunLimits
 from src.core.settings import Settings
 from src.db.models import Bot, Chat, Goal, Message
 from src.runs.engine import RunEngine
+from src.workflow.runner import workflow_sse_source
 
 V1 = "/api/v1"
 
@@ -66,34 +68,135 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         resp = await self.client.get(f"{V1}/settings")
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()
+        self.assertEqual(
+            set(data.keys()),
+            {
+                "goalMaxCostUsd",
+                "goalMaxSteps",
+                "goalMaxDurationSeconds",
+                "runMaxSteps",
+                "runMaxCostUsd",
+            },
+        )
         self.assertEqual(data["goalMaxCostUsd"], 5.0)
         self.assertEqual(data["goalMaxSteps"], 200)
         self.assertEqual(data["goalMaxDurationSeconds"], 3600)
         self.assertEqual(data["runMaxSteps"], 25)
+        self.assertEqual(data["runMaxCostUsd"], 2.0)
 
         patched = await self.client.patch(
             f"{V1}/settings",
-            json={"goalMaxCostUsd": 12.5, "goalMaxSteps": 400},
+            json={
+                "goalMaxCostUsd": 12.5,
+                "goalMaxSteps": 400,
+                "runMaxSteps": 40,
+                "runMaxCostUsd": 4.5,
+            },
         )
         self.assertEqual(patched.status_code, 200, patched.text)
         body = patched.json()
         self.assertEqual(body["goalMaxCostUsd"], 12.5)
         self.assertEqual(body["goalMaxSteps"], 400)
         self.assertEqual(body["goalMaxDurationSeconds"], 3600)
+        self.assertEqual(body["runMaxSteps"], 40)
+        self.assertEqual(body["runMaxCostUsd"], 4.5)
 
-        # Reset one field back to server default via null
+        # Reset individual fields back to server defaults via null
         reset = await self.client.patch(
             f"{V1}/settings",
-            json={"goalMaxSteps": None},
+            json={"goalMaxSteps": None, "runMaxCostUsd": None},
         )
         self.assertEqual(reset.status_code, 200, reset.text)
         self.assertEqual(reset.json()["goalMaxSteps"], 200)
         self.assertEqual(reset.json()["goalMaxCostUsd"], 12.5)
+        self.assertEqual(reset.json()["runMaxCostUsd"], 2.0)
+        self.assertEqual(reset.json()["runMaxSteps"], 40)
 
-        # Invalid cap rejected with 400 validation_error
-        bad = await self.client.patch(f"{V1}/settings", json={"goalMaxSteps": 0})
-        self.assertEqual(bad.status_code, 400)
-        self.assertEqual(bad.json()["error"]["code"], "validation_error")
+        # Invalid caps rejected with 400 validation_error
+        for bad_payload in (
+            {"goalMaxSteps": 0},
+            {"goalMaxCostUsd": "0.000000001"},
+            {"runMaxSteps": 0},
+            {"runMaxCostUsd": 0},
+            {"runMaxCostUsd": "0.000000001"},
+        ):
+            bad = await self.client.patch(f"{V1}/settings", json=bad_payload)
+            self.assertEqual(bad.status_code, 400, bad_payload)
+            self.assertEqual(bad.json()["error"]["code"], "validation_error")
+
+    async def test_run_resolves_user_run_limits_at_start_for_that_run_only(
+        self,
+    ) -> None:
+        await self.client.patch(
+            f"{V1}/settings",
+            json={
+                "runMaxSteps": 12,
+                "runMaxCostUsd": 1.5,
+            },
+        )
+
+        captured_limits: list[RunLimits | None] = []
+
+        async def fake_turn(deps):
+            captured_limits.append(deps.limits)
+            return {"finish_reason": "stop", "stop_reason": "end_turn"}
+
+        with (
+            patch("src.workflow.runner.run_chat_turn", side_effect=fake_turn),
+            patch("src.workflow.runner.get_mcp_pool", return_value=None),
+        ):
+            events1 = [
+                item
+                async for item in workflow_sse_source(
+                    stream_id="m-limits-1",
+                    prompt="Hello",
+                    thread_id="c1",
+                    user_id="u1",
+                    user_message_parts=[{"type": "text", "text": "Hello"}],
+                )
+            ]
+            self.assertTrue(events1)
+
+            # Updating settings after run 1 does not alter run 1's resolved limits,
+            # and resetting restores server defaults for run 2.
+            await self.client.patch(
+                f"{V1}/settings",
+                json={
+                    "runMaxSteps": None,
+                    "runMaxCostUsd": None,
+                },
+            )
+            events2 = [
+                item
+                async for item in workflow_sse_source(
+                    stream_id="m-limits-2",
+                    prompt="Hello again",
+                    thread_id="c1",
+                    user_id="u1",
+                    user_message_parts=[{"type": "text", "text": "Hello again"}],
+                )
+            ]
+            self.assertTrue(events2)
+
+        self.assertEqual(len(captured_limits), 2)
+        first = captured_limits[0]
+        second = captured_limits[1]
+        self.assertEqual(
+            first,
+            RunLimits(
+                max_steps=12,
+                max_cost_usd=Decimal("1.50000000"),
+                timeout_seconds=300.0,
+            ),
+        )
+        self.assertEqual(
+            second,
+            RunLimits(
+                max_steps=25,
+                max_cost_usd=Decimal("2.00"),
+                timeout_seconds=300.0,
+            ),
+        )
 
     async def test_create_goal_uses_settings_caps_and_surfaces_on_chat(self) -> None:
         await self.client.patch(

@@ -24,21 +24,21 @@ SettingsServiceDep = Annotated[
 @router.get(
     "/settings",
     operation_id="getSettings",
-    summary="Read default goal caps and server run limits",
+    summary="Read default goal caps and per-turn run limits",
     responses=UNAUTHORIZED,
 )
 async def get_settings(
     user: CurrentUserDep, service: SettingsServiceDep
 ) -> UserSettingsResponse:
-    """Returns effective default goal caps (user overrides falling back to
-    server env defaults) alongside the server's per-turn run limits."""
+    """Returns effective default goal caps and per-turn run limits (user
+    overrides falling back to server env defaults)."""
     return await service.get(user.id)
 
 
 @router.patch(
     "/settings",
     operation_id="updateSettings",
-    summary="Update default goal caps",
+    summary="Update default goal caps and per-turn run limits",
     responses={
         **UNAUTHORIZED,
         400: {"model": ErrorResponse, "description": "`validation_error`"},
@@ -49,6 +49,7 @@ async def update_settings(
     user: CurrentUserDep,
     service: SettingsServiceDep,
 ) -> UserSettingsResponse:
-    """Updates user-editable default goal caps applied to subsequent goals.
-    Omitted fields remain unchanged; `null` resets a field to the server default."""
+    """Updates user-editable default goal caps and per-turn run limits applied
+    to subsequent runs/goals. Omitted fields remain unchanged; `null` resets a
+    field to the server default."""
     return await service.update(user.id, body)

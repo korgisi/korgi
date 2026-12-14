@@ -575,7 +575,6 @@ class Cli(unittest.IsolatedAsyncioTestCase):
 
     def test_the_live_limits_are_bounded(self) -> None:
         self.assertLessEqual(LIVE_LIMITS.max_steps, 8)
-        self.assertIsNotNone(LIVE_LIMITS.max_tokens)
         self.assertIsNotNone(LIVE_LIMITS.max_cost_usd)
 
 

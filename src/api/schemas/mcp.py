@@ -172,3 +172,70 @@ class McpOAuthStartResponse(ApiModel):
     expires_at: UtcDateTime = Field(
         description="UTC timestamp when this pending OAuth authorization state expires."
     )
+
+
+class McpCatalogHeaderTemplate(ApiModel):
+    name: str
+    description: str | None = None
+    placeholder: str | None = None
+    required: bool = False
+    secret: bool = False
+
+
+class McpCatalogUrlVariable(ApiModel):
+    description: str | None = None
+    default: str | None = None
+    choices: list[str] = Field(default_factory=list)
+    required: bool = True
+
+
+class McpCatalogCategory(ApiModel):
+    id: str
+    label: str
+
+
+class McpCatalogServer(ApiModel):
+    id: str
+    name: str
+    description: str = ""
+    publisher: str = "Community"
+    verified: bool = False
+    featured: bool = False
+    category: str = "other"
+    icon_url: str | None = None
+    website_url: str | None = None
+    repository_url: str | None = None
+    stars: int | None = None
+    transport: McpTransport = "streamable_http"
+    url: str
+    url_variables: dict[str, McpCatalogUrlVariable] = Field(default_factory=dict)
+    auth_type: McpAuthType = "none"
+    headers: list[McpCatalogHeaderTemplate] = Field(default_factory=list)
+    source: str = "registry"
+
+
+class McpCatalogResponse(ApiModel):
+    schema_version: int = 1
+    generated_at: UtcDateTime | None = None
+    enabled: bool = True
+    stale: bool = False
+    categories: list[McpCatalogCategory] = Field(default_factory=list)
+    servers: list[McpCatalogServer] = Field(default_factory=list)
+
+
+class ProbeMcpServerRequest(ApiModel):
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, value: str) -> str:
+        return validate_remote_url(value)
+
+
+class McpProbeResponse(ApiModel):
+    reachable: bool
+    detected_auth_type: McpAuthType | None = None
+    oauth_supported: bool = False
+    supports_dcr: bool | None = None
+    status_code: int | None = None
+    error: str | None = None

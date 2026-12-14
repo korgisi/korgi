@@ -20,10 +20,8 @@ DEFAULT_REPETITIONS = 3
 
 LIVE_LIMITS = RunLimits(
     max_steps=8,
-    max_tokens=25_000,
     max_cost_usd=Decimal("0.05"),
     timeout_seconds=90.0,
-    max_tool_failures=3,
 )
 
 DEFAULT_BUDGET_TOKENS = 500_000

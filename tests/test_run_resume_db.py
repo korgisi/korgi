@@ -437,7 +437,6 @@ class TestRunResumeAndLimitsDb(SharedDbTestCase):
                 chat_model="fake-model",
                 limits=RunLimits(
                     max_steps=1,
-                    max_tokens=100_000,
                     max_cost_usd=Decimal("10"),
                     timeout_seconds=60.0,
                 ),

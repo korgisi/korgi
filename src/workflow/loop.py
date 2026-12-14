@@ -66,7 +66,6 @@ from src.workflow.events import (
 from src.workflow.payloads import (
     build_step_call_usage,
     build_usage_delta_record,
-    total_tokens,
     usage_totals,
 )
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
@@ -87,10 +86,7 @@ from src.workflow.step_decision import (
     classify_usage_limit_error,
     decide_next_step,
 )
-from src.workflow.tool_guards import (
-    consecutive_failed_tool_steps,
-    repeats_identical_tool_call,
-)
+from src.workflow.tool_guards import repeats_identical_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -189,11 +185,14 @@ async def run_step_loop(
             output=collect_response_text(completed_steps),
         )
 
+    initial_history: list[ModelMessage] = list(
+        getattr(deps, "message_history", None) or []
+    )
+
     # Check limits before opening an agent run (e.g. a resumed run that already
-    # exhausted its step/token/cost budget).
+    # exhausted its step or cost budget).
     initial_stop = check_pre_step_limits(
         steps=steps,
-        total_tokens=total_tokens(deps.usage_collector),
         cost_usd=run_cost_usd(deps.usage_collector),
         elapsed_seconds=elapsed(),
         limits=limits,
@@ -255,9 +254,6 @@ async def run_step_loop(
         )
         return result.summary_message
 
-    initial_history: list[ModelMessage] = list(
-        getattr(deps, "message_history", None) or []
-    )
     if initial_history and deps.deferred_tool_results is None:
         prompt_tokens = 0 if deps.resuming else estimate_message_tokens(prompt_request)
         initial_tokens = estimate_messages_tokens(initial_history) + prompt_tokens
@@ -302,7 +298,6 @@ async def run_step_loop(
         ),
         "usage_limits": UsageLimits(
             request_limit=limits.max_steps,
-            total_tokens_limit=limits.max_tokens,
         ),
     }
     if usage_model_name:
@@ -345,10 +340,10 @@ async def run_step_loop(
             goal_id=getattr(deps, "goal_id", None),
             goal_objective=getattr(deps, "goal_objective", None),
             goal_verifier=getattr(deps, "goal_verifier", None),
-            on_goal_verified=on_goal_verified if getattr(deps, "goal_active", False) else None,
-            client_capabilities=tuple(
-                getattr(deps, "client_capabilities", ()) or ()
-            ),
+            on_goal_verified=on_goal_verified
+            if getattr(deps, "goal_active", False)
+            else None,
+            client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
         ),
         **iter_kwargs,
     ) as agent_run:
@@ -364,7 +359,6 @@ async def run_step_loop(
             if Agent.is_model_request_node(node):
                 pre_stop = check_pre_step_limits(
                     steps=steps,
-                    total_tokens=total_tokens(deps.usage_collector),
                     cost_usd=run_cost_usd(deps.usage_collector),
                     elapsed_seconds=elapsed(),
                     limits=limits,
@@ -416,11 +410,7 @@ async def run_step_loop(
                     )
                     if delta_record is not None:
                         deps.usage_collector.append(delta_record)
-                    limit_stop = classify_usage_limit_error(
-                        exc,
-                        total_tokens=total_tokens(deps.usage_collector),
-                        limits=limits,
-                    )
+                    limit_stop = classify_usage_limit_error(exc)
                     return await stop_with_notice(
                         limit_stop.stop_reason,
                         limit_stop.notice,
@@ -461,7 +451,6 @@ async def run_step_loop(
                                 not deps.abort_event.is_set()
                                 and check_pre_step_limits(
                                     steps=steps,
-                                    total_tokens=total_tokens(deps.usage_collector),
                                     cost_usd=run_cost_usd(deps.usage_collector),
                                     elapsed_seconds=elapsed(),
                                     limits=limits,
@@ -495,7 +484,6 @@ async def run_step_loop(
                             decision = decide_next_step(
                                 StepState(
                                     steps=steps,
-                                    total_tokens=total_tokens(deps.usage_collector),
                                     cost_usd=run_cost_usd(deps.usage_collector),
                                     elapsed_seconds=elapsed(),
                                     has_tool_calls=False,
@@ -529,7 +517,6 @@ async def run_step_loop(
                             decision = decide_next_step(
                                 StepState(
                                     steps=steps,
-                                    total_tokens=total_tokens(deps.usage_collector),
                                     cost_usd=run_cost_usd(deps.usage_collector),
                                     elapsed_seconds=elapsed(),
                                     has_tool_calls=True,
@@ -546,7 +533,6 @@ async def run_step_loop(
 
                     consecutive_goal_nudges = 0
                     hard_stop = check_tool_execution_limits(
-                        total_tokens=total_tokens(deps.usage_collector),
                         cost_usd=run_cost_usd(deps.usage_collector),
                         elapsed_seconds=elapsed(),
                         limits=limits,
@@ -626,7 +612,6 @@ async def run_step_loop(
                         decision = decide_next_step(
                             StepState(
                                 steps=steps,
-                                total_tokens=total_tokens(deps.usage_collector),
                                 cost_usd=run_cost_usd(deps.usage_collector),
                                 elapsed_seconds=elapsed(),
                                 has_tool_calls=True,
@@ -698,15 +683,11 @@ async def run_step_loop(
                     decision = decide_next_step(
                         StepState(
                             steps=steps,
-                            total_tokens=total_tokens(deps.usage_collector),
                             cost_usd=run_cost_usd(deps.usage_collector),
                             elapsed_seconds=elapsed(),
                             has_tool_calls=True,
                             aborted=deps.abort_event.is_set(),
                             needs_compaction=needs_compaction,
-                            consecutive_tool_failures=consecutive_failed_tool_steps(
-                                completed_steps
-                            ),
                         ),
                         limits,
                     )

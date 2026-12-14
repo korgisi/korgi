@@ -445,7 +445,6 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
             prune_protect_tokens=prune_protect_tokens,
             limits=RunLimits(
                 max_steps=20,
-                max_tokens=500_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=60.0,
             ),

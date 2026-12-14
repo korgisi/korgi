@@ -68,7 +68,7 @@ from typing import Any
 from unittest.mock import patch
 
 import yaml
-from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -94,6 +94,8 @@ from src.domain.chat_run.models import (
     STOP_END_TURN,
     STOP_USER_ABORT,
     TRIGGER_BOT_CONSULT,
+    TRIGGER_SCHEDULED,
+    TRIGGER_USER,
 )
 from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
 from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
@@ -114,7 +116,7 @@ from src.tools.ui_prompt import ui_prompt
 from src.workflow import prompts
 from src.workflow.agents import _context_instructions, hide_incognito_tools
 from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
-from src.workflow.context import build_chat_instructions
+from src.workflow.context import build_chat_instructions, build_scheduled_trigger_prompt
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.history import prepare_chat_history
 from src.workflow.loop import run_step_loop
@@ -136,7 +138,6 @@ SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 DEFAULT_LIMITS: dict[str, Any] = {
     "max_steps": 10,
-    "max_tokens": 100_000,
     "max_cost_usd": "10",
     "timeout_seconds": 60.0,
 }
@@ -186,6 +187,7 @@ class Scenario:
     initial_routines: list[dict[str, Any]] = field(default_factory=list)
     routine_limit: int | None = None
     client_capabilities: list[str] = field(default_factory=list)
+    scheduled_trigger: dict[str, Any] | None = None
 
     @property
     def label(self) -> str:
@@ -225,6 +227,7 @@ class ScenarioRun:
     child_questions_count: int = 0
     memories: list[str] = field(default_factory=list)
     instructions_seen: list[str] = field(default_factory=list)
+    last_user_prompts_seen: list[str] = field(default_factory=list)
     final_todos: list[dict[str, Any]] = field(default_factory=list)
     todo_events: list[dict[str, Any]] = field(default_factory=list)
     bot_call_events: list[dict[str, Any]] = field(default_factory=list)
@@ -293,6 +296,11 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 routine_limit=(
                     int(raw["routine_limit"])
                     if raw.get("routine_limit") is not None
+                    else None
+                ),
+                scheduled_trigger=(
+                    dict(raw["scheduled_trigger"])
+                    if raw.get("scheduled_trigger") is not None
                     else None
                 ),
                 todo_store_faults=[
@@ -412,7 +420,6 @@ def _interrupted_return_entries(
 def _limits(raw: dict[str, Any]) -> RunLimits:
     return RunLimits(
         max_steps=int(raw["max_steps"]),
-        max_tokens=int(raw["max_tokens"]),
         max_cost_usd=Decimal(str(raw["max_cost_usd"])),
         timeout_seconds=float(raw["timeout_seconds"]),
     )
@@ -796,7 +803,10 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
         self.counts[name] = self.counts.get(name, 0) + 1
         for fault in self.faults:
             if fault["tool"] == name and int(fault["call"]) == self.counts[name]:
-                raise RuntimeError(str(fault["error"]))
+                message = str(fault["error"])
+                if fault.get("kind") == "model_retry":
+                    raise ModelRetry(message)
+                raise RuntimeError(message)
         prefix = f"mcp__{self.slug}__"
         raw_name = name.removeprefix(prefix)
         for spec in self.tools_spec:
@@ -833,6 +843,25 @@ def _build_mcp_toolsets(
     return toolsets
 
 
+def _effective_prompt_and_trigger(scenario: Scenario) -> tuple[str, str]:
+    if scenario.scheduled_trigger is None:
+        return scenario.prompt, TRIGGER_USER
+    raw_kind = str(scenario.scheduled_trigger.get("kind") or "routine")
+    if raw_kind == "routine":
+        kind = "routine"
+    elif raw_kind == "follow_up":
+        kind = "follow_up"
+    else:
+        raise ValueError(f"{scenario.label}: invalid scheduled_trigger kind {raw_kind!r}")
+    title = str(scenario.scheduled_trigger.get("title") or "")
+    return (
+        build_scheduled_trigger_prompt(
+            kind, title=title, instruction=scenario.prompt
+        ),
+        TRIGGER_SCHEDULED,
+    )
+
+
 def _deps(
     scenario: Scenario,
     run: ScenarioRun,
@@ -859,13 +888,14 @@ def _deps(
         else None
     )
     goal_active = scenario.goal_objective is not None
+    effective_prompt, _ = _effective_prompt_and_trigger(scenario)
     return WorkflowDeps(
         event_queue=queue,
         abort_event=asyncio.Event(),
         thread_id="scenario-thread",
         resource_id="scenario-user",
         run_id=run.run_id,
-        prompt=scenario.prompt,
+        prompt=effective_prompt,
         context_instructions=context_instructions,
         final_text_collector=final_text,
         tool_calls_collector=tool_calls,
@@ -1100,6 +1130,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     scoped_memories = [
         row for row in memory_store.rows if row.bot_id == scenario.bot_id
     ]
+    _, effective_trigger = _effective_prompt_and_trigger(scenario)
     context_instructions = (
         build_chat_instructions(
             persona=scenario.persona,
@@ -1108,6 +1139,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             goal_objective=scenario.goal_objective,
             goal_segment=1 if scenario.goal_objective is not None else None,
             client_capabilities=scenario.client_capabilities,
+            trigger=effective_trigger,
         )
         if (
             scenario.persona
@@ -1115,6 +1147,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             or scenario.bot_name
             or scenario.goal_objective
             or scenario.client_capabilities
+            or scenario.scheduled_trigger is not None
         )
         else ""
     )
@@ -1186,6 +1219,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     seen_tool_return_entries: list[dict[str, str]] = []
     seen_tool_return_ids: set[str] = set()
     seen_instructions: list[str] = []
+    seen_last_user_prompts: list[str] = []
     current: dict[str, WorkflowDeps] = {}
     snapshot: dict[str, list[ModelMessage]] = {"stored": []}
 
@@ -1206,6 +1240,23 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 if call_id not in seen_interrupted_ids:
                     seen_interrupted_ids.add(call_id)
                     seen_interrupted.append(tool_name)
+            last_user_prompt = ""
+            for message in reversed(messages):
+                if not isinstance(message, ModelRequest):
+                    continue
+                user_texts = [
+                    part.content
+                    if isinstance(part.content, str)
+                    else "\n".join(
+                        item for item in part.content if isinstance(item, str)
+                    )
+                    for part in message.parts
+                    if isinstance(part, UserPromptPart)
+                ]
+                if user_texts:
+                    last_user_prompt = "\n".join(user_texts)
+                    break
+            seen_last_user_prompts.append(last_user_prompt)
             for message in messages:
                 if not isinstance(message, ModelRequest):
                     continue
@@ -1498,6 +1549,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         row.content for row in memory_store.rows if row.bot_id == scenario.bot_id
     ]
     run.instructions_seen = list(seen_instructions)
+    run.last_user_prompts_seen = list(seen_last_user_prompts)
 
     run.model_calls = calls["total"]
     run.tools_executed = executed
@@ -1667,6 +1719,26 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
                     if str(needle) in instructions:
                         failures.append(
                             f"instructions_exclude (request {req_idx}): did not expect {needle!r} in {instructions!r}"
+                        )
+    if "last_user_prompt_contains" in expect:
+        if not run.last_user_prompts_seen:
+            failures.append("last_user_prompt_contains: no model requests were observed")
+        else:
+            for req_idx, user_prompt in enumerate(run.last_user_prompts_seen, start=1):
+                for needle in expect["last_user_prompt_contains"]:
+                    if str(needle) not in user_prompt:
+                        failures.append(
+                            f"last_user_prompt_contains (request {req_idx}): expected {needle!r} in {user_prompt!r}"
+                        )
+    if "last_user_prompt_excludes" in expect:
+        if not run.last_user_prompts_seen:
+            failures.append("last_user_prompt_excludes: no model requests were observed")
+        else:
+            for req_idx, user_prompt in enumerate(run.last_user_prompts_seen, start=1):
+                for needle in expect["last_user_prompt_excludes"]:
+                    if str(needle) in user_prompt:
+                        failures.append(
+                            f"last_user_prompt_excludes (request {req_idx}): did not expect {needle!r} in {user_prompt!r}"
                         )
     if "final_todos" in expect:
         actual_todos = [

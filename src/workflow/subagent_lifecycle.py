@@ -28,7 +28,6 @@ from src.workflow.step_decision import (
     DOOM_LOOP_NOTICE,
     MAX_COST_NOTICE,
     MAX_STEPS_NOTICE,
-    MAX_TOKENS_NOTICE,
     TIMEOUT_NOTICE,
     TOOL_FAILURES_NOTICE,
     PendingToolRequest,
@@ -40,7 +39,6 @@ logger = logging.getLogger(__name__)
 _LIMIT_NOTICES = frozenset(
     {
         MAX_STEPS_NOTICE,
-        MAX_TOKENS_NOTICE,
         MAX_COST_NOTICE,
         TIMEOUT_NOTICE,
         DOOM_LOOP_NOTICE,

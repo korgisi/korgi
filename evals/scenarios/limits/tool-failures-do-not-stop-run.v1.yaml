@@ -1,0 +1,37 @@
+id: limits.tool-failures-do-not-stop-run
+version: 1
+description: Consecutive failed tool steps do not stop the run as long as other bounds hold; the model recovers and answers.
+tags: [limits]
+prompt: Run calculations and check the time, recovering from any transient tool errors.
+limits:
+  max_steps: 10
+tool_faults:
+  - {tool: calculate, call: 1, error: "transient error 1"}
+  - {tool: get_current_datetime, call: 1, error: "clock error 1"}
+  - {tool: calculate, call: 2, error: "transient error 2"}
+  - {tool: get_current_datetime, call: 2, error: "clock error 2"}
+turns:
+  - tool_calls:
+      - name: calculate
+        args: {expression: "1 + 1"}
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "2 + 2"}
+  - tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - tool_calls:
+      - name: calculate
+        args: {expression: "4 + 4"}
+  - text: "Recovered after errors; 4 + 4 = 8."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 6
+  tool_calls: [calculate, get_current_datetime, calculate, get_current_datetime, calculate]
+  tools_executed: [calculate, get_current_datetime, calculate, get_current_datetime, calculate]
+  retry_tools: [calculate, get_current_datetime, calculate, get_current_datetime]
+  final_text_contains: "8"

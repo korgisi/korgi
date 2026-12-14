@@ -46,9 +46,7 @@ from src.workflow.step_decision import (
     DOOM_LOOP_NOTICE,
     MAX_COST_NOTICE,
     MAX_STEPS_NOTICE,
-    MAX_TOKENS_NOTICE,
     TIMEOUT_NOTICE,
-    TOOL_FAILURES_NOTICE,
     CompactContext,
     ContinueStep,
     PendingToolRequest,
@@ -62,7 +60,6 @@ from src.workflow.tool_errors import ToolErrorRepair
 from evals.harness.scripted import ScriptedModel as _ScriptedModel
 from evals.harness.scripted import ScriptedTurn as _ScriptedTurn
 from src.workflow.tool_guards import (
-    consecutive_failed_tool_steps,
     repeats_identical_tool_call,
     tool_call_signature,
 )
@@ -72,7 +69,6 @@ class TestStepDecision(unittest.TestCase):
     def setUp(self) -> None:
         self.limits = RunLimits(
             max_steps=5,
-            max_tokens=1_000,
             max_cost_usd=Decimal("0.50"),
             timeout_seconds=60.0,
         )
@@ -80,7 +76,6 @@ class TestStepDecision(unittest.TestCase):
     def _state(self, **overrides: Any) -> StepState:
         base: dict[str, Any] = dict(
             steps=1,
-            total_tokens=100,
             cost_usd=Decimal("0.01"),
             elapsed_seconds=1.0,
             has_tool_calls=True,
@@ -129,10 +124,6 @@ class TestStepDecision(unittest.TestCase):
             StopRun(STOP_MAX_STEPS, MAX_STEPS_NOTICE),
         )
         self.assertEqual(
-            decide_next_step(self._state(total_tokens=1_000), self.limits),
-            StopRun(STOP_BUDGET, MAX_TOKENS_NOTICE),
-        )
-        self.assertEqual(
             decide_next_step(self._state(cost_usd=Decimal("0.50")), self.limits),
             StopRun(STOP_BUDGET, MAX_COST_NOTICE),
         )
@@ -145,27 +136,9 @@ class TestStepDecision(unittest.TestCase):
             StopRun(STOP_DOOM_LOOP, DOOM_LOOP_NOTICE),
         )
 
-    def test_stops_with_error_after_consecutive_tool_failures(self) -> None:
-        limits = RunLimits(
-            max_steps=5,
-            max_tokens=1_000,
-            max_cost_usd=Decimal("0.50"),
-            timeout_seconds=60.0,
-            max_tool_failures=3,
-        )
-        self.assertEqual(
-            decide_next_step(self._state(consecutive_tool_failures=3), limits),
-            StopRun(STOP_ERROR, TOOL_FAILURES_NOTICE),
-        )
-        self.assertEqual(
-            decide_next_step(self._state(consecutive_tool_failures=2), limits),
-            ContinueStep(),
-        )
-
     def test_check_tool_execution_limits_doom_loop_and_abort_precedence(self) -> None:
         self.assertEqual(
             check_tool_execution_limits(
-                total_tokens=0,
                 cost_usd=Decimal("0"),
                 elapsed_seconds=0.0,
                 limits=self.limits,
@@ -175,7 +148,6 @@ class TestStepDecision(unittest.TestCase):
         )
         self.assertEqual(
             check_tool_execution_limits(
-                total_tokens=0,
                 cost_usd=Decimal("0"),
                 elapsed_seconds=0.0,
                 limits=self.limits,
@@ -221,37 +193,6 @@ class TestToolGuards(unittest.TestCase):
                 [response("x"), response("x"), response("x"), response("y")]
             )
         )
-
-    def test_consecutive_failed_tool_steps(self) -> None:
-        def failed() -> ModelRequest:
-            return ModelRequest(
-                parts=[
-                    RetryPromptPart(content="bad", tool_name="ping", tool_call_id="c")
-                ]
-            )
-
-        def ok() -> ModelRequest:
-            return ModelRequest(
-                parts=[ToolReturnPart(tool_name="ping", content="ok", tool_call_id="c")]
-            )
-
-        prompt = ModelRequest(parts=[UserPromptPart(content="hi")])
-        output_retry = ModelRequest(parts=[RetryPromptPart(content="schema")])
-        mixed = ModelRequest(
-            parts=[
-                ToolReturnPart(tool_name="ping", content="ok", tool_call_id="a"),
-                RetryPromptPart(content="bad", tool_name="ping", tool_call_id="b"),
-            ]
-        )
-        self.assertEqual(consecutive_failed_tool_steps([prompt, failed(), failed()]), 2)
-        self.assertEqual(
-            consecutive_failed_tool_steps([prompt, failed(), ok(), failed()]), 1
-        )
-        self.assertEqual(consecutive_failed_tool_steps([prompt, failed(), mixed]), 0)
-        self.assertEqual(
-            consecutive_failed_tool_steps([prompt, failed(), output_retry, prompt]), 1
-        )
-
 
 
 class TestPlanResume(unittest.TestCase):
@@ -462,7 +403,6 @@ class TestStepLoopWithFakeModel(unittest.IsolatedAsyncioTestCase):
         deps = self._make_deps(
             limits=RunLimits(
                 max_steps=2,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=60.0,
             )
@@ -478,37 +418,6 @@ class TestStepLoopWithFakeModel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("maximum number of steps", "".join(deps.final_text_collector))
         self.assertIsInstance(result.messages[-1], ModelResponse)
         self.assertIn("maximum number of steps", result.messages[-1].parts[0].content)
-
-    async def test_max_tokens_limit_stops_with_budget_reason_and_notice(self) -> None:
-        tool_seen: list[str] = []
-        model = _ScriptedModel(
-            [
-                _ScriptedTurn(
-                    tool_calls=[
-                        ToolCallPart(tool_name="ping", args={"label": "1"}, tool_call_id="tc-1")
-                    ],
-                    input_tokens=60,
-                    output_tokens=40,
-                ),
-                _ScriptedTurn(text="Should not run"),
-            ]
-        )
-        deps = self._make_deps(
-            limits=RunLimits(
-                max_steps=10,
-                max_tokens=100,
-                max_cost_usd=Decimal("10"),
-                timeout_seconds=60.0,
-            )
-        )
-        agent = self._make_agent(model, tool_seen)
-
-        result = await self._run_loop(deps, agent, model)
-
-        self.assertEqual(result.status, RUN_COMPLETED)
-        self.assertEqual(result.stop_reason, STOP_BUDGET)
-        self.assertEqual(model.calls, 1)
-        self.assertIn("token limit", "".join(deps.final_text_collector))
 
     async def test_max_cost_limit_stops_with_budget_reason_and_skips_extra_tools(self) -> None:
         tool_seen: list[str] = []
@@ -526,7 +435,6 @@ class TestStepLoopWithFakeModel(unittest.IsolatedAsyncioTestCase):
         deps = self._make_deps(
             limits=RunLimits(
                 max_steps=10,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("0.20"),
                 timeout_seconds=60.0,
             )
@@ -550,7 +458,6 @@ class TestStepLoopWithFakeModel(unittest.IsolatedAsyncioTestCase):
         deps = self._make_deps(
             limits=RunLimits(
                 max_steps=10,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=0.05,
             )
@@ -578,7 +485,6 @@ class TestStepLoopWithFakeModel(unittest.IsolatedAsyncioTestCase):
         deps = self._make_deps(
             limits=RunLimits(
                 max_steps=10,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=0.05,
             )
@@ -612,7 +518,6 @@ class TestToolErrorRepairWithFakeModel(unittest.IsolatedAsyncioTestCase):
     def _limits(self, **overrides: Any) -> RunLimits:
         base: dict[str, Any] = dict(
             max_steps=10,
-            max_tokens=100_000,
             max_cost_usd=Decimal("10"),
             timeout_seconds=60.0,
         )
@@ -718,43 +623,6 @@ class TestToolErrorRepairWithFakeModel(unittest.IsolatedAsyncioTestCase):
         self.assertIn("'ping'", message)
         self.assertIn("'boom'", message)
 
-    async def test_consecutive_tool_failures_stop_with_error(self) -> None:
-        seen: list[str] = []
-        model = _ScriptedModel(
-            [
-                _ScriptedTurn(tool_calls=[self._call("boom", {"label": "1"}, "tc-1")]),
-                _ScriptedTurn(tool_calls=[self._call("boom", {"label": "2"}, "tc-2")]),
-                _ScriptedTurn(tool_calls=[self._call("boom", {"label": "3"}, "tc-3")]),
-                _ScriptedTurn(text="Never reached"),
-            ]
-        )
-        deps = self._make_deps(limits=self._limits(max_tool_failures=3))
-        result = await self._run_loop(deps, self._make_agent(model, seen), model)
-
-        self.assertEqual(result.status, RUN_COMPLETED)
-        self.assertEqual(result.stop_reason, STOP_ERROR)
-        self.assertEqual(model.calls, 3)
-        self.assertIn("kept failing", "".join(deps.final_text_collector))
-        last = result.messages[-1]
-        assert isinstance(last, ModelResponse)
-        self.assertIn(TOOL_FAILURES_NOTICE, last.parts[0].content)
-
-    async def test_successful_tool_resets_failure_streak(self) -> None:
-        seen: list[str] = []
-        model = _ScriptedModel(
-            [
-                _ScriptedTurn(tool_calls=[self._call("boom", {"label": "1"}, "tc-1")]),
-                _ScriptedTurn(tool_calls=[self._call("ping", {"label": "ok"}, "tc-2")]),
-                _ScriptedTurn(tool_calls=[self._call("boom", {"label": "2"}, "tc-3")]),
-                _ScriptedTurn(text="done"),
-            ]
-        )
-        deps = self._make_deps(limits=self._limits(max_tool_failures=2))
-        result = await self._run_loop(deps, self._make_agent(model, seen), model)
-
-        self.assertEqual(result.stop_reason, STOP_END_TURN)
-        self.assertEqual(model.calls, 4)
-
     async def test_exhausted_pydantic_retries_stop_with_error_instead_of_crashing(
         self,
     ) -> None:
@@ -766,7 +634,7 @@ class TestToolErrorRepairWithFakeModel(unittest.IsolatedAsyncioTestCase):
                 _ScriptedTurn(text="Never reached"),
             ]
         )
-        deps = self._make_deps(limits=self._limits(max_tool_failures=10))
+        deps = self._make_deps(limits=self._limits())
         with self.assertLogs("src.workflow.loop", level="WARNING") as logs:
             result = await self._run_loop(
                 deps, self._make_agent(model, seen, retries=1), model
@@ -920,7 +788,6 @@ class TestSteeringInStepLoop(unittest.IsolatedAsyncioTestCase):
             run_id="run-1",
             limits=RunLimits(
                 max_steps=10,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=60.0,
             ),
@@ -988,7 +855,6 @@ class TestSteeringInStepLoop(unittest.IsolatedAsyncioTestCase):
             run_id="run-1",
             limits=RunLimits(
                 max_steps=5,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=60.0,
             ),
@@ -1039,7 +905,6 @@ class TestSteeringInStepLoop(unittest.IsolatedAsyncioTestCase):
             run_id="run-1",
             limits=RunLimits(
                 max_steps=1,
-                max_tokens=100_000,
                 max_cost_usd=Decimal("10"),
                 timeout_seconds=60.0,
             ),

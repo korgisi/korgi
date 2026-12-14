@@ -27,6 +27,7 @@ from src.domain.routine.schedule import compute_next_run_at
 from src.domain.user.repository import UserRepository
 from src.runs.engine import RunEngine
 from src.runs.models import ActiveRun, RunJob, ThreadBusy, UserMessage
+from src.workflow.context import build_scheduled_trigger_prompt
 from src.workflow.push_notifications import notification_body, push_notification
 from src.workflow.scheduled_run import serialize_notification
 
@@ -50,6 +51,13 @@ def routine_trigger_message_id(occurrence_id: str) -> str:
 
 def routine_assistant_message_id(occurrence_id: str) -> str:
     return f"{ROUTINE_ASSISTANT_PREFIX}:{occurrence_id}"
+
+
+def routine_trigger_prompt(routine: DueRoutine) -> str:
+    """Prompt sent to the model when a routine fires on schedule."""
+    return build_scheduled_trigger_prompt(
+        "routine", title=routine.title, instruction=routine.instruction
+    )
 
 
 def routine_trigger_parts(
@@ -143,7 +151,7 @@ async def run_routine_occurrence(
                     {
                         "id": run_id,
                         "role": "user",
-                        "parts": [{"type": "text", "text": routine.instruction}],
+                        "parts": [{"type": "text", "text": routine_trigger_prompt(routine)}],
                     }
                 ],
                 user_message=UserMessage(

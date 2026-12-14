@@ -23,7 +23,7 @@ from src.core.realtime import (
     publish_goal_updated,
     publish_notification_created,
 )
-from src.core.run_limits import RunLimits
+from src.core.run_limits import RunLimits, default_run_limits
 from src.db.models import Goal
 from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import (
@@ -296,7 +296,9 @@ async def run_goal_segment(
     if goal is None or goal.status != GOAL_ACTIVE:
         return {"status": goal.status if goal is not None else "missing"}
 
-    segment_limits = compute_segment_limits(goal, limits)
+    base_limits = limits or default_run_limits()
+
+    segment_limits = compute_segment_limits(goal, base_limits)
     if segment_limits is None:
         paused = await GoalRepository.mark_paused(
             goal.id, reason=GOAL_PAUSE_BUDGET

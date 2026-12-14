@@ -173,6 +173,12 @@ def to_chat_messages(
         else:
             groups[-1].append(row)
 
+    assistant_run_ids = {
+        group[0].run_id
+        for group in groups
+        if group[0].role == "assistant" and group[0].run_id is not None
+    }
+
     messages: list[UiChatMessage] = []
     for group in groups:
         first = group[0]
@@ -197,6 +203,25 @@ def to_chat_messages(
                 bookmarked_at=(bookmarks or {}).get(first.id),
             )
         )
+        if (
+            first.role == "user"
+            and first.run is not None
+            and first.run.status == "failed"
+            and first.run_id is not None
+            and first.run_id not in assistant_run_ids
+        ):
+            messages.append(
+                UiChatMessage(
+                    id=f"failed:{first.run_id}",
+                    role="assistant",
+                    parts=[],
+                    metadata=run_message_metadata(first.run),
+                    run_id=first.run_id,
+                    is_forked=first.is_forked,
+                    created_at=first.run.completed_at or first.created_at,
+                    bookmarked_at=None,
+                )
+            )
     return messages
 
 
