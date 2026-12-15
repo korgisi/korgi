@@ -46,6 +46,7 @@ delivered to the model), `tool_returns_contain` (substrings that must appear in
 (list of `{tool, call?, contains}` scoped to a specific tool or 1-based call of
 that tool), `pending_request_kinds`, `pending_request_tools`, `resumed`,
 `answer_outcome` (`resumed` or `invalid_answer`), `answer_error_contains`,
+`request_part_sequence` (per-request wire-role order seen by the model),
 `final_todos` (list of `{content, status, priority}`), `todo_events_count`.
 """
 
@@ -231,6 +232,7 @@ class ScenarioRun:
     memories: list[str] = field(default_factory=list)
     instructions_seen: list[str] = field(default_factory=list)
     last_user_prompts_seen: list[str] = field(default_factory=list)
+    request_part_sequence: list[list[str]] = field(default_factory=list)
     final_todos: list[dict[str, Any]] = field(default_factory=list)
     todo_events: list[dict[str, Any]] = field(default_factory=list)
     bot_call_events: list[dict[str, Any]] = field(default_factory=list)
@@ -1260,6 +1262,22 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     last_user_prompt = "\n".join(user_texts)
                     break
             seen_last_user_prompts.append(last_user_prompt)
+            part_seq: list[str] = []
+            for message in messages:
+                if isinstance(message, ModelRequest):
+                    for part in message.parts:
+                        if isinstance(part, UserPromptPart):
+                            part_seq.append("user")
+                        elif isinstance(part, ToolReturnPart):
+                            part_seq.append("tool")
+                        elif isinstance(part, RetryPromptPart):
+                            part_seq.append("retry")
+                elif isinstance(message, ModelResponse):
+                    has_calls = any(isinstance(p, ToolCallPart) for p in message.parts)
+                    part_seq.append(
+                        "assistant-tool-calls" if has_calls else "assistant-text"
+                    )
+            run.request_part_sequence.append(part_seq)
             for message in messages:
                 if not isinstance(message, ModelRequest):
                     continue
@@ -1470,6 +1488,27 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 for req, raw_answer in zip(
                     result.pending_requests, scenario.answers, strict=False
                 ):
+                    if isinstance(raw_answer, dict) and raw_answer.get("via") == "message":
+                        msg_text = str(raw_answer.get("text") or "").strip()
+                        if not msg_text:
+                            invalid_error = "Answer text must be a non-empty string"
+                            break
+                        stored.append(
+                            ModelRequest(
+                                parts=[
+                                    ToolReturnPart(
+                                        tool_name=req.tool_name,
+                                        content=f"The user replied instead: {msg_text}",
+                                        tool_call_id=req.tool_call_id,
+                                    )
+                                ]
+                            )
+                        )
+                        stored.append(
+                            ModelRequest(parts=[UserPromptPart(content=msg_text)])
+                        )
+                        snapshot["stored"] = list(stored)
+                        continue
                     try:
                         normalized = normalize_question_answer(req.payload, raw_answer)
                     except ValueError as exc:
@@ -1662,6 +1701,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("persisted_kinds", run.persisted_kinds)
     compare("resumed", run.resumed)
     compare("answer_outcome", run.answer_outcome)
+    compare("request_part_sequence", run.request_part_sequence)
     compare("interrupted_status", run.interrupted_status)
     compare("interrupted_stop_reason", run.interrupted_stop_reason)
     compare("interrupted_tool_returns", run.interrupted_tool_returns)

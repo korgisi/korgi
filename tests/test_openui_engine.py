@@ -311,7 +311,7 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(engine.active_for_chat("c1"))
         recover_mock.assert_awaited_once()
 
-    async def test_mixed_wait_drain_continues_after_partial_answered_outcome(
+    async def test_mixed_wait_drain_stops_after_partial_answer_preserving_form(
         self,
     ) -> None:
         engine = RunEngine()
@@ -358,10 +358,9 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
             user_id="u1",
             queue_status="starting",
             queue_mode="queue",
-            content={"parts": [{"type": "text", "text": "Go with Pro"}]},
+            content={"parts": [{"type": "text", "text": "Unrelated follow-up"}]},
             created_at=reply_time,
         )
-
         answered_q = SimpleNamespace(
             **{
                 **req_q.__dict__,
@@ -369,32 +368,17 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
                 "answer": {"via": "message", "text": "Yes continue"},
             }
         )
-        answered_ui = SimpleNamespace(
-            **{
-                **req_ui.__dict__,
-                "status": "answered",
-                "answer": {"via": "message", "text": "Go with Pro"},
-            }
-        )
         fake_chat = SimpleNamespace(id="c1", user_id="u1", is_incognito=False)
-        stored_q_row = _stored_tool_return("question", "Yes continue", "tc-q-1")
-        stored_ui_row = _stored_tool_return("ui_prompt", "Go with Pro", "tc-ui-1")
         exec_mock = AsyncMock()
         claim_mock = AsyncMock(side_effect=[row_before_form, row_after_form])
         pending_state = [req_q, req_ui]
-        answered_state: list[Any] = []
 
         async def _fake_answer(
             *_args: Any, **kwargs: Any
         ) -> tuple[list[Any], bool, bool]:
-            req_ids = kwargs["request_ids"]
-            if req_ids == ["req-q-1"]:
-                pending_state[:] = [req_ui]
-                answered_state.append(answered_q)
-                return ([answered_q], True, False)
-            pending_state[:] = []
-            answered_state.append(answered_ui)
-            return ([answered_ui], False, True)
+            self.assertEqual(kwargs["request_ids"], ["req-q-1"])
+            pending_state[:] = [req_ui]
+            return ([answered_q], True, False)
 
         answer_mock = AsyncMock(side_effect=_fake_answer)
 
@@ -420,34 +404,18 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
                 "src.runs.engine.ChatRunRepository.answer_waiting_questions",
                 answer_mock,
             ),
-            patch(
-                "src.runs.engine.MessageRepository.list_run_rows",
-                AsyncMock(return_value=[stored_q_row, stored_ui_row]),
-            ),
-            patch(
-                "src.runs.engine.RunRequestRepository.list_answered",
-                AsyncMock(side_effect=lambda _run_id: list(answered_state)),
-            ),
             patch.object(engine, "_execute_resumed", exec_mock),
         ):
             resumed = await engine._advance_chat_queue("c1")
-            if resumed and resumed.task:
-                await resumed.task
 
-        self.assertIsNotNone(resumed)
-        exec_mock.assert_awaited_once()
-        engine._unregister(resumed)  # type: ignore[arg-type]
-        self.assertEqual(claim_mock.await_count, 2)
+        # Single drain pass answers ONLY the ordinary question and stops without
+        # claiming a second queued message to close the remaining ui_prompt form.
+        self.assertIsNone(resumed)
+        exec_mock.assert_not_awaited()
+        self.assertEqual(claim_mock.await_count, 1)
         self.assertEqual(claim_mock.await_args_list[0].kwargs, {})
-        self.assertEqual(
-            claim_mock.await_args_list[1].kwargs, {"created_after": form_time}
-        )
-        self.assertEqual(
-            answer_mock.await_args_list[0].kwargs["request_ids"], ["req-q-1"]
-        )
-        self.assertEqual(
-            answer_mock.await_args_list[1].kwargs["request_ids"], ["req-ui-1"]
-        )
+        self.assertEqual(answer_mock.await_count, 1)
+        self.assertEqual(pending_state, [req_ui])
 
     async def test_fresh_chat_send_in_mixed_wait_leaves_untargeted_form_pending(
         self,

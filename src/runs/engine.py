@@ -1055,10 +1055,11 @@ class RunEngine:
                         # our claim was restored to `queued`; recheck current state.
                         continue
                     if result.kind == "answered" and result.run is None:
-                        # A partial answer satisfied only part of the waiting batch;
-                        # recheck remaining pending requests and continue draining
-                        # any eligible queued replies.
-                        continue
+                        # Answering all ordinary questions in a mixed wait leaves
+                        # only untargeted interactive forms (or permissions)
+                        # pending; stop draining so a second queued message
+                        # cannot auto-close the remaining form.
+                        return None
                     return result.run
 
                 if check_non_terminal and await ChatRunRepository.has_non_terminal_run(

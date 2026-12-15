@@ -369,6 +369,187 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
             {"via": "ui", "values": {"env": "Prod"}},
         )
 
+    async def test_mixed_wait_partial_text_reply_and_form_resume_preserves_provider_tool_return_order(
+        self,
+    ) -> None:
+        import asyncio
+        from typing import Any
+
+        from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
+        from pydantic_ai.messages import (
+            ModelRequest,
+            ToolCallPart,
+            ToolReturnPart,
+            UserPromptPart,
+        )
+        from pydantic_ai.models import ModelRequestParameters
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        from evals.harness.scripted import ScriptedModel, ScriptedTurn
+        from src.tools.question import question
+        from src.tools.ui_prompt import ui_prompt
+        from src.workflow.history import prepare_chat_history
+        from src.workflow.loop import run_step_loop
+        from src.workflow.state import WorkflowDeps
+
+        observed_provider_requests: list[list[Any]] = []
+        ui_dsl = (
+            'env = Choice("env", "Environment", ["Staging", "Production"])\n'
+            'submit = Button("Deploy", value="deploy_now")\n'
+            "root = Stack([env, submit])"
+        )
+
+        # Pass 1: model emits both `question` and `ui_prompt`, pausing in `waiting_input`.
+        pass1_model = ScriptedModel(
+            [
+                ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="question",
+                            args={
+                                "questions": [
+                                    {
+                                        "question": "Keep logs for 30 days?",
+                                        "header": "Logs",
+                                        "options": [{"label": "Yes"}, {"label": "No"}],
+                                    }
+                                ]
+                            },
+                            tool_call_id="tc-q-1",
+                        ),
+                        ToolCallPart(
+                            tool_name="ui_prompt",
+                            args={"prompt": "Select environment", "ui": ui_dsl},
+                            tool_call_id="tc-ui-1",
+                        ),
+                    ]
+                )
+            ]
+        )
+        agent1: Agent[Any, str | DeferredToolRequests] = Agent(
+            pass1_model,
+            output_type=[str, DeferredToolRequests],
+            tools=[question, ui_prompt],
+        )
+        persisted_rows: list[Any] = []
+
+        async def _persist(msgs: list[Any]) -> None:
+            persisted_rows[:] = list(msgs)
+
+        deps1 = WorkflowDeps(
+            event_queue=asyncio.Queue(),
+            abort_event=asyncio.Event(),
+            thread_id="c-order",
+            resource_id="u1",
+            run_id="r-order",
+            prompt="Deploy my app",
+            context_instructions="",
+            final_text_collector=[],
+            persist_steps=_persist,
+            client_capabilities=("openui-v1",),
+        )
+        res1 = await run_step_loop(
+            deps1,
+            agent_factory=lambda: agent1,
+            prompt="Deploy my app",
+            usage_agent_name="chat",
+            usage_model_name="",
+        )
+        self.assertEqual(res1.status, "waiting_input")
+        self.assertEqual(len(res1.pending_requests), 2)
+
+        # Partial chat reply answers ONLY `question` (`tc-q-1`), storing its tool
+        # return AND the user's message row before `tc-ui-1` is answered.
+        persisted_rows.append(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="question",
+                        content="The user replied instead: Yes, keep logs",
+                        tool_call_id="tc-q-1",
+                    )
+                ]
+            )
+        )
+        persisted_rows.append(
+            ModelRequest(parts=[UserPromptPart(content="Yes, keep logs")])
+        )
+
+        # Pass 2: user submits the `ui_prompt` form; verify the actual message list
+        # handed to the model AND its OpenAI/OpenRouter wire mapping.
+        pass2_model = ScriptedModel(
+            [ScriptedTurn(text="Deploying to Production with 30-day logs.")],
+            on_request=lambda msgs: observed_provider_requests.append(list(msgs)),
+        )
+        agent2: Agent[Any, str | DeferredToolRequests] = Agent(
+            pass2_model,
+            output_type=[str, DeferredToolRequests],
+            tools=[question, ui_prompt],
+        )
+        ui_req = next(r for r in res1.pending_requests if r.tool_name == "ui_prompt")
+        ui_norm = normalize_question_answer(
+            ui_req.payload,
+            {"button": "Deploy", "values": {"env": "Production"}},
+        )
+        ui_tool_text = format_question_tool_result(ui_req.payload, ui_norm)
+
+        async def _persist_resumed(msgs: list[Any]) -> None:
+            persisted_rows[:] = list(msgs)
+
+        deps2 = WorkflowDeps(
+            event_queue=asyncio.Queue(),
+            abort_event=asyncio.Event(),
+            thread_id="c-order",
+            resource_id="u1",
+            run_id="r-order",
+            prompt="Deploy my app",
+            context_instructions="",
+            final_text_collector=[],
+            message_history=list(persisted_rows),
+            existing_steps=list(persisted_rows[1:]),
+            resuming=True,
+            deferred_tool_results=DeferredToolResults(calls={"tc-ui-1": ui_tool_text}),
+            persist_steps=_persist_resumed,
+            client_capabilities=("openui-v1",),
+        )
+        res2 = await run_step_loop(
+            deps2,
+            agent_factory=lambda: agent2,
+            prompt="Deploy my app",
+            usage_agent_name="chat",
+            usage_model_name="",
+        )
+        self.assertEqual(res2.status, "completed")
+        self.assertEqual(len(observed_provider_requests), 1)
+
+        openai_model = OpenAIChatModel(
+            "gpt-4o", provider=OpenAIProvider(api_key="test-key")
+        )
+        live_wire = await openai_model._map_messages(
+            observed_provider_requests[0], ModelRequestParameters()
+        )
+        self.assertEqual(
+            [m.get("role") for m in live_wire],
+            ["user", "assistant", "tool", "tool", "user"],
+        )
+        self.assertEqual(
+            [m.get("tool_call_id") for m in live_wire if m.get("role") == "tool"],
+            ["tc-q-1", "tc-ui-1"],
+        )
+        self.assertEqual(live_wire[-1].get("content"), "Yes, keep logs")
+
+        # Subsequent turn reload via `prepare_chat_history` also keeps all tool
+        # returns ahead of the user message with no synthetic orphan or duplicate.
+        reloaded = prepare_chat_history(persisted_rows)
+        reloaded_wire = await openai_model._map_messages(
+            reloaded, ModelRequestParameters()
+        )
+        self.assertEqual(
+            [m.get("role") for m in reloaded_wire],
+            ["user", "assistant", "tool", "tool", "user", "assistant"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

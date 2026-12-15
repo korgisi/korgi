@@ -88,6 +88,7 @@ from src.workflow.payloads import extract_generated_files
 from src.workflow.history import (
     dump_model_message,
     load_model_message,
+    order_tool_returns_before_user_prompts,
     prepare_chat_history,
     rows_to_model_messages,
     user_parts_from_content,
@@ -757,6 +758,10 @@ async def workflow_sse_source(
                                             }
                                         )
                                     )
+                        if deferred_tool_results is None and resumed_messages:
+                            resumed_messages = order_tool_returns_before_user_prompts(
+                                resumed_messages
+                            )
                         deps.message_history = [*message_history, *resumed_messages]
                         deps.existing_steps = list(completed_steps)
 

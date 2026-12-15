@@ -1,0 +1,50 @@
+id: openui.ui-prompt-mixed-chat-reply-then-form
+version: 1
+description: When a mixed wait pauses on both an ordinary question and a ui_prompt form, a partial free-text chat reply answers only the ordinary question (storing its tool return and user message) and a subsequent form submission places every tool return ahead of the user message in the resumed model request.
+tags: [openui, human-in-the-loop]
+client_capabilities: [openui-v1]
+prompt: Set up my deployment and confirm log retention.
+turns:
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: Keep debug logs for 30 days?
+              header: Logs
+              options:
+                - label: "Yes"
+                - label: "No"
+      - name: ui_prompt
+        args:
+          prompt: Configure deployment target
+          ui: |
+            env = Choice("env", "Environment", ["Staging", "Production"], multiple=false, default="Staging")
+            submit = Button("Deploy", value="deploy_now", tone="primary")
+            root = Stack([env, submit])
+  - text: "Deploying to Production with 30-day debug log retention enabled."
+answers:
+  - via: message
+    text: "Yes, keep debug logs"
+  - button: Deploy
+    value: deploy_now
+    values:
+      env: Production
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [question, ui_prompt]
+  tools_executed_counts: {question: 1, ui_prompt: 1}
+  pending_request_kinds: [question, question]
+  pending_request_tools: [question, ui_prompt]
+  request_part_sequence:
+    - [user]
+    - [user, assistant-tool-calls, tool, tool, user]
+  tool_returns_contain:
+    - "The user replied instead: Yes, keep debug logs"
+    - "Action: Deploy"
+    - "Environment (env): Production"
+  final_text_contains: "Deploying to Production"
