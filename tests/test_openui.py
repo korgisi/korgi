@@ -124,13 +124,14 @@ class TestOpenUICapabilitiesAndParser(unittest.TestCase):
     def test_memoizes_shared_dag_references_and_enforces_expansion_and_signature_bounds(
         self,
     ) -> None:
-        # 30-level diamond DAG has >1B leaves if expanded naively, but only 32 bindings.
+        # 30-level diamond DAG has >1B leaves if expanded naively, but only 33 bindings.
         # Memoized traversal rejects it immediately on expanded-node budget and extracts
         # field labels in linear O(V + E) time without hanging.
-        lines = ['n0 = Input("x", "Label X")']
+        lines = ['n0 = Badge("Shared")']
         for idx in range(1, 31):
             lines.append(f"n{idx} = Stack([n{idx - 1}, n{idx - 1}])")
-        lines.append("root = Stack([n30])")
+        lines.append('x = Input("x", "Label X")')
+        lines.append("root = Stack([x, n30])")
         diamond = "\n".join(lines)
 
         with self.assertRaisesRegex(OpenUIParseError, "maximum node count"):
@@ -329,6 +330,44 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
         self.assertEqual(item["answer"]["button"], "Deploy")
         self.assertEqual(item["answer"]["values"], {"env": "Production"})
         self.assertIsNotNone(item["answeredAt"])
+
+    def test_rejects_duplicate_normalized_field_ids_and_form_only_answers_for_ordinary_questions(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(
+            OpenUIParseError, "Duplicate interactive field id 'env'"
+        ):
+            validate_openui_program(
+                'a = Choice("env", "First Env", ["A", "B"])\n'
+                'b = Input(" env ", "Second Env")\n'
+                "root = Stack([a, b])",
+                require_interactive=True,
+            )
+
+        with self.assertRaisesRegex(
+            OpenUIParseError, "Duplicate interactive field id 'x'"
+        ):
+            validate_openui_program(
+                'x = Input("x", "Name")\nroot = Stack([x, x])',
+                require_interactive=True,
+            )
+
+        ordinary_payload = {"questions": [{"question": "Confirm?"}]}
+        with self.assertRaisesRegex(ValueError, "must include 'answers', 'text'"):
+            normalize_question_answer(ordinary_payload, {"button": "Deploy"})
+        with self.assertRaisesRegex(ValueError, "must include 'answers', 'text'"):
+            normalize_question_answer(
+                ordinary_payload,
+                {"values": {"env": "Production"}},
+            )
+        ui_payload = {
+            "prompt": "Pick env",
+            "ui": 'env = Choice("env", "Environment", ["Staging", "Prod"])\nroot = Stack([env])',
+        }
+        self.assertEqual(
+            normalize_question_answer(ui_payload, {"values": {"env": "Prod"}}),
+            {"via": "ui", "values": {"env": "Prod"}},
+        )
 
 
 if __name__ == "__main__":

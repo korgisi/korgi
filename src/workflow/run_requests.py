@@ -97,9 +97,7 @@ def _validate_multiplicity(
             and not question_multiples[idx]
             and len(selections) > 1
         ):
-            raise ValueError(
-                f"Question {idx + 1} does not allow multiple selections"
-            )
+            raise ValueError(f"Question {idx + 1} does not allow multiple selections")
 
 
 def _normalize_answers_value(
@@ -122,9 +120,7 @@ def _normalize_answers_value(
                     f"Expected {question_count} answers for {question_count} "
                     f"questions, got {len(raw_answers)}"
                 )
-            matrix = [
-                [item.strip()] if item.strip() else [] for item in raw_answers
-            ]
+            matrix = [[item.strip()] if item.strip() else [] for item in raw_answers]
             if not any(matrix):
                 raise ValueError("At least one question answer must be non-empty")
             return matrix
@@ -152,9 +148,7 @@ def _normalize_answers_value(
         _validate_multiplicity(matrix, question_multiples)
         return matrix
 
-    raise ValueError(
-        "Answer list must contain either strings or lists of strings"
-    )
+    raise ValueError("Answer list must contain either strings or lists of strings")
 
 
 def _normalize_ui_scalar(value: Any) -> str | int | float | bool | None:
@@ -162,7 +156,9 @@ def _normalize_ui_scalar(value: Any) -> str | int | float | bool | None:
         return value
     if isinstance(value, str):
         return value.strip()
-    raise ValueError("Interactive UI field values must be strings, numbers, booleans, or lists")
+    raise ValueError(
+        "Interactive UI field values must be strings, numbers, booleans, or lists"
+    )
 
 
 def _normalize_ui_values(raw_values: Any) -> dict[str, Any]:
@@ -203,6 +199,7 @@ def normalize_question_answer(
 ) -> dict[str, Any]:
     """Validate and normalise a client-submitted answer for a `question` request."""
     multiples = _question_multiples(payload)
+    is_ui_prompt = isinstance(payload.get("ui"), str) and bool(payload["ui"].strip())
 
     if isinstance(raw_answer, str):
         text = raw_answer.strip()
@@ -227,12 +224,16 @@ def normalize_question_answer(
             if isinstance(text, str) and text.strip():
                 result["text"] = text.strip()
             return result
-        if any(key in raw_answer for key in ("button", "value", "values")):
+        if is_ui_prompt and any(
+            key in raw_answer for key in ("button", "value", "values")
+        ):
             ui_result: dict[str, Any] = {"via": "ui"}
             raw_button = raw_answer.get("button")
             if raw_button is not None:
                 if not isinstance(raw_button, str) or not raw_button.strip():
-                    raise ValueError("'button' must be a non-empty string when provided")
+                    raise ValueError(
+                        "'button' must be a non-empty string when provided"
+                    )
                 ui_result["button"] = raw_button.strip()
             if "value" in raw_answer and raw_answer["value"] is not None:
                 norm_val = _normalize_ui_scalar(raw_answer["value"])
@@ -287,7 +288,9 @@ def format_question_tool_result(
                 and str(top_value).strip()
                 and str(top_value).strip() != button.strip()
             ):
-                ui_lines.append(f"- Action: {button.strip()} ({_format_ui_field_value(top_value)})")
+                ui_lines.append(
+                    f"- Action: {button.strip()} ({_format_ui_field_value(top_value)})"
+                )
             else:
                 ui_lines.append(f"- Action: {button.strip()}")
         elif top_value is not None:
@@ -303,9 +306,7 @@ def format_question_tool_result(
             for key, val in values.items():
                 label = labels.get(str(key))
                 heading = (
-                    f"{label} ({key})"
-                    if label and label != str(key)
-                    else str(key)
+                    f"{label} ({key})" if label and label != str(key) else str(key)
                 )
                 ui_lines.append(f"- {heading}: {_format_ui_field_value(val)}")
 
@@ -406,7 +407,9 @@ def build_deferred_tool_results(
 
 def request_push_preview(request: Any) -> str | None:
     """Short plain-text preview for an `input_needed` push notification."""
-    payload = request.payload if isinstance(getattr(request, "payload", None), dict) else {}
+    payload = (
+        request.payload if isinstance(getattr(request, "payload", None), dict) else {}
+    )
     kind = getattr(request, "kind", None)
     if kind == REQUEST_KIND_QUESTION:
         questions = payload.get("questions")

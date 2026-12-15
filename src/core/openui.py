@@ -194,6 +194,7 @@ class _SubtreeSummary:
     submittable: bool
     expanded_nodes: int
     max_depth: int
+    field_ids: frozenset[str] = frozenset()
 
 
 def _collect_reachable(
@@ -255,12 +256,21 @@ def _summarize_renderable(
 
     submittable = _validate_interactive_node(value)
     comps: set[str] = {value.component}
+    field_ids: set[str] = set()
+    if value.component in FIELD_COMPONENTS:
+        field_id = str(_node_arg(value, 0, ("id", "name"))).strip()
+        field_ids.add(field_id)
     total_nodes = 1
     max_child_depth = 0
     for child in _renderable_child_slots(value):
         child_sum = _summarize_renderable(child, bindings, memo)
         comps |= child_sum.components
         submittable = submittable or child_sum.submittable
+        overlap = field_ids & child_sum.field_ids
+        if overlap:
+            dup = min(overlap)
+            raise OpenUIParseError(f"Duplicate interactive field id {dup!r}")
+        field_ids |= child_sum.field_ids
         total_nodes = min(
             MAX_OPENUI_EXPANDED_NODES + 1, total_nodes + child_sum.expanded_nodes
         )
@@ -270,7 +280,13 @@ def _summarize_renderable(
         raise OpenUIParseError(
             f"Expanded `openui-lang` tree exceeds maximum depth ({MAX_OPENUI_NESTING_DEPTH})"
         )
-    return _SubtreeSummary(frozenset(comps), submittable, total_nodes, depth)
+    return _SubtreeSummary(
+        frozenset(comps),
+        submittable,
+        total_nodes,
+        depth,
+        frozenset(field_ids),
+    )
 
 
 def parse_openui_program(

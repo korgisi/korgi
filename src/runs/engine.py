@@ -1044,6 +1044,11 @@ class RunEngine:
                         # Another request answered the question concurrently and
                         # our claim was restored to `queued`; recheck current state.
                         continue
+                    if result.kind == "answered" and result.run is None:
+                        # A partial answer satisfied only part of the waiting batch;
+                        # recheck remaining pending requests and continue draining
+                        # any eligible queued replies.
+                        continue
                     return result.run
 
                 if check_non_terminal and await ChatRunRepository.has_non_terminal_run(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
@@ -317,6 +318,174 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
 
         self.assertIsNone(engine.active_for_chat("c1"))
         recover_mock.assert_awaited_once()
+
+    async def test_mixed_wait_drain_continues_after_partial_answered_outcome(
+        self,
+    ) -> None:
+        engine = RunEngine()
+        t0 = datetime(2026, 12, 12, 10, 0, tzinfo=UTC).replace(tzinfo=None)
+        form_time = t0 + timedelta(seconds=10)
+        reply_time = t0 + timedelta(seconds=20)
+
+        waiting = SimpleNamespace(
+            id="run-mixed-drain",
+            chat_id="c1",
+            user_id="u1",
+            trigger="user",
+            goal_id=None,
+        )
+        req_q = SimpleNamespace(
+            id="req-q-1",
+            run_id="run-mixed-drain",
+            kind="question",
+            status="pending",
+            tool_call_id="tc-q-1",
+            tool_name="question",
+            payload={"questions": [{"question": "Continue?"}]},
+            created_at=form_time,
+        )
+        req_ui = SimpleNamespace(
+            id="req-ui-1",
+            run_id="run-mixed-drain",
+            kind="question",
+            status="pending",
+            tool_call_id="tc-ui-1",
+            tool_name="ui_prompt",
+            payload={
+                "prompt": "Pick tier",
+                "ui": 'b = Button("Go")\nroot = Stack([b])',
+            },
+            created_at=form_time,
+        )
+        row_before_form = SimpleNamespace(
+            id="msg-before-form",
+            chat_id="c1",
+            user_id="u1",
+            queue_status="starting",
+            queue_mode="queue",
+            content={"parts": [{"type": "text", "text": "Yes continue"}]},
+            created_at=t0,
+        )
+        row_after_form = SimpleNamespace(
+            id="msg-after-form",
+            chat_id="c1",
+            user_id="u1",
+            queue_status="starting",
+            queue_mode="queue",
+            content={"parts": [{"type": "text", "text": "Go with Pro"}]},
+            created_at=reply_time,
+        )
+
+        answered_q = SimpleNamespace(
+            **{
+                **req_q.__dict__,
+                "status": "answered",
+                "answer": {"via": "message", "text": "Yes continue"},
+            }
+        )
+        answered_ui = SimpleNamespace(
+            **{
+                **req_ui.__dict__,
+                "status": "answered",
+                "answer": {"via": "message", "text": "Go with Pro"},
+            }
+        )
+        fake_chat = SimpleNamespace(id="c1", user_id="u1", is_incognito=False)
+        stored_q_row = SimpleNamespace(
+            content=dump_model_message(
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name="question",
+                            content="Yes continue",
+                            tool_call_id="tc-q-1",
+                        )
+                    ]
+                )
+            )
+        )
+        stored_ui_row = SimpleNamespace(
+            content=dump_model_message(
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name="ui_prompt",
+                            content="Go with Pro",
+                            tool_call_id="tc-ui-1",
+                        )
+                    ]
+                )
+            )
+        )
+        exec_mock = AsyncMock()
+        claim_mock = AsyncMock(side_effect=[row_before_form, row_after_form])
+        pending_state = [req_q, req_ui]
+        answered_state: list[Any] = []
+
+        async def _fake_answer(
+            *_args: Any, **kwargs: Any
+        ) -> tuple[list[Any], bool, bool]:
+            req_ids = kwargs["request_ids"]
+            if req_ids == ["req-q-1"]:
+                pending_state[:] = [req_ui]
+                answered_state.append(answered_q)
+                return ([answered_q], True, False)
+            pending_state[:] = []
+            answered_state.append(answered_ui)
+            return ([answered_ui], False, True)
+
+        answer_mock = AsyncMock(side_effect=_fake_answer)
+
+        engine._queued_chats.add("c1")
+        with (
+            patch(
+                "src.runs.engine.ChatRunRepository.get_waiting_for_chat",
+                AsyncMock(return_value=waiting),
+            ),
+            patch(
+                "src.runs.engine.RunRequestRepository.list_pending",
+                AsyncMock(side_effect=lambda _run_id: list(pending_state)),
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.claim_next_queued_human",
+                claim_mock,
+            ),
+            patch(
+                "src.runs.engine.ChatRepository.get_chat",
+                AsyncMock(return_value=fake_chat),
+            ),
+            patch(
+                "src.runs.engine.ChatRunRepository.answer_waiting_questions",
+                answer_mock,
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.list_run_rows",
+                AsyncMock(return_value=[stored_q_row, stored_ui_row]),
+            ),
+            patch(
+                "src.runs.engine.RunRequestRepository.list_answered",
+                AsyncMock(side_effect=lambda _run_id: list(answered_state)),
+            ),
+            patch.object(engine, "_execute_resumed", exec_mock),
+        ):
+            resumed = await engine._advance_chat_queue("c1")
+            if resumed and resumed.task:
+                await resumed.task
+
+        self.assertIsNotNone(resumed)
+        exec_mock.assert_awaited_once()
+        engine._unregister(resumed)  # type: ignore[arg-type]
+        self.assertEqual(claim_mock.await_count, 2)
+        self.assertEqual(claim_mock.await_args_list[0].kwargs, {})
+        self.assertEqual(
+            claim_mock.await_args_list[1].kwargs, {"created_after": form_time}
+        )
+        self.assertEqual(
+            answer_mock.await_args_list[0].kwargs["request_ids"], ["req-q-1"]
+        )
+        self.assertEqual(
+            answer_mock.await_args_list[1].kwargs["request_ids"], ["req-ui-1"]
+        )
 
 
 if __name__ == "__main__":
