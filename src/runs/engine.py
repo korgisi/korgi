@@ -773,14 +773,24 @@ class RunEngine:
                 if queued_created_at is None:
                     queued_created_at = getattr(existing, "created_at", None)
 
-        eligible_questions = [
-            req
-            for req in questions
-            if not self._is_ui_prompt_request(req)
-            or queued_created_at is None
-            or getattr(req, "created_at", None) is None
-            or queued_created_at >= req.created_at
-        ]
+        has_ordinary_question = any(
+            not self._is_ui_prompt_request(req) for req in questions
+        )
+        if has_ordinary_question:
+            # In a mixed wait (ordinary question + interactive form), an
+            # untargeted chat message answers only the ordinary question(s) so
+            # the user still gets to submit (or separately override) the form.
+            eligible_questions = [
+                req for req in questions if not self._is_ui_prompt_request(req)
+            ]
+        else:
+            eligible_questions = [
+                req
+                for req in questions
+                if queued_created_at is None
+                or getattr(req, "created_at", None) is None
+                or queued_created_at >= req.created_at
+            ]
         if not eligible_questions:
             if job.from_queue:
                 await self._restore_starting_row(job.id, job.chat_id)

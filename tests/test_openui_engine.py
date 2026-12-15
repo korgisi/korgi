@@ -16,6 +16,30 @@ from src.runs.models import RunJob, UserMessage
 from src.workflow.history import dump_model_message
 
 
+def _waiting(run_id: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=run_id, chat_id="c1", user_id="u1", trigger="user", goal_id=None
+    )
+
+
+def _stored_tool_return(
+    tool_name: str, content: str, tool_call_id: str
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        content=dump_model_message(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name=tool_name,
+                        content=content,
+                        tool_call_id=tool_call_id,
+                    )
+                ]
+            )
+        )
+    )
+
+
 class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase):
     async def test_pre_form_queued_message_stays_queued_on_drain_and_direct_retry_while_post_form_reply_delivers(
         self,
@@ -25,13 +49,7 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
         form_time = t0 + timedelta(seconds=10)
         reply_time = t0 + timedelta(seconds=20)
 
-        waiting = SimpleNamespace(
-            id="run-wait-1",
-            chat_id="c1",
-            user_id="u1",
-            trigger="user",
-            goal_id=None,
-        )
+        waiting = _waiting("run-wait-1")
         ui_req = SimpleNamespace(
             id="req-ui-1",
             run_id="run-wait-1",
@@ -125,18 +143,8 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
                 "answer": {"via": "message", "text": "Use Pro instead"},
             }
         )
-        stored_return_row = SimpleNamespace(
-            content=dump_model_message(
-                ModelRequest(
-                    parts=[
-                        ToolReturnPart(
-                            tool_name="ui_prompt",
-                            content="The user replied instead: Use Pro instead",
-                            tool_call_id="tc-ui-1",
-                        )
-                    ]
-                )
-            )
+        stored_return_row = _stored_tool_return(
+            "ui_prompt", "The user replied instead: Use Pro instead", "tc-ui-1"
         )
         exec_mock = AsyncMock()
         with (
@@ -179,13 +187,7 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
     ) -> None:
         engine = RunEngine()
         now = datetime(2026, 12, 12, 9, 0, tzinfo=UTC).replace(tzinfo=None)
-        waiting = SimpleNamespace(
-            id="run-mixed",
-            chat_id="c1",
-            user_id="u1",
-            trigger="user",
-            goal_id=None,
-        )
+        waiting = _waiting("run-mixed")
         fake_chat = SimpleNamespace(id="c1", user_id="u1", is_incognito=False)
         already_answered_ui = SimpleNamespace(
             id="req-ui",
@@ -218,18 +220,8 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
                 "answer": {"via": "message", "text": "Confirmed"},
             }
         )
-        stored_q_return_row = SimpleNamespace(
-            content=dump_model_message(
-                ModelRequest(
-                    parts=[
-                        ToolReturnPart(
-                            tool_name="question",
-                            content="The user replied instead: Confirmed",
-                            tool_call_id="tc-q",
-                        )
-                    ]
-                )
-            )
+        stored_q_return_row = _stored_tool_return(
+            "question", "The user replied instead: Confirmed", "tc-q"
         )
         reply_job = RunJob(
             id="msg-reply-q",
@@ -327,13 +319,7 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
         form_time = t0 + timedelta(seconds=10)
         reply_time = t0 + timedelta(seconds=20)
 
-        waiting = SimpleNamespace(
-            id="run-mixed-drain",
-            chat_id="c1",
-            user_id="u1",
-            trigger="user",
-            goal_id=None,
-        )
+        waiting = _waiting("run-mixed-drain")
         req_q = SimpleNamespace(
             id="req-q-1",
             run_id="run-mixed-drain",
@@ -391,32 +377,8 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
             }
         )
         fake_chat = SimpleNamespace(id="c1", user_id="u1", is_incognito=False)
-        stored_q_row = SimpleNamespace(
-            content=dump_model_message(
-                ModelRequest(
-                    parts=[
-                        ToolReturnPart(
-                            tool_name="question",
-                            content="Yes continue",
-                            tool_call_id="tc-q-1",
-                        )
-                    ]
-                )
-            )
-        )
-        stored_ui_row = SimpleNamespace(
-            content=dump_model_message(
-                ModelRequest(
-                    parts=[
-                        ToolReturnPart(
-                            tool_name="ui_prompt",
-                            content="Go with Pro",
-                            tool_call_id="tc-ui-1",
-                        )
-                    ]
-                )
-            )
-        )
+        stored_q_row = _stored_tool_return("question", "Yes continue", "tc-q-1")
+        stored_ui_row = _stored_tool_return("ui_prompt", "Go with Pro", "tc-ui-1")
         exec_mock = AsyncMock()
         claim_mock = AsyncMock(side_effect=[row_before_form, row_after_form])
         pending_state = [req_q, req_ui]
@@ -486,6 +448,129 @@ class TestRunEngineUiPromptQueueAndMixedResume(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(
             answer_mock.await_args_list[1].kwargs["request_ids"], ["req-ui-1"]
         )
+
+    async def test_fresh_chat_send_in_mixed_wait_leaves_untargeted_form_pending(
+        self,
+    ) -> None:
+        engine = RunEngine()
+        now = datetime(2026, 12, 12, 11, 0, tzinfo=UTC).replace(tzinfo=None)
+        waiting = _waiting("run-mixed-fresh")
+        fake_chat = SimpleNamespace(id="c1", user_id="u1", is_incognito=False)
+        req_q = SimpleNamespace(
+            id="req-q-1",
+            run_id="run-mixed-fresh",
+            kind="question",
+            status="pending",
+            tool_call_id="tc-q-1",
+            tool_name="question",
+            payload={"questions": [{"question": "Confirm?"}]},
+            created_at=now,
+        )
+        req_ui = SimpleNamespace(
+            id="req-ui-1",
+            run_id="run-mixed-fresh",
+            kind="question",
+            status="pending",
+            tool_call_id="tc-ui-1",
+            tool_name="ui_prompt",
+            payload={
+                "prompt": "Pick tier",
+                "ui": 'b = Button("Go")\nroot = Stack([b])',
+            },
+            created_at=now,
+        )
+        answered_q = SimpleNamespace(**{**req_q.__dict__, "status": "answered"})
+        answered_ui = SimpleNamespace(**{**req_ui.__dict__, "status": "answered"})
+
+        # 1. Fresh send during mixed wait answers ONLY the ordinary question; form stays pending.
+        first_job = RunJob(
+            id="msg-fresh-1",
+            chat_id="c1",
+            user_id="u1",
+            messages=[{"role": "user", "content": "Yes"}],
+            user_message=UserMessage(parts=[{"type": "text", "text": "Yes"}]),
+        )
+        first_answer = AsyncMock(return_value=([answered_q], True, False))
+        with (
+            patch(
+                "src.runs.engine.RunRequestRepository.list_pending",
+                AsyncMock(return_value=[req_q, req_ui]),
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.get_by_id",
+                AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.runs.engine.ChatRepository.get_chat",
+                AsyncMock(return_value=fake_chat),
+            ),
+            patch(
+                "src.runs.engine.prepare_user_prompt",
+                AsyncMock(return_value="Yes"),
+            ),
+            patch(
+                "src.runs.engine.ChatRunRepository.answer_waiting_questions",
+                first_answer,
+            ),
+        ):
+            res1 = await engine._handle_waiting_run(waiting, first_job)  # type: ignore[arg-type]
+
+        self.assertEqual(res1.kind, "answered")
+        self.assertIsNone(res1.run)
+        self.assertEqual(res1.waiting_run_id, "run-mixed-fresh")
+        self.assertEqual(first_answer.await_args.kwargs["request_ids"], ["req-q-1"])
+
+        # 2. Once only the form remains, a fresh text reply still overrides it and resumes.
+        second_job = RunJob(
+            id="msg-fresh-2",
+            chat_id="c1",
+            user_id="u1",
+            messages=[{"role": "user", "content": "Skip form, use Pro"}],
+            user_message=UserMessage(
+                parts=[{"type": "text", "text": "Skip form, use Pro"}]
+            ),
+        )
+        second_answer = AsyncMock(return_value=([answered_ui], False, True))
+        exec_mock = AsyncMock()
+        with (
+            patch(
+                "src.runs.engine.RunRequestRepository.list_pending",
+                AsyncMock(return_value=[req_ui]),
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.get_by_id",
+                AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.runs.engine.ChatRepository.get_chat",
+                AsyncMock(return_value=fake_chat),
+            ),
+            patch(
+                "src.runs.engine.prepare_user_prompt",
+                AsyncMock(return_value="Skip form, use Pro"),
+            ),
+            patch(
+                "src.runs.engine.ChatRunRepository.answer_waiting_questions",
+                second_answer,
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.list_run_rows",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "src.runs.engine.RunRequestRepository.list_answered",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(engine, "_execute_resumed", exec_mock),
+        ):
+            res2 = await engine._handle_waiting_run(waiting, second_job)  # type: ignore[arg-type]
+            if res2.run and res2.run.task:
+                await res2.run.task
+
+        self.assertEqual(res2.kind, "resumed")
+        self.assertEqual(second_answer.await_args.kwargs["request_ids"], ["req-ui-1"])
+        exec_mock.assert_awaited_once()
+        engine._unregister(res2.run)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

@@ -44,8 +44,9 @@ Outcome keys in `expect`: `status`, `stop_reason`, `model_calls`, `tool_calls`,
 delivered to the model), `tool_returns_contain` (substrings that must appear in
 `ToolReturnPart` contents delivered to the model), `tool_call_returns_contain`
 (list of `{tool, call?, contains}` scoped to a specific tool or 1-based call of
-that tool), `pending_request_kinds`, `pending_request_tools`, `final_todos`
-(list of `{content, status, priority}`), `todo_events_count`.
+that tool), `pending_request_kinds`, `pending_request_tools`, `resumed`,
+`answer_outcome` (`resumed` or `invalid_answer`), `answer_error_contains`,
+`final_todos` (list of `{content, status, priority}`), `todo_events_count`.
 """
 
 from __future__ import annotations
@@ -209,6 +210,8 @@ class ScenarioRun:
     stream_types: list[str] = field(default_factory=list)
     persisted_kinds: list[str] = field(default_factory=list)
     resumed: bool = False
+    answer_outcome: str | None = None
+    answer_error: str | None = None
     interrupted_status: str | None = None
     interrupted_stop_reason: str | None = None
     interrupted_error: str | None = None
@@ -1463,43 +1466,56 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     req.tool_name for req in result.pending_requests
                 ]
                 answer_calls: dict[str, str] = {}
+                invalid_error: str | None = None
                 for req, raw_answer in zip(
                     result.pending_requests, scenario.answers, strict=False
                 ):
-                    normalized = normalize_question_answer(req.payload, raw_answer)
+                    try:
+                        normalized = normalize_question_answer(req.payload, raw_answer)
+                    except ValueError as exc:
+                        invalid_error = str(exc)
+                        break
                     answer_calls[req.tool_call_id] = format_question_tool_result(
                         req.payload, normalized
                     )
-                responses = sum(
-                    isinstance(message, ModelResponse) for message in stored
-                )
-                # Answering a question has not consumed any continuation turns, so
-                # preserve configured faults on the remaining turns verbatim.
-                resumed_turns = list(turns[responses:])
-                deps = _deps(
-                    scenario,
-                    run,
-                    queue=queue,
-                    final_text=final_text,
-                    usage=usage,
-                    tool_calls=tool_calls_from_messages(stored),
-                    persist_steps=persist_steps,
-                    history=stored,
-                    existing=stored[1:],
-                    resuming=True,
-                    context_instructions=context_instructions,
-                    deferred_tool_results=DeferredToolResults(calls=answer_calls),
-                    toolsets=mcp_toolsets,
-                    subagent_runner=scenario_subagent_runner,
-                    bot_consult_runner=scenario_bot_consult_runner,
-                    enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
-                    goal_verifier=scenario_goal_verifier,
-                )
-                current["deps"] = deps
-                run.resumed = True
-                result, error = await _run_pass(
-                    agent, model_for(resumed_turns), deps, lambda: snapshot["stored"]
-                )
+                if invalid_error is not None:
+                    run.answer_outcome = "invalid_answer"
+                    run.answer_error = invalid_error
+                else:
+                    run.answer_outcome = "resumed"
+                    responses = sum(
+                        isinstance(message, ModelResponse) for message in stored
+                    )
+                    # Answering a question has not consumed any continuation turns, so
+                    # preserve configured faults on the remaining turns verbatim.
+                    resumed_turns = list(turns[responses:])
+                    deps = _deps(
+                        scenario,
+                        run,
+                        queue=queue,
+                        final_text=final_text,
+                        usage=usage,
+                        tool_calls=tool_calls_from_messages(stored),
+                        persist_steps=persist_steps,
+                        history=stored,
+                        existing=stored[1:],
+                        resuming=True,
+                        context_instructions=context_instructions,
+                        deferred_tool_results=DeferredToolResults(calls=answer_calls),
+                        toolsets=mcp_toolsets,
+                        subagent_runner=scenario_subagent_runner,
+                        bot_consult_runner=scenario_bot_consult_runner,
+                        enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
+                        goal_verifier=scenario_goal_verifier,
+                    )
+                    current["deps"] = deps
+                    run.resumed = True
+                    result, error = await _run_pass(
+                        agent,
+                        model_for(resumed_turns),
+                        deps,
+                        lambda: snapshot["stored"],
+                    )
             elif scenario.resume and (error is not None or result.status != COMPLETED):
                 stored = list(snapshot["stored"])
                 if not stored:
@@ -1644,6 +1660,8 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("message_kinds", run.message_kinds)
     compare("stream_types", run.stream_types)
     compare("persisted_kinds", run.persisted_kinds)
+    compare("resumed", run.resumed)
+    compare("answer_outcome", run.answer_outcome)
     compare("interrupted_status", run.interrupted_status)
     compare("interrupted_stop_reason", run.interrupted_stop_reason)
     compare("interrupted_tool_returns", run.interrupted_tool_returns)
@@ -1784,6 +1802,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("goal_completion_summary", run.goal_completion_summary)
     contains("error_contains", run.error)
     contains("interrupted_error_contains", run.interrupted_error)
+    contains("answer_error_contains", run.answer_error)
     if (
         "final_text_contains" in expect
         and expect["final_text_contains"] not in run.final_text
@@ -1817,6 +1836,8 @@ def trace_for(
             "stream_types": run.stream_types,
             "persisted_kinds": run.persisted_kinds,
             "resumed": run.resumed,
+            "answer_outcome": run.answer_outcome,
+            "answer_error": run.answer_error,
             "interrupted_status": run.interrupted_status,
             "interrupted_stop_reason": run.interrupted_stop_reason,
             "interrupted_error": run.interrupted_error,
