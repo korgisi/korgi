@@ -1,0 +1,86 @@
+id: artifacts.cross-bot-update
+version: 1
+description: >
+  A primary bot creates v1 of an artifact and consults a specialist bot via
+  ask_bot; the specialist bot calls artifact_read and artifact_update to ship v2
+  attributed to the specialist bot.
+tags: [critical, artifacts, bots]
+bot_id: bot-builder
+bot_name: Builder
+bots:
+  - id: bot-builder
+    name: Builder
+    description: Builds prototypes.
+  - id: bot-reviewer
+    name: Reviewer
+    description: Reviews and polishes code and pages.
+prompt: Draft a Python helper artifact and ask Reviewer to add type annotations.
+turns:
+  - tool_calls:
+      - name: artifact_create
+        args:
+          title: Math Utils
+          kind: code
+          language: python
+          summary: Initial helper
+          content: |
+            def add(a, b):
+                return a + b
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Reviewer
+          prompt: Inspect artifact art-1 and add Python type annotations.
+  - text: Builder drafted v1 and Reviewer shipped the typed v2.
+bot_turns:
+  - - tool_calls:
+        - name: artifact_read
+          args:
+            artifact_id: art-1
+    - tool_calls:
+        - name: artifact_update
+          args:
+            artifact_id: art-1
+            summary: Add type annotations
+            edits:
+              - old_string: "def add(a, b):"
+                new_string: "def add(a: int, b: int) -> int:"
+    - text: Added type annotations in v2 of art-1.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [artifact_create, ask_bot]
+  child_tools_executed: [artifact_read, artifact_update]
+  artifact_events_count: 2
+  artifact_events:
+    - id: "artifact:art-1"
+      artifactId: art-1
+      version: 1
+      botId: bot-builder
+      botName: Builder
+      summary: Initial helper
+    - id: "artifact:art-1"
+      artifactId: art-1
+      version: 2
+      botId: bot-reviewer
+      botName: Reviewer
+      summary: Add type annotations
+  final_artifacts:
+    - id: art-1
+      kind: code
+      language: python
+      latest_version: 2
+      content: |
+        def add(a: int, b: int) -> int:
+            return a + b
+      versions:
+        - version: 1
+          summary: Initial helper
+          bot_id: bot-builder
+          bot_name: Builder
+        - version: 2
+          summary: Add type annotations
+          bot_id: bot-reviewer
+          bot_name: Reviewer
+  final_text_contains: Reviewer

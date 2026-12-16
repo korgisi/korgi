@@ -396,6 +396,7 @@ async def workflow_sse_source(
 
     final_text: list[str] = []
     new_messages: list = []
+    data_parts: list[dict[str, Any]] = []
     queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
     step_text_offset = 0
     finish_reason = "error"
@@ -581,6 +582,7 @@ async def workflow_sse_source(
             goal_objective=goal_row.objective if goal_row is not None else None,
             goal_active=goal_row is not None,
             client_capabilities=normalized_capabilities,
+            data_parts_collector=data_parts,
         )
 
         async def persist_run() -> tuple[RunRecord, list[Any]] | None:
@@ -616,6 +618,7 @@ async def workflow_sse_source(
                 compacted_count=compacted_step_count,
                 step_identities=step_identities,
                 pending_requests=pending_request_records,
+                data_parts=data_parts,
             )
             record_run_usage(record)
             try:

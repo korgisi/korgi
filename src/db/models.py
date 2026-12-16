@@ -83,6 +83,8 @@ PUSH_ENVIRONMENTS = ("sandbox", "production")
 MCP_TRANSPORTS = ("streamable_http",)
 MCP_AUTH_TYPES = ("none", "headers", "oauth")
 MCP_AUTH_STATES = ("none", "authenticated", "needs_auth")
+ARTIFACT_KINDS = ("html", "svg", "markdown", "mermaid", "code")
+ARTIFACT_MAX_CONTENT_CHARS = 500_000
 
 
 def _in_list(column: str, values: tuple[str, ...]) -> str:
@@ -234,6 +236,7 @@ class Chat(TimestampsMixin, Base):
     runs: Mapped[list["ChatRun"]] = relationship(back_populates="chat")
     todos: Mapped[list["Todo"]] = relationship(back_populates="chat")
     goals: Mapped[list["Goal"]] = relationship(back_populates="chat")
+    artifacts: Mapped[list["Artifact"]] = relationship(back_populates="chat")
 
     __table_args__ = (
         Index(
@@ -851,4 +854,81 @@ class McpToolConfig(TimestampsMixin, Base):
             "server_id", "tool_name", name="mcp_tool_config_server_id_tool_name_key"
         ),
         Index("mcp_tool_config_server_id_idx", "server_id"),
+    )
+
+
+class Artifact(TimestampsMixin, Base):
+    """A standalone versioned deliverable (HTML, SVG, Markdown, Mermaid, or code)
+    created and iteratively refined within a chat."""
+
+    __tablename__ = "artifact"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="SET NULL")
+    )
+    chat_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    # Programming language identifier for `code` artifacts; null for other kinds.
+    language: Mapped[str | None] = mapped_column(Text)
+    latest_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="1"
+    )
+
+    chat: Mapped[Chat] = relationship(back_populates="artifacts")
+    bot: Mapped[Bot | None] = relationship()
+    versions: Mapped[list["ArtifactVersion"]] = relationship(
+        back_populates="artifact", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        CheckConstraint(_in_list("kind", ARTIFACT_KINDS), name="kind_check"),
+        CheckConstraint("latest_version >= 1", name="latest_version_check"),
+        Index("artifact_user_id_updated_at_idx", "user_id", "updated_at"),
+        Index("artifact_chat_id_updated_at_idx", "chat_id", "updated_at"),
+        Index("artifact_bot_id_idx", "bot_id"),
+    )
+
+
+class ArtifactVersion(CreatedAtMixin, Base):
+    """One immutable snapshot of an `Artifact`'s UTF-8 source (v1..vN)."""
+
+    __tablename__ = "artifact_version"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    artifact_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("artifact.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("chat_run.id", ondelete="SET NULL")
+    )
+    bot_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("bot.id", ondelete="SET NULL")
+    )
+    summary: Mapped[str | None] = mapped_column(Text)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    # Deterministic idempotency key from `(tool_name, run_id, tool_call_id)`
+    # so crash-resume never creates duplicate artifact versions.
+    idempotency_key: Mapped[str | None] = mapped_column(Text, unique=True)
+
+    artifact: Mapped[Artifact] = relationship(back_populates="versions")
+    bot: Mapped[Bot | None] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint(
+            "artifact_id", "version", name="artifact_version_artifact_id_version_key"
+        ),
+        CheckConstraint("version >= 1", name="version_check"),
+        CheckConstraint(
+            f"char_length(content) <= {ARTIFACT_MAX_CONTENT_CHARS}",
+            name="content_length_check",
+        ),
+        Index("artifact_version_artifact_id_version_idx", "artifact_id", "version"),
     )

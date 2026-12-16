@@ -1,0 +1,71 @@
+id: artifacts.failed-anchor-self-repair
+version: 1
+description: >
+  A failed patch anchor returns a structured tool error; the model calls
+  artifact_read to inspect the exact source and repairs the patch on the next
+  step without failing the run.
+tags: [critical, artifacts]
+prompt: Change the heading in artifact art-1 to "Launch Checklist".
+initial_artifacts:
+  - id: art-1
+    title: Release Notes
+    kind: markdown
+    summary: Initial draft
+    content: |
+      # Release Draft
+
+      - Prepare builds
+      - Run checks
+turns:
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Update heading
+          edits:
+            - old_string: "# Nonexistent Heading"
+              new_string: "# Launch Checklist"
+  - tool_calls:
+      - name: artifact_read
+        args:
+          artifact_id: art-1
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Update heading to Launch Checklist
+          edits:
+            - old_string: "# Release Draft"
+              new_string: "# Launch Checklist"
+  - text: Updated the heading to Launch Checklist in v2.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [artifact_update, artifact_read, artifact_update]
+  tools_executed: [artifact_update, artifact_read, artifact_update]
+  tool_call_returns_contain:
+    - tool: artifact_update
+      call: 1
+      contains: patch_anchor_not_found
+    - tool: artifact_read
+      call: 1
+      contains: "# Release Draft"
+    - tool: artifact_update
+      call: 2
+      contains: '"version": 2'
+  artifact_events_count: 1
+  artifact_events:
+    - id: "artifact:art-1"
+      artifactId: art-1
+      version: 2
+      summary: Update heading to Launch Checklist
+  final_artifacts:
+    - id: art-1
+      latest_version: 2
+      content: |
+        # Launch Checklist
+
+        - Prepare builds
+        - Run checks
+  final_text_contains: v2

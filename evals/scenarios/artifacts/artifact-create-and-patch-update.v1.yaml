@@ -1,0 +1,75 @@
+id: artifacts.create-and-patch-update
+version: 1
+description: >
+  Create a standalone HTML page with artifact_create (v1), then apply a surgical
+  edits patch with artifact_update (v2) without rewriting the whole document.
+tags: [critical, artifacts]
+prompt: Build a small interactive HTML counter page and then add a Reset button.
+turns:
+  - tool_calls:
+      - name: artifact_create
+        args:
+          title: Counter App
+          kind: html
+          summary: Initial counter page
+          content: |
+            <!doctype html>
+            <html>
+            <body>
+              <h1 id="count">0</h1>
+              <button id="inc">+1</button>
+              <script>
+                let n = 0;
+                const el = document.getElementById("count");
+                document.getElementById("inc").onclick = () => { el.textContent = ++n; };
+              </script>
+            </body>
+            </html>
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Add reset button
+          edits:
+            - old_string: '<button id="inc">+1</button>'
+              new_string: '<button id="inc">+1</button><button id="reset">Reset</button>'
+            - old_string: 'document.getElementById("inc").onclick = () => { el.textContent = ++n; };'
+              new_string: |
+                document.getElementById("inc").onclick = () => { el.textContent = ++n; };
+                document.getElementById("reset").onclick = () => { n = 0; el.textContent = n; };
+  - text: Created Counter App (v1) and patched in the Reset button (v2).
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [artifact_create, artifact_update]
+  tools_executed: [artifact_create, artifact_update]
+  artifact_events_count: 2
+  artifact_events:
+    - id: "artifact:art-1"
+      artifactId: art-1
+      title: Counter App
+      kind: html
+      version: 1
+      summary: Initial counter page
+    - id: "artifact:art-1"
+      artifactId: art-1
+      title: Counter App
+      kind: html
+      version: 2
+      summary: Add reset button
+  final_artifacts:
+    - id: art-1
+      title: Counter App
+      kind: html
+      latest_version: 2
+      versions:
+        - version: 1
+          summary: Initial counter page
+          bot_id: null
+          bot_name: null
+        - version: 2
+          summary: Add reset button
+          bot_id: null
+          bot_name: null
+  final_text_contains: v2

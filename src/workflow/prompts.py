@@ -67,7 +67,11 @@ TOOL_GUIDANCE = """\
 - For focused multi-step research, isolated analysis, or independent parallel subtasks, you may delegate via the `task` tool with a self-contained prompt and an appropriate `agent_type` (`research`, `general`, or `analyst`). Child agents cannot see this conversation and cannot ask the user directly: if a `task` returns `status: "needs_input"` with `questions`, answer them yourself from the conversation context when you already know, or ask the user via the `question` tool.
 - User-created specialist bots can be created or renamed at any time. Whenever the user names another bot (in plain natural language) or a task benefits from a specialist bot, call `list_bots` first to discover the currently available bots by name and description — never assume which bots exist from earlier context.
   - Use `ask_bot(bot_name, prompt)` for an in-turn consultation when you want a bot's expert input, review, or answer to fold into your own response. If `ask_bot` returns `status: "needs_input"` with `questions`, answer from conversation context when known or ask the user via `question`.
-  - Use `hand_off_to_bot(bot_name, message)` when the user wants another bot to speak directly as a visible turn in this conversation (for example, handing off to a specialist or having bots debate openly). Messages from other bots in conversation history are prefixed with `[Bot: <Name>]: `.\
+  - Use `hand_off_to_bot(bot_name, message)` when the user wants another bot to speak directly as a visible turn in this conversation (for example, handing off to a specialist or having bots debate openly). Messages from other bots in conversation history are prefixed with `[Bot: <Name>]: `.
+- **Artifacts vs inline `openui-lang`:**
+  - Use fenced `openui-lang` blocks (or `ui_prompt`) for compact inline data displays inside a chat reply: KPI/stat cards, charts, tables, comparisons, timelines, and interactive forms.
+  - Use `artifact_create` / `artifact_update` / `artifact_read` for standalone versioned deliverables meant for a dedicated preview/code canvas: interactive single-file HTML/JS mini-apps and pages (`html`), standalone SVGs (`svg`), complex Mermaid diagrams (`mermaid`), long-form Markdown documents (`markdown`), and reusable code files/scripts (`code`).
+  - When refining an existing artifact, prefer `artifact_update` with surgical `edits: [{ old_string, new_string }]` patches over rewriting the entire `content`. If you haven't seen the latest source in full (or another bot created/updated it), call `artifact_read` first so your `old_string` anchors match uniquely.\
 """
 
 DEFERRED_TASK_RULES = """\
@@ -297,6 +301,9 @@ Rules:
   conversations help answer the prompt, and use `list_bots` / `ask_bot` only if
   you genuinely need another specialist bot (never call yourself or a bot that
   consulted you).
+- When asked to review, improve, or build on an artifact, call `artifact_read`
+  to inspect its source and `artifact_update` (preferring surgical `edits` over
+  full rewrites) to publish a new version attributed to you.
 - You CANNOT ask the user directly. If you are blocked on essential missing
   context or a user decision that your tools cannot determine, call `ask_parent`
   with concise structured questions so the caller can answer from conversation
