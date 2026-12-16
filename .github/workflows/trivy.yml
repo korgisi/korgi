@@ -10,11 +10,11 @@ permissions:
 jobs:
   discover:
     name: Discover Dockerfiles
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     outputs:
       dockerfiles: ${{ steps.discover.outputs.dockerfiles }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
 
       - name: Find Dockerfiles
         id: discover
@@ -32,13 +32,13 @@ jobs:
     name: Scan ${{ matrix.dockerfile }}
     needs: discover
     if: needs.discover.outputs.dockerfiles != '[]'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     strategy:
       fail-fast: false
       matrix:
         dockerfile: ${{ fromJSON(needs.discover.outputs.dockerfiles) }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
 
       - name: Run Trivy Dockerfile scan
         uses: aquasecurity/trivy-action@v0.36.0
