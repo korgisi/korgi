@@ -1,0 +1,45 @@
+id: openui.ui-prompt-mixed-with-question
+version: 1
+description: When a model turn emits both a structured ui_prompt form and an ordinary question tool call, answering both yields exactly one formatted tool return per deferred request and resumes cleanly.
+tags: [openui, human-in-the-loop]
+client_capabilities: [openui-v1]
+prompt: Set up my deployment and confirm log retention.
+turns:
+  - tool_calls:
+      - name: ui_prompt
+        args:
+          prompt: Configure deployment target
+          ui: |
+            env = Choice("env", "Environment", ["Staging", "Production"], multiple=false, default="Staging")
+            submit = Button("Deploy", value="deploy_now", tone="primary")
+            root = Stack([env, submit])
+      - name: question
+        args:
+          questions:
+            - question: Keep debug logs for 30 days?
+              header: Logs
+              options:
+                - label: "Yes"
+                - label: "No"
+  - text: "Deploying to Production with 30-day debug log retention enabled."
+answers:
+  - button: Deploy
+    value: deploy_now
+    values:
+      env: Production
+  - "Yes"
+expect:
+  interrupted_status: waiting_input
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [ui_prompt, question]
+  tools_executed_counts: {ui_prompt: 1, question: 1}
+  pending_request_kinds: [question, question]
+  pending_request_tools: [ui_prompt, question]
+  tool_returns_contain:
+    - "Action: Deploy"
+    - "Environment (env): Production"
+    - "Keep debug logs for 30 days?"
+  message_kinds: [response, request, response]
+  final_text_contains: "Deploying to Production"

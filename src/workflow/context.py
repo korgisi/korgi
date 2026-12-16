@@ -12,7 +12,9 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from src.core.openui import supports_openui
 from src.domain.chat_run.models import TRIGGER_SCHEDULED, TRIGGER_USER
+from src.workflow.prompts import OPENUI_V1_INSTRUCTIONS
 
 ScheduledTriggerKind = Literal["routine", "follow_up"]
 
@@ -78,6 +80,7 @@ def build_chat_instructions(
     bot_name: str | None = None,
     goal_objective: str | None = None,
     goal_segment: int | None = None,
+    client_capabilities: Sequence[str] | None = None,
     trigger: str = TRIGGER_USER,
 ) -> str:
     """Build per-run instructions sent alongside message history."""
@@ -105,6 +108,9 @@ def build_chat_instructions(
             "- If you are genuinely blocked on a user decision or missing information, call `question`.\n"
             "- When every requirement and todo is complete, call `goal_complete(summary)` to verify and finish the goal."
         )
+    openui_section = (
+        OPENUI_V1_INSTRUCTIONS if supports_openui(client_capabilities) else ""
+    )
     scheduled_section = ""
     if trigger == TRIGGER_SCHEDULED:
         scheduled_section = (
@@ -132,6 +138,7 @@ def build_chat_instructions(
         ("Persona", cleaned_persona),
         ("User memory", formatted_memories),
         ("Goal mode", goal_section),
+        ("Client UI capabilities", openui_section),
         ("Scheduled run", scheduled_section),
         ("Today's date", date_label),
         ("Response task", response_task),

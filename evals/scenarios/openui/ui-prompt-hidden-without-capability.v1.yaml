@@ -1,0 +1,23 @@
+id: openui.ui-prompt-hidden-without-capability
+version: 1
+description: Older clients that do not advertise openui-v1 do not receive openui-lang instructions and cannot invoke ui_prompt.
+tags: [critical, openui]
+persona: Be concise and helpful.
+prompt: Ask me which format I prefer.
+turns:
+  - tool_calls:
+      - name: ui_prompt
+        args:
+          prompt: Pick format
+          ui: |
+            fmt = Choice("fmt", "Format", ["JSON", "CSV"])
+            root = Stack([fmt])
+  - text: "Which format do you prefer: JSON or CSV?"
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  retry_tools: [ui_prompt]
+  tools_executed: []
+  instructions_exclude: ["openui-lang"]
+  final_text_contains: "JSON or CSV"

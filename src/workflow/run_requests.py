@@ -15,6 +15,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
+from src.core.openui import extract_openui_field_labels
 from src.domain.run_request.models import (
     REQUEST_KIND_PERMISSION,
     REQUEST_KIND_QUESTION,
@@ -96,9 +97,7 @@ def _validate_multiplicity(
             and not question_multiples[idx]
             and len(selections) > 1
         ):
-            raise ValueError(
-                f"Question {idx + 1} does not allow multiple selections"
-            )
+            raise ValueError(f"Question {idx + 1} does not allow multiple selections")
 
 
 def _normalize_answers_value(
@@ -121,9 +120,7 @@ def _normalize_answers_value(
                     f"Expected {question_count} answers for {question_count} "
                     f"questions, got {len(raw_answers)}"
                 )
-            matrix = [
-                [item.strip()] if item.strip() else [] for item in raw_answers
-            ]
+            matrix = [[item.strip()] if item.strip() else [] for item in raw_answers]
             if not any(matrix):
                 raise ValueError("At least one question answer must be non-empty")
             return matrix
@@ -151,9 +148,50 @@ def _normalize_answers_value(
         _validate_multiplicity(matrix, question_multiples)
         return matrix
 
+    raise ValueError("Answer list must contain either strings or lists of strings")
+
+
+def _normalize_ui_scalar(value: Any) -> str | int | float | bool | None:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value.strip()
     raise ValueError(
-        "Answer list must contain either strings or lists of strings"
+        "Interactive UI field values must be strings, numbers, booleans, or lists"
     )
+
+
+def _normalize_ui_values(raw_values: Any) -> dict[str, Any]:
+    if not isinstance(raw_values, dict):
+        raise ValueError("'values' must be a JSON object mapping field ids to values")  # noqa: TRY004
+    cleaned: dict[str, Any] = {}
+    for raw_key, raw_val in raw_values.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError("Interactive UI 'values' keys must be non-empty strings")
+        key = raw_key.strip()
+        if isinstance(raw_val, list):
+            items: list[str | int | float | bool] = []
+            for entry in raw_val:
+                norm = _normalize_ui_scalar(entry)
+                if norm is None or (isinstance(norm, str) and not norm):
+                    continue
+                items.append(norm)
+            cleaned[key] = items
+        else:
+            cleaned[key] = _normalize_ui_scalar(raw_val)
+    return cleaned
+
+
+def _format_ui_field_value(val: Any) -> str:
+    if val is None:
+        return "(none)"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, list):
+        rendered = [str(item).strip() for item in val if str(item).strip()]
+        return ", ".join(rendered) if rendered else "(none)"
+    text = str(val).strip()
+    return text if text else "(empty)"
 
 
 def normalize_question_answer(
@@ -161,6 +199,7 @@ def normalize_question_answer(
 ) -> dict[str, Any]:
     """Validate and normalise a client-submitted answer for a `question` request."""
     multiples = _question_multiples(payload)
+    is_ui_prompt = isinstance(payload.get("ui"), str) and bool(payload["ui"].strip())
 
     if isinstance(raw_answer, str):
         text = raw_answer.strip()
@@ -185,13 +224,47 @@ def normalize_question_answer(
             if isinstance(text, str) and text.strip():
                 result["text"] = text.strip()
             return result
+        if is_ui_prompt and any(
+            key in raw_answer for key in ("button", "value", "values")
+        ):
+            ui_result: dict[str, Any] = {"via": "ui"}
+            raw_button = raw_answer.get("button")
+            if raw_button is not None:
+                if not isinstance(raw_button, str) or not raw_button.strip():
+                    raise ValueError(
+                        "'button' must be a non-empty string when provided"
+                    )
+                ui_result["button"] = raw_button.strip()
+            if "value" in raw_answer and raw_answer["value"] is not None:
+                norm_val = _normalize_ui_scalar(raw_answer["value"])
+                if isinstance(norm_val, str) and not norm_val:
+                    raise ValueError("'value' must not be empty when provided")
+                ui_result["value"] = norm_val
+            if "values" in raw_answer and raw_answer["values"] is not None:
+                ui_result["values"] = _normalize_ui_values(raw_answer["values"])
+            note = raw_answer.get("note")
+            if isinstance(note, str) and note.strip():
+                ui_result["note"] = note.strip()
+            has_content = (
+                "button" in ui_result
+                or "value" in ui_result
+                or bool(ui_result.get("values"))
+                or "note" in ui_result
+            )
+            if not has_content:
+                raise ValueError(
+                    "Interactive UI answer must include a non-empty button, value, values, or note"
+                )
+            return ui_result
         if "text" in raw_answer:
             raw_text = raw_answer["text"]
             if not isinstance(raw_text, str) or not raw_text.strip():
                 raise ValueError("Answer text must be a non-empty string")
             text = raw_text.strip()
             return {"answers": [[text]], "text": text, "via": "answer"}
-        raise ValueError("Question answer object must include 'answers' or 'text'")
+        raise ValueError(
+            "Question answer object must include 'answers', 'text', or interactive UI fields ('button'/'value'/'values')"
+        )
 
     raise ValueError("Invalid question answer format")
 
@@ -202,6 +275,52 @@ def format_question_tool_result(
     """Format a stored question answer as the tool result returned to the model."""
     if answer.get("via") == "message":
         return f"The user replied instead: {answer.get('text', '')}"
+
+    if answer.get("via") == "ui" or any(
+        key in answer for key in ("button", "value", "values")
+    ):
+        ui_lines: list[str] = []
+        button = answer.get("button")
+        top_value = answer.get("value")
+        if isinstance(button, str) and button.strip():
+            if (
+                top_value is not None
+                and str(top_value).strip()
+                and str(top_value).strip() != button.strip()
+            ):
+                ui_lines.append(
+                    f"- Action: {button.strip()} ({_format_ui_field_value(top_value)})"
+                )
+            else:
+                ui_lines.append(f"- Action: {button.strip()}")
+        elif top_value is not None:
+            ui_lines.append(f"- Value: {_format_ui_field_value(top_value)}")
+
+        values = answer.get("values")
+        if isinstance(values, Mapping) and values:
+            labels = (
+                extract_openui_field_labels(payload["ui"])
+                if isinstance(payload.get("ui"), str)
+                else {}
+            )
+            for key, val in values.items():
+                label = labels.get(str(key))
+                heading = (
+                    f"{label} ({key})" if label and label != str(key) else str(key)
+                )
+                ui_lines.append(f"- {heading}: {_format_ui_field_value(val)}")
+
+        prompt_title = payload.get("prompt")
+        header = (
+            f"The user submitted your interactive prompt ({prompt_title.strip()}):"
+            if isinstance(prompt_title, str) and prompt_title.strip()
+            else "The user submitted your interactive prompt:"
+        )
+        body = f"{header}\n" + "\n".join(ui_lines) if ui_lines else header
+        note = answer.get("note")
+        if isinstance(note, str) and note.strip():
+            body = f"{body}\nNote: {note.strip()}"
+        return body
 
     raw_questions = payload.get("questions")
     if isinstance(raw_questions, list):
@@ -288,7 +407,9 @@ def build_deferred_tool_results(
 
 def request_push_preview(request: Any) -> str | None:
     """Short plain-text preview for an `input_needed` push notification."""
-    payload = request.payload if isinstance(getattr(request, "payload", None), dict) else {}
+    payload = (
+        request.payload if isinstance(getattr(request, "payload", None), dict) else {}
+    )
     kind = getattr(request, "kind", None)
     if kind == REQUEST_KIND_QUESTION:
         questions = payload.get("questions")
@@ -301,6 +422,9 @@ def request_push_preview(request: Any) -> str | None:
         single = payload.get("question")
         if isinstance(single, str) and single.strip():
             return single.strip()[:PUSH_PREVIEW_MAX_CHARS]
+        prompt = payload.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            return prompt.strip()[:PUSH_PREVIEW_MAX_CHARS]
         return None
     tool_name = getattr(request, "tool_name", None)
     if isinstance(tool_name, str) and tool_name.strip():

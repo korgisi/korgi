@@ -44,7 +44,6 @@ from src.domain.chat_run.models import (
     STOP_TIMEOUT,
     STOP_USER_ABORT,
 )
-from src.workflow.prompts import GOAL_CONTINUE_NUDGE
 from src.workflow.compaction import (
     compact_messages,
     context_threshold_tokens,
@@ -63,12 +62,14 @@ from src.workflow.events import (
     stream_model_text,
     stream_tool_events,
 )
+from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
+from src.workflow.history import split_trailing_user_prompts_for_deferred_resume
 from src.workflow.payloads import (
     build_step_call_usage,
     build_usage_delta_record,
     usage_totals,
 )
-from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
+from src.workflow.prompts import GOAL_CONTINUE_NUDGE
 from src.workflow.resume import skipped_tool_request
 from src.workflow.run_record import run_cost_usd
 from src.workflow.run_requests import extract_pending_requests
@@ -254,6 +255,13 @@ async def run_step_loop(
         )
         return result.summary_message
 
+    deferred_trailing_user_requests: list[ModelRequest] = []
+    if initial_history and deps.deferred_tool_results is not None:
+        (
+            initial_history,
+            deferred_trailing_user_requests,
+        ) = split_trailing_user_prompts_for_deferred_resume(initial_history)
+
     if initial_history and deps.deferred_tool_results is None:
         prompt_tokens = 0 if deps.resuming else estimate_message_tokens(prompt_request)
         initial_tokens = estimate_messages_tokens(initial_history) + prompt_tokens
@@ -340,7 +348,10 @@ async def run_step_loop(
             goal_id=getattr(deps, "goal_id", None),
             goal_objective=getattr(deps, "goal_objective", None),
             goal_verifier=getattr(deps, "goal_verifier", None),
-            on_goal_verified=on_goal_verified if getattr(deps, "goal_active", False) else None,
+            on_goal_verified=on_goal_verified
+            if getattr(deps, "goal_active", False)
+            else None,
+            client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
         ),
         **iter_kwargs,
     ) as agent_run:
@@ -634,6 +645,18 @@ async def run_step_loop(
                     await deps.faults.checkpoint(AFTER_TOOL_BEFORE_STORE, deps.run_id)
                     completed_steps.append(next_node.request)
                     await persist_now()
+                    if deferred_trailing_user_requests:
+                        if next_node.request.parts:
+                            agent_run.ctx.state.message_history.append(
+                                next_node.request
+                            )
+                        agent_run.ctx.state.message_history.extend(
+                            deferred_trailing_user_requests[:-1]
+                        )
+                        next_node = ModelRequestNode(
+                            request=deferred_trailing_user_requests[-1]
+                        )
+                        deferred_trailing_user_requests = []
 
                     full_context = [
                         *agent_run.ctx.state.message_history,

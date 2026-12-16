@@ -1,0 +1,32 @@
+id: hitl.question-rejects-form-only-answer
+version: 1
+description: Submitting a UI form-only answer payload (button/value/values without answers or text) to an ordinary question request is rejected with invalid_answer and leaves the request pending in waiting_input.
+tags: [human-in-the-loop, openui]
+prompt: Deploy my service now.
+turns:
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: Which environment should I deploy to?
+              header: Environment
+              options:
+                - label: Staging
+                - label: Production
+  - text: "Should not reach continuation when answer is invalid."
+answers:
+  - button: Deploy
+    values:
+      env: Production
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: invalid_answer
+  answer_error_contains: "Question answer object must include"
+  resumed: false
+  status: waiting_input
+  model_calls: 1
+  tool_calls: [question]
+  tools_executed: [question]
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  persisted_kinds: [request, response]

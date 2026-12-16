@@ -83,6 +83,7 @@ class TestWorkflowAgents(unittest.TestCase):
                 "ask_bot",
                 "hand_off_to_bot",
                 "goal_complete",
+                "ui_prompt",
             },
         )
         self.assertEqual(chat_kwargs["output_type"], [str, DeferredToolRequests])
@@ -135,10 +136,18 @@ class TestWorkflowAgents(unittest.TestCase):
                 "todo_read",
                 "question",
                 "goal_complete",
+                "ui_prompt",
             )
         ]
         incognito_ctx = SimpleNamespace(deps=RunDeps(thread_id="c1", incognito=True))
         normal_ctx = SimpleNamespace(deps=RunDeps(thread_id="c1", incognito=False))
+        openui_ctx = SimpleNamespace(
+            deps=RunDeps(
+                thread_id="c1",
+                incognito=False,
+                client_capabilities=("openui-v1",),
+            )
+        )
         goal_ctx = SimpleNamespace(
             deps=RunDeps(thread_id="c1", incognito=False, goal_id="g1")
         )
@@ -148,6 +157,9 @@ class TestWorkflowAgents(unittest.TestCase):
         )
         visible_normal = asyncio.run(
             agents.hide_incognito_tools(normal_ctx, tool_defs)  # type: ignore[arg-type]
+        )
+        visible_openui = asyncio.run(
+            agents.hide_incognito_tools(openui_ctx, tool_defs)  # type: ignore[arg-type]
         )
         visible_goal = asyncio.run(
             agents.hide_incognito_tools(goal_ctx, tool_defs)  # type: ignore[arg-type]
@@ -169,4 +181,5 @@ class TestWorkflowAgents(unittest.TestCase):
                 "question",
             ],
         )
+        self.assertIn("ui_prompt", [tool.name for tool in visible_openui])
         self.assertIn("goal_complete", [tool.name for tool in visible_goal])

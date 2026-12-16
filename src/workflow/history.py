@@ -88,9 +88,7 @@ def user_parts_from_content(content: Mapping[str, Any] | None) -> list[dict[str,
     return parts
 
 
-def attribute_bot_response(
-    message: ModelMessage, bot_name: str
-) -> ModelMessage:
+def attribute_bot_response(message: ModelMessage, bot_name: str) -> ModelMessage:
     """Prefix the first non-empty text part of a peer bot's `ModelResponse`
     with `[Bot: <Name>]: ` so the current speaker distinguishes peer turns
     from its own."""
@@ -162,6 +160,132 @@ def interrupted_tool_return_part(call: ToolCallPart) -> ToolReturnPart:
     )
 
 
+def order_tool_returns_before_user_prompts(
+    messages: Sequence[ModelMessage],
+) -> list[ModelMessage]:
+    """Keep every tool return for an assistant `ModelResponse` ahead of any
+    interleaved `UserPromptPart` in the contiguous `ModelRequest` block that
+    follows it.
+
+    A partial chat-message answer during a mixed `waiting_input` pause stores
+    the answered tool return and the user's message before sibling deferred
+    calls (`ui_prompt` / `permission`) resolve; strict providers require all
+    tool returns for a tool-calling assistant turn to precede the next user
+    message.
+    """
+    ordered: list[ModelMessage] = []
+    total = len(messages)
+    i = 0
+    while i < total:
+        message = messages[i]
+        ordered.append(message)
+        if not isinstance(message, ModelResponse):
+            i += 1
+            continue
+
+        call_ids = {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, ToolCallPart) and part.tool_call_id
+        }
+        if not call_ids:
+            i += 1
+            continue
+
+        j = i + 1
+        while j < total and isinstance(messages[j], ModelRequest):
+            j += 1
+
+        block = messages[i + 1 : j]
+        saw_non_matching = False
+        needs_reorder = False
+        for req in block:
+            for part in req.parts:
+                is_matching = (
+                    isinstance(part, (ToolReturnPart, RetryPromptPart))
+                    and part.tool_call_id in call_ids
+                )
+                if is_matching:
+                    if saw_non_matching:
+                        needs_reorder = True
+                        break
+                else:
+                    saw_non_matching = True
+            if needs_reorder:
+                break
+
+        if not needs_reorder:
+            ordered.extend(block)
+        else:
+            tool_reqs: list[ModelRequest] = []
+            other_reqs: list[ModelRequest] = []
+            for req in block:
+                matching = [
+                    part
+                    for part in req.parts
+                    if isinstance(part, (ToolReturnPart, RetryPromptPart))
+                    and part.tool_call_id in call_ids
+                ]
+                remaining = [
+                    part
+                    for part in req.parts
+                    if not (
+                        isinstance(part, (ToolReturnPart, RetryPromptPart))
+                        and part.tool_call_id in call_ids
+                    )
+                ]
+                if matching and not remaining:
+                    tool_reqs.append(req)
+                elif remaining and not matching:
+                    other_reqs.append(req)
+                else:
+                    if matching:
+                        tool_reqs.append(replace(req, parts=matching))
+                    if remaining:
+                        other_reqs.append(replace(req, parts=remaining))
+            ordered.extend(tool_reqs)
+            ordered.extend(other_reqs)
+
+        i = j
+
+    return ordered
+
+
+def split_trailing_user_prompts_for_deferred_resume(
+    messages: Sequence[ModelMessage],
+) -> tuple[list[ModelMessage], list[ModelRequest]]:
+    """Separate `UserPromptPart`s appearing after the last `ModelResponse` so
+    `DeferredToolResults` appends remaining `ToolReturnPart`s directly after
+    that response before re-attaching the user prompt(s)."""
+    last_resp_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[idx], ModelResponse):
+            last_resp_idx = idx
+            break
+    if last_resp_idx < 0 or last_resp_idx == len(messages) - 1:
+        return list(messages), []
+
+    prefix = list(messages[: last_resp_idx + 1])
+    kept_tail: list[ModelMessage] = []
+    trailing_users: list[ModelRequest] = []
+    for msg in messages[last_resp_idx + 1 :]:
+        if not isinstance(msg, ModelRequest):
+            kept_tail.append(msg)
+            continue
+        user_parts = [part for part in msg.parts if isinstance(part, UserPromptPart)]
+        other_parts = [
+            part for part in msg.parts if not isinstance(part, UserPromptPart)
+        ]
+        if not user_parts:
+            kept_tail.append(msg)
+        elif not other_parts:
+            trailing_users.append(msg)
+        else:
+            kept_tail.append(replace(msg, parts=other_parts))
+            trailing_users.append(replace(msg, parts=user_parts))
+    return [*prefix, *kept_tail], trailing_users
+
+
 def repair_orphaned_tool_calls(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """Close any unresolved `ToolCallPart` in `messages` with a synthetic
     interrupted `ToolReturnPart` so the history is valid for a new turn.
@@ -171,6 +295,7 @@ def repair_orphaned_tool_calls(messages: Sequence[ModelMessage]) -> list[ModelMe
     refuses to append a new `UserPromptPart` when history has unprocessed tool
     calls, and model providers reject unpaired `tool_calls`.
     """
+    messages = order_tool_returns_before_user_prompts(messages)
     repaired: list[ModelMessage] = []
     total = len(messages)
     i = 0
@@ -238,7 +363,7 @@ def prepare_chat_history(
     `plan_resume` inspects the resumed run's uncompacted tail directly.
     """
     if resume and run_compacted:
-        return list(messages)
+        return order_tool_returns_before_user_prompts(messages)
     return repair_orphaned_tool_calls(messages)
 
 

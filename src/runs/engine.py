@@ -25,6 +25,7 @@ import contextvars
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from datetime import datetime
 from typing import Any
 
 from pydantic_ai import DeferredToolResults
@@ -215,7 +216,9 @@ class RunEngine:
         for chats with either a `waiting_input` question or no non-terminal run."""
         ids = await ChatRunRepository.interrupt_running(INTERRUPTED_ERROR)
         if ids:
-            logger.warning("Marked %s run(s) interrupted by a restart: %s", len(ids), ids)
+            logger.warning(
+                "Marked %s run(s) interrupted by a restart: %s", len(ids), ids
+            )
         reset_count = await MessageRepository.reset_starting_to_queued()
         if reset_count:
             logger.info("Restored %s queued message(s) after restart", reset_count)
@@ -241,7 +244,10 @@ class RunEngine:
                 await self._wait_until_ready(active)
                 if job.chat_id in self._reserved_chats:
                     return StartResult("busy")
-                if active.finished.is_set() and self._by_chat.get(job.chat_id) is not active:
+                if (
+                    active.finished.is_set()
+                    and self._by_chat.get(job.chat_id) is not active
+                ):
                     continue
                 return await self._enqueue_for_run(job, active.id, active)
 
@@ -289,6 +295,7 @@ class RunEngine:
         *,
         timezone: str | None = None,
         limits: RunLimits | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> ResumeResult:
         """Continue an `interrupted` run from its stored steps."""
         existing = self._by_id.get(run_id)
@@ -374,6 +381,7 @@ class RunEngine:
                 timezone=timezone,
                 limits=limits,
                 deferred_tool_results=deferred_results,
+                client_capabilities=tuple(client_capabilities),
             ),
             name=f"run-resume:{run.id}",
             context=contextvars.copy_context(),
@@ -389,6 +397,7 @@ class RunEngine:
         answer: Any,
         timezone: str | None = None,
         limits: RunLimits | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> AnswerResult:
         """Record an answer for a pending `question` `run_request` and resume
         the run once every pending request of the run has been answered."""
@@ -410,13 +419,16 @@ class RunEngine:
             )
 
         try:
-            outcome, chat_run, answered, status_detail = (
-                await ChatRunRepository.answer_waiting_request(
-                    run_id,
-                    user_id=user_id,
-                    request_id=request_id,
-                    normalize_answer=normalize,
-                )
+            (
+                outcome,
+                chat_run,
+                answered,
+                status_detail,
+            ) = await ChatRunRepository.answer_waiting_request(
+                run_id,
+                user_id=user_id,
+                request_id=request_id,
+                normalize_answer=normalize,
             )
         except ValueError as exc:
             return AnswerResult("invalid_answer", error=str(exc))
@@ -503,6 +515,7 @@ class RunEngine:
                 timezone=timezone,
                 limits=limits,
                 deferred_tool_results=deferred_results,
+                client_capabilities=tuple(client_capabilities),
             ),
             name=f"run-resume:{run.id}",
             context=contextvars.copy_context(),
@@ -683,6 +696,7 @@ class RunEngine:
                 model_id=job.model_id,
                 timezone=job.timezone,
                 is_incognito=job.is_incognito,
+                client_capabilities=job.client_capabilities,
             )
             try:
                 row, created = await MessageRepository.enqueue(record)
@@ -718,8 +732,20 @@ class RunEngine:
             waiting_run_id=None if active is not None else target_run_id,
         )
 
+    @staticmethod
+    def _is_ui_prompt_request(req: Any) -> bool:
+        return (
+            getattr(req, "kind", None) == REQUEST_KIND_QUESTION
+            and isinstance(getattr(req, "payload", None), dict)
+            and bool(req.payload.get("ui"))
+        )
+
     async def _handle_waiting_run(
-        self, waiting: ChatRun, job: RunJob
+        self,
+        waiting: ChatRun,
+        job: RunJob,
+        *,
+        queued_created_at: datetime | None = None,
     ) -> StartResult:
         if job.chat_id in self._reserved_chats:
             if job.from_queue:
@@ -733,16 +759,58 @@ class RunEngine:
                 return StartResult("busy", self._by_chat.get(job.chat_id))
             return await self._enqueue_for_run(job, waiting.id, None)
 
+        existing: Message | None = None
         if not job.from_queue:
             existing = await MessageRepository.get_by_id(job.id)
-            if existing is not None and (
-                existing.chat_id != job.chat_id
-                or existing.user_id != job.user_id
-                or existing.queue_status
-                not in (QUEUE_STATUS_QUEUED, QUEUE_STATUS_STARTING)
-            ):
-                return StartResult("duplicate")
+            if existing is not None:
+                if (
+                    existing.chat_id != job.chat_id
+                    or existing.user_id != job.user_id
+                    or existing.queue_status
+                    not in (QUEUE_STATUS_QUEUED, QUEUE_STATUS_STARTING)
+                ):
+                    return StartResult("duplicate")
+                if queued_created_at is None:
+                    queued_created_at = getattr(existing, "created_at", None)
 
+        has_ordinary_question = any(
+            not self._is_ui_prompt_request(req) for req in questions
+        )
+        if has_ordinary_question:
+            # In a mixed wait (ordinary question + interactive form), an
+            # untargeted chat message answers only the ordinary question(s) so
+            # the user still gets to submit (or separately override) the form.
+            eligible_questions = [
+                req for req in questions if not self._is_ui_prompt_request(req)
+            ]
+        else:
+            eligible_questions = [
+                req
+                for req in questions
+                if queued_created_at is None
+                or getattr(req, "created_at", None) is None
+                or queued_created_at >= req.created_at
+            ]
+        if not eligible_questions:
+            if job.from_queue:
+                await self._restore_starting_row(job.id, job.chat_id)
+                return StartResult("busy", self._by_chat.get(job.chat_id))
+            if existing is not None:
+                existing_mode: QueueMode = (
+                    existing.queue_mode
+                    if existing.queue_mode in ("steer", "queue")
+                    else job.mode
+                )
+                return StartResult(
+                    "queued",
+                    None,
+                    queued_message_id=existing.id,
+                    queue_mode=existing_mode,
+                    waiting_run_id=waiting.id,
+                )
+            return await self._enqueue_for_run(job, waiting.id, None)
+
+        eligible_ids = [req.id for req in eligible_questions]
         chat = await ChatRepository.get_chat(job.chat_id)
         if chat is None or chat.user_id != job.user_id:
             if job.from_queue:
@@ -761,19 +829,22 @@ class RunEngine:
             parts=user_parts,
         )
         try:
-            answered, has_remaining, resumed = (
-                await ChatRunRepository.answer_waiting_questions(
-                    waiting.id,
-                    chat_id=job.chat_id,
-                    user_id=job.user_id,
+            (
+                answered,
+                has_remaining,
+                resumed,
+            ) = await ChatRunRepository.answer_waiting_questions(
+                waiting.id,
+                chat_id=job.chat_id,
+                user_id=job.user_id,
+                prompt=prompt,
+                build_tool_return=lambda reqs: build_question_answer_tool_message(
+                    message_id=f"question-answer:{job.id}",
+                    requests=reqs,
                     prompt=prompt,
-                    build_tool_return=lambda reqs: build_question_answer_tool_message(
-                        message_id=f"question-answer:{job.id}",
-                        requests=reqs,
-                        prompt=prompt,
-                    ),
-                    user_message=user_msg,
-                )
+                ),
+                user_message=user_msg,
+                request_ids=eligible_ids,
             )
         except DuplicateMessageIdError:
             return StartResult("duplicate")
@@ -848,6 +919,18 @@ class RunEngine:
         run.steer_event.set()
         self._register(run)
 
+        try:
+            run_rows = await MessageRepository.list_run_rows(waiting.id)
+            resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
+            all_answered = await RunRequestRepository.list_answered(waiting.id)
+            deferred_results = build_deferred_tool_results(all_answered, resolved)
+        except BaseException:
+            self._finish_unstarted(run)
+            await self._recover_unstarted_running(
+                waiting.id, "Run chat-reply resume failed before starting"
+            )
+            raise
+
         run.task = asyncio.create_task(
             self._execute_resumed(
                 run,
@@ -855,7 +938,9 @@ class RunEngine:
                 chat,
                 timezone=job.timezone,
                 limits=job.limits,
+                deferred_tool_results=deferred_results,
                 initial_events=initial_events,
+                client_capabilities=job.client_capabilities,
             ),
             name=f"run-resume:{run.id}",
             context=contextvars.copy_context(),
@@ -869,13 +954,20 @@ class RunEngine:
         )
         queued_run = (
             metadata.get("queuedRun")
-            if isinstance(metadata, dict) and isinstance(metadata.get("queuedRun"), dict)
+            if isinstance(metadata, dict)
+            and isinstance(metadata.get("queuedRun"), dict)
             else {}
         )
         parts = user_parts_from_content(row.content)
         prompt = prompt_text_from_content(row.content)
         mode: QueueMode = (
             row.queue_mode if row.queue_mode in ("steer", "queue") else "queue"
+        )
+        raw_caps = queued_run.get("clientCapabilities")
+        caps = (
+            tuple(str(c) for c in raw_caps if isinstance(c, str) and c)
+            if isinstance(raw_caps, list)
+            else ()
         )
         return RunJob(
             id=row.id,
@@ -890,6 +982,7 @@ class RunEngine:
             mode=mode,
             from_queue=True,
             prompt=prompt,
+            client_capabilities=caps,
         )
 
     async def _advance_chat_queue(
@@ -911,20 +1004,48 @@ class RunEngine:
                 waiting = await ChatRunRepository.get_waiting_for_chat(chat_id)
                 if waiting is not None:
                     pending = await RunRequestRepository.list_pending(waiting.id)
-                    if not any(req.kind == REQUEST_KIND_QUESTION for req in pending):
+                    question_reqs = [
+                        req for req in pending if req.kind == REQUEST_KIND_QUESTION
+                    ]
+                    if not question_reqs:
                         return None
+                    has_ordinary_question = any(
+                        not self._is_ui_prompt_request(req) for req in question_reqs
+                    )
+                    if has_ordinary_question:
+                        min_created_at = None
+                    else:
+                        ui_prompt_times = [
+                            req.created_at
+                            for req in question_reqs
+                            if getattr(req, "created_at", None) is not None
+                        ]
+                        min_created_at = (
+                            min(ui_prompt_times) if ui_prompt_times else None
+                        )
                     gen = self._queue_gen.get(chat_id, 0)
-                    row = await MessageRepository.claim_next_queued_human(chat_id)
+                    row = (
+                        await MessageRepository.claim_next_queued_human(
+                            chat_id, created_after=min_created_at
+                        )
+                        if min_created_at is not None
+                        else await MessageRepository.claim_next_queued_human(chat_id)
+                    )
                     if row is None:
                         if (
-                            self._queue_gen.get(chat_id, 0) == gen
+                            min_created_at is None
+                            and self._queue_gen.get(chat_id, 0) == gen
                             and chat_id not in self._handoff_queued_chats
                         ):
                             self._queued_chats.discard(chat_id)
                         return None
                     queued_job = self._run_job_from_queued_row(row)
                     try:
-                        result = await self._handle_waiting_run(waiting, queued_job)
+                        result = await self._handle_waiting_run(
+                            waiting,
+                            queued_job,
+                            queued_created_at=getattr(row, "created_at", None),
+                        )
                     except BaseException:
                         # Only restores if the row is still `starting` (before commit).
                         await self._restore_starting_row(row.id, chat_id)
@@ -933,6 +1054,12 @@ class RunEngine:
                         # Another request answered the question concurrently and
                         # our claim was restored to `queued`; recheck current state.
                         continue
+                    if result.kind == "answered" and result.run is None:
+                        # Answering all ordinary questions in a mixed wait leaves
+                        # only untargeted interactive forms (or permissions)
+                        # pending; stop draining so a second queued message
+                        # cannot auto-close the remaining form.
+                        return None
                     return result.run
 
                 if check_non_terminal and await ChatRunRepository.has_non_terminal_run(
@@ -1050,6 +1177,8 @@ class RunEngine:
             extra_kwargs["bot_id"] = admitted.bot_id
             extra_kwargs["bot_name"] = admitted.bot_name
             extra_kwargs["bot_persona"] = admitted.bot_persona
+        if job.client_capabilities:
+            extra_kwargs["client_capabilities"] = job.client_capabilities
         async for chunk in self._source(
             stream_id=run.id,
             prompt=admitted.prompt,
@@ -1082,6 +1211,7 @@ class RunEngine:
         limits: RunLimits | None,
         initial_events: Sequence[str] = (),
         deferred_tool_results: DeferredToolResults | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> None:
         outcome = RunOutcome("failed", incognito=bool(chat.is_incognito))
         try:
@@ -1094,6 +1224,7 @@ class RunEngine:
                     limits=limits,
                     initial_events=initial_events,
                     deferred_tool_results=deferred_tool_results,
+                    client_capabilities=client_capabilities,
                 )
         except asyncio.CancelledError:
             raise
@@ -1126,6 +1257,7 @@ class RunEngine:
         limits: RunLimits | None,
         initial_events: Sequence[str] = (),
         deferred_tool_results: DeferredToolResults | None = None,
+        client_capabilities: Sequence[str] = (),
     ) -> RunOutcome:
         publish_run_status(run.user_id, run.chat_id, run.id, "running")
         goal_id = getattr(chat_run, "goal_id", None)
@@ -1164,6 +1296,8 @@ class RunEngine:
             extra_kwargs["limits"] = limits
         if goal_id is not None:
             extra_kwargs["goal_id"] = goal_id
+        if client_capabilities:
+            extra_kwargs["client_capabilities"] = tuple(client_capabilities)
         async for chunk in self._source(
             stream_id=run.id,
             prompt="",

@@ -1,0 +1,39 @@
+id: openui.ui-prompt-invalid-dsl-repaired
+version: 1
+description: When ui_prompt is called without interactive controls or with malformed openui-lang, ModelRetry guides the model to self-repair before pausing for user input.
+tags: [openui, human-in-the-loop]
+client_capabilities: [openui-v1]
+prompt: Pick a notification cadence for me.
+turns:
+  - tool_calls:
+      - name: ui_prompt
+        args:
+          prompt: Choose cadence
+          ui: |
+            info = Text("Passive block with no controls")
+            root = Stack([info])
+  - tool_calls:
+      - name: ui_prompt
+        args:
+          prompt: Choose cadence
+          ui: |
+            cadence = Choice("cadence", "Notification cadence", ["Daily", "Weekly"], multiple=false)
+            btn = Button("Save", value="save", tone="primary")
+            root = Stack([cadence, btn])
+  - text: "Saved Weekly notification cadence."
+answers:
+  - button: Save
+    values:
+      cadence: Weekly
+expect:
+  interrupted_status: waiting_input
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [ui_prompt, ui_prompt]
+  tools_executed: [ui_prompt, ui_prompt]
+  retry_tools: [ui_prompt]
+  pending_request_kinds: [question]
+  pending_request_tools: [ui_prompt]
+  tool_returns_contain: ["Notification cadence (cadence): Weekly"]
+  final_text_contains: "Saved Weekly"

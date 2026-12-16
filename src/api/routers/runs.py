@@ -47,6 +47,12 @@ async def send_message(
     x_timezone: Annotated[
         str | None, Header(description="IANA timezone of the user, e.g. `Europe/Ljubljana`.")
     ] = None,
+    x_korgi_capabilities: Annotated[
+        str | None,
+        Header(
+            description="Comma-separated client UI capabilities, e.g. `openui-v1`."
+        ),
+    ] = None,
 ):
     """Starts a run in the chat (created on its first message) and streams its
     output. While another run owns the chat, the message is queued (`steer`
@@ -54,7 +60,9 @@ async def send_message(
     and the active run's stream is returned (`x-active-run-id`,
     `x-queued-message-id`). If a pending question is open, the message answers
     it and resumes the run."""
-    return run_stream_response(await service.send(chat_id, user.id, body, x_timezone))
+    return run_stream_response(
+        await service.send(chat_id, user.id, body, x_timezone, x_korgi_capabilities)
+    )
 
 
 @router.get(
@@ -167,12 +175,20 @@ async def answer_run_request(
         str | None,
         Header(description="IANA timezone of the user, e.g. `Europe/Ljubljana`."),
     ] = None,
+    x_korgi_capabilities: Annotated[
+        str | None,
+        Header(
+            description="Comma-separated client UI capabilities, e.g. `openui-v1`."
+        ),
+    ] = None,
 ):
     """Records the answer for a pending `question` `run_request`. Once every
     pending request of the run is answered, resumes the run and streams its
     output."""
     return run_stream_response(
-        await service.answer(run_id, user.id, body, x_timezone)
+        await service.answer(
+            run_id, user.id, body, x_timezone, x_korgi_capabilities
+        )
     )
 
 
@@ -194,7 +210,15 @@ async def resume_run(
         str | None,
         Header(description="IANA timezone of the user, e.g. `Europe/Ljubljana`."),
     ] = None,
+    x_korgi_capabilities: Annotated[
+        str | None,
+        Header(
+            description="Comma-separated client UI capabilities, e.g. `openui-v1`."
+        ),
+    ] = None,
 ):
     """Continues an `interrupted` run from its stored steps and streams its
     output."""
-    return run_stream_response(await service.resume(run_id, user.id, x_timezone))
+    return run_stream_response(
+        await service.resume(run_id, user.id, x_timezone, x_korgi_capabilities)
+    )

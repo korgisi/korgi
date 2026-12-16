@@ -17,8 +17,9 @@ instance across every subsequent request.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cache
+
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -26,17 +27,17 @@ from pydantic_ai_skills import SkillsCapability
 
 from src.core.chat_model import default_chat_model, small_model
 from src.core.config import SKILLS_DIR
+from src.core.openui import supports_openui
 from src.deps import RunDeps
 from src.workflow import prompts
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.tool_errors import ToolErrorRepair
 
-
 RETRIEVAL_MODEL = "openrouter:~google/gemini-flash-latest"
 
 
 async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> str:
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     user_tz = ctx.deps.timezone or "UTC"
     return f"Current UTC time: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, User timezone: {user_tz}"
 
@@ -61,6 +62,9 @@ GOAL_ONLY_TOOLS = frozenset({"goal_complete"})
 # Tools exposed only inside a Korgi bot's canonical conversation.
 BOT_ONLY_TOOLS = frozenset({"routine"})
 
+# Tools exposed only when the connected client supports `openui-lang` v1.
+OPENUI_ONLY_TOOLS = frozenset({"ui_prompt"})
+
 
 async def _context_instructions(ctx: RunContext[RunDeps]) -> str:
     return ctx.deps.context_instructions or ""
@@ -77,6 +81,8 @@ async def hide_incognito_tools(
         hidden.update(GOAL_ONLY_TOOLS)
     if not ctx.deps.bot_id:
         hidden.update(BOT_ONLY_TOOLS)
+    if not supports_openui(ctx.deps.client_capabilities):
+        hidden.update(OPENUI_ONLY_TOOLS)
     if hidden:
         return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
     return tool_defs

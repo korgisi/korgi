@@ -92,6 +92,7 @@ class ChatDetail(ChatSummary):
     messages: list[ChatMessage]
     queued_messages: list[QueuedMessage] = Field(default_factory=list)
     pending_requests: list[PendingRunRequest] = Field(default_factory=list)
+    answered_requests: list[PendingRunRequest] = Field(default_factory=list)
     todos: list[TodoItem] = Field(default_factory=list)
     active_goal: GoalDetail | None = Field(
         default=None,

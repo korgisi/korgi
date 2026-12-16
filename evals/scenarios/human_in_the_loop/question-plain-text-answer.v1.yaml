@@ -1,0 +1,32 @@
+id: hitl.question-plain-text-answer
+version: 1
+description: An ordinary question request accepts a plain text answer, normalizes it, and resumes the waiting run to completion.
+tags: [human-in-the-loop]
+prompt: Deploy my service now.
+turns:
+  - tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: Which environment should I deploy to?
+              header: Environment
+              options:
+                - label: Staging
+                - label: Production
+  - text: "Deploying to Production now."
+answers:
+  - "Production"
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [question]
+  tools_executed: [question]
+  pending_request_kinds: [question]
+  pending_request_tools: [question]
+  tool_returns_contain: ["Production"]
+  message_kinds: [response, request, response]
+  final_text_contains: "Deploying to Production"

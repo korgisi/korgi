@@ -55,7 +55,7 @@ class SendMessageRequest(ApiModel):
 
 
 class PendingRunRequest(ApiModel):
-    """A pending question or permission ask waiting for the user's answer."""
+    """A question, interactive UI prompt, or permission ask on a run."""
 
     id: str
     run_id: str
@@ -64,7 +64,9 @@ class PendingRunRequest(ApiModel):
     tool_call_id: str | None
     tool_name: str | None
     payload: dict[str, Any]
+    answer: dict[str, Any] | None = None
     created_at: UtcDateTime
+    answered_at: UtcDateTime | None = None
 
 
 class RunAnswerRequest(ApiModel):
@@ -79,8 +81,9 @@ class RunAnswerRequest(ApiModel):
             "Answer payload for a `question` request: a list of answers per "
             "question (each a list of selected option labels or custom text), "
             "a single string or list for a single question (or one string per "
-            "question for multi-question requests), or an object with "
-            "`answers` / `text` and optional `note`."
+            "question for multi-question requests), an object with `answers` / "
+            "`text` and optional `note`, or an interactive UI form response "
+            "`{ button?, value?, values?, note? }`."
         ),
     )
 

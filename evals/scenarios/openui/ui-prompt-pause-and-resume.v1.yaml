@@ -1,0 +1,48 @@
+id: openui.ui-prompt-pause-and-resume
+version: 1
+description: With openui-v1 advertised, the model receives openui-lang instructions, calls ui_prompt with a multi-control interactive form, pauses in waiting_input, and resumes with structured field values.
+tags: [critical, openui, human-in-the-loop]
+client_capabilities: [openui-v1]
+prompt: Help me configure my new deployment environment.
+turns:
+  - tool_calls:
+      - name: ui_prompt
+        args:
+          prompt: Configure deployment environment
+          ui: |
+            plan = Choice("plan", "Select tier", ["Starter", "Pro", "Enterprise"], multiple=false, default="Pro")
+            budget = Slider("budget", "Monthly budget", 100, 5000, step=100, default=1500, unit="$")
+            launch = DateInput("launch_date", "Launch date", mode="date")
+            slug = Input("slug", "Environment slug", placeholder="prod-eu")
+            submit = Button("Provision", value="provision", tone="primary")
+            card = Card("Deployment Setup", [plan, budget, launch, slug, submit])
+            root = Stack([card])
+  - text: "Provisioning Pro environment prod-eu with a $2,500 budget for 2026-12-20."
+answers:
+  - button: Provision
+    value: provision
+    values:
+      plan: Pro
+      budget: 2500
+      launch_date: "2026-12-20"
+      slug: prod-eu
+    note: Enable EU region replicas
+expect:
+  interrupted_status: waiting_input
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [ui_prompt]
+  tools_executed: [ui_prompt]
+  pending_request_kinds: [question]
+  pending_request_tools: [ui_prompt]
+  instructions_contain: ["openui-lang", "ui_prompt"]
+  tool_returns_contain:
+    - "Action: Provision"
+    - "Select tier (plan): Pro"
+    - "Monthly budget (budget): 2500"
+    - "Launch date (launch_date): 2026-12-20"
+    - "Environment slug (slug): prod-eu"
+    - "Note: Enable EU region replicas"
+  message_kinds: [response, request, response]
+  final_text_contains: "Provisioning Pro environment"

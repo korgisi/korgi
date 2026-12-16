@@ -157,6 +157,7 @@ def build_queued_message(
     timezone: str | None = None,
     is_incognito: bool = False,
     target_bot_id: str | None = None,
+    client_capabilities: Sequence[str] = (),
 ) -> QueuedMessageRecord:
     """Build a queued `message` row tied to `run_id` so it survives restarts."""
     ui_parts = [part for part in parts or [] if isinstance(part, dict)]
@@ -171,6 +172,8 @@ def build_queued_message(
         queued_run["timezone"] = timezone
     if is_incognito:
         queued_run["isIncognito"] = True
+    if client_capabilities:
+        queued_run["clientCapabilities"] = list(client_capabilities)
     if queued_run:
         metadata["queuedRun"] = queued_run
     request = ModelRequest(

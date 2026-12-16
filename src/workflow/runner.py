@@ -88,6 +88,7 @@ from src.workflow.payloads import extract_generated_files
 from src.workflow.history import (
     dump_model_message,
     load_model_message,
+    order_tool_returns_before_user_prompts,
     prepare_chat_history,
     rows_to_model_messages,
     user_parts_from_content,
@@ -177,6 +178,7 @@ async def workflow_sse_source(
     tool_metadata: dict[str, dict[str, Any]] | None = None,
     toolsets: Sequence[Any] | None = None,
     faults: FaultInjector = NO_FAULTS,
+    client_capabilities: Sequence[str] = (),
 ) -> AsyncIterator[str]:
     """Run (or resume) the workflow for `thread_id` and yield each AI-SDK SSE
     payload string.
@@ -349,12 +351,14 @@ async def workflow_sse_source(
         else:
             effective_limits = base_limits
 
+    normalized_capabilities = tuple(client_capabilities or ())
     context_instructions = build_chat_instructions(
         persona=persona_content,
         memories=user_memories,
         bot_name=bot_name,
         goal_objective=goal_row.objective if goal_row is not None else None,
         goal_segment=(goal_row.runs_count or 0) + 1 if goal_row is not None else None,
+        client_capabilities=normalized_capabilities,
         trigger=trigger,
     )
 
@@ -576,6 +580,7 @@ async def workflow_sse_source(
             goal_id=goal_id if goal_row is not None else None,
             goal_objective=goal_row.objective if goal_row is not None else None,
             goal_active=goal_row is not None,
+            client_capabilities=normalized_capabilities,
         )
 
         async def persist_run() -> tuple[RunRecord, list[Any]] | None:
@@ -753,6 +758,10 @@ async def workflow_sse_source(
                                             }
                                         )
                                     )
+                        if deferred_tool_results is None and resumed_messages:
+                            resumed_messages = order_tool_returns_before_user_prompts(
+                                resumed_messages
+                            )
                         deps.message_history = [*message_history, *resumed_messages]
                         deps.existing_steps = list(completed_steps)
 
