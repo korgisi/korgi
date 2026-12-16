@@ -13,9 +13,9 @@ permissions:
 
 jobs:
   semgrep-rules:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
         with:
           # Full history so the PR merge base is available for --baseline-commit.
           fetch-depth: 0
