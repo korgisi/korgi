@@ -132,7 +132,7 @@ class TestToChatMessages(unittest.TestCase):
         self.assertEqual(
             assistant.parts,
             [
-                {"type": "text", "text": "Working. Done."},
+                {"type": "text", "text": "Working.\n\nDone."},
                 {"type": "file", "url": "generated/d", "mediaType": "x"},
             ],
         )
@@ -226,7 +226,77 @@ class TestToChatMessages(unittest.TestCase):
         self.assertEqual(message.bookmarked_at, bookmark.created_at)
         self.assertEqual(message.metadata["cost"], 1)
         self.assertEqual(message.metadata["toolCalls"][0]["toolCallId"], "c1")
-        self.assertEqual(message.parts[0], {"type": "text", "text": "Working. Done."})
+        self.assertEqual(
+            message.parts[0], {"type": "text", "text": "Working.\n\nDone."}
+        )
+
+    def test_separates_multi_step_markdown_headings_across_tool_calls(self) -> None:
+        rows = [
+            row(
+                "a",
+                "assistant",
+                1,
+                {
+                    "kind": "response",
+                    "parts": [
+                        {
+                            "part_kind": "text",
+                            "content": "I'll include the complete list so you can see what drives that estimate.",
+                        },
+                        {
+                            "part_kind": "tool-call",
+                            "tool_name": "calculate",
+                            "args": '{"expression":"145+26"}',
+                            "tool_call_id": "c-calc",
+                        },
+                    ],
+                },
+            ),
+            row(
+                "a:1",
+                "assistant",
+                2,
+                {
+                    "kind": "request",
+                    "parts": [
+                        {
+                            "part_kind": "tool-return",
+                            "tool_name": "calculate",
+                            "tool_call_id": "c-calc",
+                            "content": {"result": 171},
+                        }
+                    ],
+                },
+            ),
+            row(
+                "a:2",
+                "assistant",
+                3,
+                {
+                    "kind": "response",
+                    "parts": [
+                        {
+                            "part_kind": "text",
+                            "content": "# Your seven-day family meal plan\n\n- Fresh salmon: **900g**",
+                        }
+                    ],
+                },
+            ),
+        ]
+        (assistant,) = to_chat_messages(rows)
+        self.assertEqual(
+            assistant.parts,
+            [
+                {
+                    "type": "text",
+                    "text": (
+                        "I'll include the complete list so you can see what drives that estimate.\n\n"
+                        "# Your seven-day family meal plan\n\n"
+                        "- Fresh salmon: **900g**"
+                    ),
+                }
+            ],
+        )
 
     def test_shows_data_rows_through_their_ui_data_parts(self) -> None:
         trigger = {"type": "data-scheduled-trigger", "data": {"jobId": "j"}}

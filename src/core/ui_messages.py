@@ -135,14 +135,32 @@ def _user_parts(content: Mapping[str, Any]) -> list[dict[str, Any]]:
     return user_parts_from_content(content)
 
 
+def _join_response_texts(chunks: Sequence[str]) -> str:
+    result = ""
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if not result:
+            result = chunk
+            continue
+        if not result.strip() or not chunk.strip():
+            result += chunk
+            continue
+        result = f"{result.rstrip()}\n\n{chunk.lstrip('\n')}"
+    return result
+
+
 def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    text = "".join(
-        str(part.get("content") or "")
+    step_texts = [
+        "".join(
+            str(part.get("content") or "")
+            for part in _parts(content)
+            if part.get("part_kind") == "text"
+        )
         for content in contents
         if content.get("kind") == "response"
-        for part in _parts(content)
-        if part.get("part_kind") == "text"
-    )
+    ]
+    text = _join_response_texts(step_texts)
     parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
     for content in contents:
         parts.extend(_metadata(content).get("files") or [])
