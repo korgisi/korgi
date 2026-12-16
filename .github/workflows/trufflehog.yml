@@ -19,6 +19,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Dissociate git alternates for container scan
+        run: |
+          if [ -f .git/objects/info/alternates ]; then
+            git repack -a -d
+            rm -f .git/objects/info/alternates
+          fi
+
       - name: Run TruffleHog
         uses: trufflesecurity/trufflehog@v3.97.4
         with:
