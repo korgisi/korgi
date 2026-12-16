@@ -463,14 +463,25 @@ async def emit_text_notice(
 
 
 def collect_response_text(messages: Sequence[ModelMessage]) -> str:
-    """Concatenate every `TextPart` across `ModelResponse` messages."""
-    return "".join(
-        part.content
-        for msg in messages
-        if isinstance(msg, ModelResponse)
-        for part in msg.parts
-        if isinstance(part, TextPart) and part.content
-    )
+    """Concatenate `TextPart`s across `ModelResponse` steps with paragraph breaks."""
+    result = ""
+    for msg in messages:
+        if not isinstance(msg, ModelResponse):
+            continue
+        chunk = "".join(
+            part.content
+            for part in msg.parts
+            if isinstance(part, TextPart) and part.content
+        )
+        if not chunk:
+            continue
+        if not result:
+            result = chunk
+        elif not result.strip() or not chunk.strip():
+            result += chunk
+        else:
+            result = f"{result.rstrip()}\n\n{chunk.lstrip('\n')}"
+    return result
 
 
 async def stream_model_text(
