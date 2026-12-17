@@ -18,6 +18,7 @@ export S3_BUCKET="korgi-review-demo"
 export S3_ACCESS_KEY_ID="..."
 export S3_SECRET_ACCESS_KEY="..."
 export S3_ENDPOINT="https://<account>.r2.cloudflarestorage.com"  # omit for AWS S3
+# export S3_REGION="eu-central-1"                                # optional: defaults to auto with S3_ENDPOINT, us-east-1 for AWS S3
 export PUSH_RELAY_URL="https://push.korgi.si"                    # optional
 
 ./deploy/review-demo/up.sh
@@ -42,4 +43,4 @@ Then revoke the review OpenRouter API key and wipe/drop the throwaway Postgres d
 - **Support URL:** `https://korgi.si/support`
 - **App Privacy Nutrition Label:**
   - **Data Not Linked to You → Identifiers → Device ID → App Functionality** (ephemeral APNs device token relayed in-memory through `push.korgi.si` when push notifications are enabled; never stored).
-  - All chats, memories, credentials, and files stay strictly on the user's self-hosted server.
+  - Chats, memories, and encrypted credentials are stored in the user's configured Postgres database; uploaded and generated attachments are stored in the user's configured S3-compatible bucket (e.g. Cloudflare R2 or AWS S3); prompt content and referenced attachment URLs are sent to the user's configured model provider (OpenRouter) and any remote MCP servers they enable. None of this data passes through Korgi-operated servers.

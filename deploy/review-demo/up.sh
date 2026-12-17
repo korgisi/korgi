@@ -12,8 +12,9 @@ set -euo pipefail
 #   APP_NAME              (default: korgi-review-demo)
 #   ADMIN_USERNAME        (default: reviewer)
 #   ADMIN_PASSWORD        (default: randomly generated)
+#   SECRET_KEY            (optional; reused from existing Fly app or generated once)
 #   S3_ENDPOINT           (e.g. Cloudflare R2 endpoint; omit for AWS S3)
-#   S3_REGION             (default: auto)
+#   S3_REGION             (default: auto when S3_ENDPOINT is set, us-east-1 for AWS S3)
 #   S3_FORCE_PATH_STYLE   (default: false)
 #   PUSH_RELAY_URL        (e.g. https://push.korgi.si; omit to disable push)
 
@@ -24,8 +25,13 @@ FLY_CONFIG="${SCRIPT_DIR}/fly.toml"
 APP_NAME="${APP_NAME:-korgi-review-demo}"
 ADMIN_USERNAME="${ADMIN_USERNAME:-reviewer}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 20)}"
-SECRET_KEY="$(openssl rand -hex 32)"
-S3_REGION="${S3_REGION:-auto}"
+if [ -z "${S3_REGION:-}" ]; then
+  if [ -n "${S3_ENDPOINT:-}" ]; then
+    S3_REGION="auto"
+  else
+    S3_REGION="us-east-1"
+  fi
+fi
 S3_FORCE_PATH_STYLE="${S3_FORCE_PATH_STYLE:-false}"
 PUBLIC_URL="https://${APP_NAME}.fly.dev"
 
@@ -50,14 +56,15 @@ if ! command -v flyctl >/dev/null 2>&1; then
 fi
 
 echo "==> Ensuring Fly app '${APP_NAME}' exists..."
+app_existed=true
 if ! flyctl status --app "${APP_NAME}" >/dev/null 2>&1; then
   flyctl apps create "${APP_NAME}"
+  app_existed=false
 fi
 
 secret_args=(
   "OPENROUTER_API_KEY=${OPENROUTER_API_KEY}"
   "DATABASE_URL=${DATABASE_URL}"
-  "SECRET_KEY=${SECRET_KEY}"
   "ADMIN_USERNAME=${ADMIN_USERNAME}"
   "ADMIN_PASSWORD=${ADMIN_PASSWORD}"
   "PUBLIC_URL=${PUBLIC_URL}"
@@ -67,6 +74,17 @@ secret_args=(
   "S3_REGION=${S3_REGION}"
   "S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE}"
 )
+
+if [ -n "${SECRET_KEY:-}" ]; then
+  secret_args+=("SECRET_KEY=${SECRET_KEY}")
+elif [ "${app_existed}" = false ]; then
+  secret_args+=("SECRET_KEY=$(openssl rand -hex 32)")
+else
+  existing_secrets="$(flyctl secrets list --app "${APP_NAME}" | awk 'NR>1 {print $1}')"
+  if ! printf '%s\n' "${existing_secrets}" | grep -qx "SECRET_KEY"; then
+    secret_args+=("SECRET_KEY=$(openssl rand -hex 32)")
+  fi
+fi
 
 if [ -n "${S3_ENDPOINT:-}" ]; then
   secret_args+=("S3_ENDPOINT=${S3_ENDPOINT}")
