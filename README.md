@@ -27,10 +27,9 @@ Single-process Python 3.12 ([FastAPI](https://fastapi.tiangolo.com) + [Pydantic 
 
 ## Self-Hosting with Docker
 
-Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry by `.github/workflows/docker-publish.yml`:
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry by `.github/workflows/docker-publish.yml` on version tags (`v*`):
 
-- `ghcr.io/korgisi/korgi:latest` (stable releases tagged `v*`, plus semver tags `X.Y.Z`, `X.Y`, `X`)
-- `ghcr.io/korgisi/korgi:edge` (latest commit on `main`)
+- `ghcr.io/korgisi/korgi:latest` (latest stable release, plus semver tags `X.Y.Z`, `X.Y`, `X`)
 
 ### Quick start (Docker Compose)
 

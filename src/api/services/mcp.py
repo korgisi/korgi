@@ -220,11 +220,14 @@ class McpServersService:
                 body.auth_type if body.auth_type is not None else existing.auth_type
             )
             effective_url = body.url if body.url is not None else existing.url
+            url_changed = body.url is not None and body.url != existing.url
             if effective_auth_type == MCP_AUTH_OAUTH and effective_url:
                 self._validate_oauth_server_url(effective_url, path="body.url")
             if body.url is not None and body.auth_type is None:
                 expected_auth_type = existing.auth_type
-            if body.auth_type is not None and body.url is None:
+            if (body.auth_type is not None and body.url is None) or (
+                body.headers is not None
+            ) or url_changed:
                 expected_url = existing.url
 
             update_fields: dict[str, object] = {}
@@ -240,9 +243,14 @@ class McpServersService:
             if body.url is not None:
                 update_fields["url"] = body.url
             if body.headers is not None:
+                # Never carry retained secret headers across a URL change; callers
+                # must supply fresh headers when pointing at a different endpoint.
+                base_headers = {} if url_changed else (existing.headers or {})
                 update_fields["headers"] = merge_server_headers(
-                    server_id, existing.headers or {}, body.headers
+                    server_id, base_headers, body.headers
                 )
+            elif url_changed:
+                update_fields["headers"] = {}
             if body.enabled is not None:
                 update_fields["enabled"] = body.enabled
             if body.auth_type is not None:
