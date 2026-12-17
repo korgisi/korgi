@@ -998,6 +998,9 @@ class McpApiDbCase(MigratedDbTestCase):
         self.assertIsNone(cleared_hdr.last_error)
 
     async def test_repository_update_clears_headers_on_url_change(self) -> None:
+        from src.domain.mcp_server.models import McpServerUpdate
+        from src.domain.mcp_server.repository import McpServerRepository
+
         user_id = await self.user_id()
         create_res = await self.client.post(
             f"{V1}/mcp-servers",
