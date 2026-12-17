@@ -159,10 +159,13 @@ class McpServerRepository:
                 row.last_error = data.last_error
 
             if url_changed:
-                # Never leave OAuth tokens minted for an old endpoint attached
-                # to a different URL, and invalidate any in-flight callback.
+                # Never leave OAuth tokens or retained custom headers created for
+                # an old endpoint attached to a different URL, and invalidate any
+                # in-flight callback.
                 row.oauth_generation = (row.oauth_generation or 0) + 1
                 row.oauth_tokens = None
+                if data.headers is UNSET:
+                    row.headers = {}
                 if row.auth_type == MCP_AUTH_OAUTH:
                     row.auth_state = MCP_AUTH_STATE_NEEDS_AUTH
             if switching_away_from_oauth:

@@ -24,7 +24,7 @@ export PUSH_RELAY_URL="https://push.korgi.si"                    # optional
 ./deploy/review-demo/up.sh
 ```
 
-`up.sh` deploys a single-machine instance with tight per-run cost/step limits (`RUN_MAX_COST_USD=0.25`, `RUN_MAX_STEPS=12`), generates a random password for the `reviewer` account, verifies `/healthz`, and prints the ready-to-paste **App Store Review Notes** block.
+`up.sh` deploys a single-machine instance with tight per-run cost/step limits (`RUN_MAX_COST_USD=0.25`, `RUN_MAX_STEPS=12`), generates a random password for the `reviewer` account, verifies `/healthz`, and prints the ready-to-paste **App Store Review Notes** block. Do not pre-configure real MCP credentials or personal secrets on the shared demo instance.
 
 ## Tear down
 

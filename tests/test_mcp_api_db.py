@@ -997,6 +997,53 @@ class McpApiDbCase(MigratedDbTestCase):
         self.assertEqual(cleared_hdr.auth_state, "none")
         self.assertIsNone(cleared_hdr.last_error)
 
+    async def test_repository_update_clears_headers_on_url_change(self) -> None:
+        user_id = await self.user_id()
+        create_res = await self.client.post(
+            f"{V1}/mcp-servers",
+            headers=self.auth,
+            json={
+                "name": "Header Guard",
+                "url": "https://origin-a.example.test/mcp",
+                "authType": "headers",
+                "headers": {"Authorization": "Bearer secret-origin-a"},
+                "enabled": False,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201, create_res.text)
+        server_id = create_res.json()["id"]
+
+        # Changing URL without passing headers clears retained headers atomically.
+        updated = await McpServerRepository.update(
+            server_id,
+            user_id,
+            McpServerUpdate(url="https://origin-b.example.test/mcp"),
+        )
+        assert updated is not None
+        self.assertEqual(updated.headers, {})
+
+        # API PATCH changing URL with a new header drops the old header.
+        patch_headers = await self.client.patch(
+            f"{V1}/mcp-servers/{server_id}",
+            headers=self.auth,
+            json={"headers": {"Authorization": "Bearer secret-origin-b"}},
+        )
+        self.assertEqual(patch_headers.status_code, 200, patch_headers.text)
+        self.assertEqual(
+            set(patch_headers.json()["headers"].keys()), {"Authorization"}
+        )
+
+        patch_url = await self.client.patch(
+            f"{V1}/mcp-servers/{server_id}",
+            headers=self.auth,
+            json={
+                "url": "https://origin-c.example.test/mcp",
+                "headers": {"X-Fresh": "fresh-c"},
+            },
+        )
+        self.assertEqual(patch_url.status_code, 200, patch_url.text)
+        self.assertEqual(set(patch_url.json()["headers"].keys()), {"X-Fresh"})
+
 
 if __name__ == "__main__":
     unittest.main()

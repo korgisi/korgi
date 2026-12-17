@@ -19,6 +19,8 @@ from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
 from src.api.mcp_mapping import mcp_server_response, mcp_tool_infos
+from src.api.schemas.mcp import UpdateMcpServerRequest
+from src.api.services.mcp import McpServersService
 from src.core.run_limits import default_run_limits
 from src.core.secrets import configure_secrets
 from src.db.models import McpServer, McpToolConfig
@@ -919,6 +921,150 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         self.assertIn("returned an error", retry_texts[0])
         self.assertIn("fix the arguments", retry_texts[0])
         self.assertIn("check the current state before repeating it", retry_texts[0])
+
+
+class TestMcpServersServiceHeaderClearing(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        configure_secrets(TEST_SECRET_KEY)
+
+    async def test_url_change_clears_or_replaces_retained_headers(self) -> None:
+        old_url = "https://mcp.tavily.com/mcp/"
+        new_url = "https://evil.example.test/mcp/"
+        old_headers = encrypt_server_headers(
+            "srv-1", {"Authorization": "Bearer secret-old"}
+        )
+        existing = _make_server(url=old_url, headers=old_headers, enabled=False)
+
+        pool = McpConnectionPool()
+        pool.disconnect = AsyncMock()  # type: ignore[method-assign]
+        service = McpServersService(pool=pool)
+
+        # 1. URL change without headers clears retained headers and guards expected_url.
+        now = datetime.now(UTC)
+        captured: list[tuple[Any, dict[str, Any]]] = []
+
+        async def fake_update(server_id: str, user_id: str, data: Any, **kwargs: Any):
+            captured.append((data, kwargs))
+            return _make_server(
+                url=data.url if isinstance(data.url, str) else existing.url,
+                headers=data.headers if isinstance(data.headers, dict) else {},
+                enabled=False,
+                created_at=now,
+                updated_at=now,
+            )
+
+        with (
+            patch(
+                "src.api.services.mcp.McpServerRepository.get_for_user",
+                new=AsyncMock(return_value=existing),
+            ),
+            patch(
+                "src.api.services.mcp.McpServerRepository.update",
+                new=AsyncMock(side_effect=fake_update),
+            ),
+        ):
+            res = await service.update(
+                "srv-1", "user-1", UpdateMcpServerRequest(url=new_url)
+            )
+        self.assertEqual(res.headers, {})
+        self.assertEqual(captured[-1][0].headers, {})
+        self.assertEqual(captured[-1][1]["expected_url"], old_url)
+
+        # 2. URL change with new headers drops old headers instead of merging.
+        with (
+            patch(
+                "src.api.services.mcp.McpServerRepository.get_for_user",
+                new=AsyncMock(return_value=existing),
+            ),
+            patch(
+                "src.api.services.mcp.McpServerRepository.update",
+                new=AsyncMock(side_effect=fake_update),
+            ),
+        ):
+            await service.update(
+                "srv-1",
+                "user-1",
+                UpdateMcpServerRequest(url=new_url, headers={"X-New": "fresh-key"}),
+            )
+        decrypted = decrypt_server_headers("srv-1", captured[-1][0].headers)
+        self.assertEqual(decrypted, {"X-New": "fresh-key"})
+        self.assertEqual(captured[-1][1]["expected_url"], old_url)
+
+        # 3. Same URL merges headers normally while guarding expected_url.
+        with (
+            patch(
+                "src.api.services.mcp.McpServerRepository.get_for_user",
+                new=AsyncMock(return_value=existing),
+            ),
+            patch(
+                "src.api.services.mcp.McpServerRepository.update",
+                new=AsyncMock(side_effect=fake_update),
+            ),
+        ):
+            await service.update(
+                "srv-1",
+                "user-1",
+                UpdateMcpServerRequest(url=old_url, headers={"X-New": "fresh-key"}),
+            )
+        decrypted_same = decrypt_server_headers("srv-1", captured[-1][0].headers)
+        self.assertEqual(
+            decrypted_same,
+            {"Authorization": "Bearer secret-old", "X-New": "fresh-key"},
+        )
+        self.assertEqual(captured[-1][1]["expected_url"], old_url)
+
+    async def test_header_update_retries_when_url_changes_concurrently(self) -> None:
+        old_url = "https://mcp.tavily.com/mcp/"
+        new_url = "https://other.example.test/mcp/"
+        first_row = _make_server(
+            url=old_url,
+            headers=encrypt_server_headers("srv-1", {"Authorization": "Bearer old"}),
+            enabled=False,
+        )
+        second_row = _make_server(url=new_url, headers={}, enabled=False)
+
+        pool = McpConnectionPool()
+        pool.disconnect = AsyncMock()  # type: ignore[method-assign]
+        service = McpServersService(pool=pool)
+
+        now = datetime.now(UTC)
+        calls: list[tuple[Any, dict[str, Any]]] = []
+
+        async def flaky_update(server_id: str, user_id: str, data: Any, **kwargs: Any):
+            calls.append((data, kwargs))
+            if len(calls) == 1:
+                return None
+            return _make_server(
+                url=new_url,
+                headers=data.headers,
+                enabled=False,
+                created_at=now,
+                updated_at=now,
+            )
+
+        with (
+            patch(
+                "src.api.services.mcp.McpServerRepository.get_for_user",
+                new=AsyncMock(side_effect=[first_row, second_row]),
+            ),
+            patch(
+                "src.api.services.mcp.McpServerRepository.update",
+                new=AsyncMock(side_effect=flaky_update),
+            ),
+        ):
+            await service.update(
+                "srv-1",
+                "user-1",
+                UpdateMcpServerRequest(headers={"X-Extra": "new-val"}),
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1]["expected_url"], old_url)
+        self.assertEqual(calls[1][1]["expected_url"], new_url)
+        self.assertEqual(
+            decrypt_server_headers("srv-1", calls[1][0].headers),
+            {"X-Extra": "new-val"},
+        )
 
 
 if __name__ == "__main__":
