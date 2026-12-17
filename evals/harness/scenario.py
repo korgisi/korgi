@@ -85,6 +85,7 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
+from evals.harness.artifact_fakes import ScenarioArtifactStore
 from evals.harness.bot_fakes import ScenarioBotStore, ScenarioHandoffStore
 from evals.harness.routine_fakes import ScenarioRoutineStore
 from evals.harness.scripted import ScriptedModel, ScriptedTurn
@@ -104,6 +105,7 @@ from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
 from src.domain.user_memory.models import AddMemoryResult
 from src.mcp.helpers import namespaced_tool_name
 from src.mcp.toolset import ResilientMcpToolset
+from src.tools.artifact import artifact_create, artifact_read, artifact_update
 from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
@@ -178,6 +180,7 @@ class Scenario:
     memory_limit: int | None = None
     searchable_chats: list[dict[str, Any]] = field(default_factory=list)
     initial_todos: list[dict[str, Any]] = field(default_factory=list)
+    initial_artifacts: list[dict[str, Any]] = field(default_factory=list)
     todo_store_faults: list[dict[str, Any]] = field(default_factory=list)
     bots: list[dict[str, Any]] = field(default_factory=list)
     add_bots_before_call: list[dict[str, Any]] = field(default_factory=list)
@@ -235,6 +238,8 @@ class ScenarioRun:
     request_part_sequence: list[list[str]] = field(default_factory=list)
     final_todos: list[dict[str, Any]] = field(default_factory=list)
     todo_events: list[dict[str, Any]] = field(default_factory=list)
+    final_artifacts: list[dict[str, Any]] = field(default_factory=list)
+    artifact_events: list[dict[str, Any]] = field(default_factory=list)
     bot_call_events: list[dict[str, Any]] = field(default_factory=list)
     bot_consult_models: list[str] = field(default_factory=list)
     bot_consult_instructions: list[str] = field(default_factory=list)
@@ -295,6 +300,9 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                     dict(item) for item in raw.get("searchable_chats", [])
                 ],
                 initial_todos=[dict(item) for item in raw.get("initial_todos", [])],
+                initial_artifacts=[
+                    dict(item) for item in raw.get("initial_artifacts", [])
+                ],
                 initial_routines=[
                     dict(item) for item in raw.get("initial_routines", [])
                 ],
@@ -1206,6 +1214,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(search_chats, executed, scenario.tool_faults, counts),
             _recording(todo_write, executed, scenario.tool_faults, counts),
             _recording(todo_read, executed, scenario.tool_faults, counts),
+            _recording(artifact_create, executed, scenario.tool_faults, counts),
+            _recording(artifact_update, executed, scenario.tool_faults, counts),
+            _recording(artifact_read, executed, scenario.tool_faults, counts),
             _recording(list_bots, executed, scenario.tool_faults, counts),
             _recording(ask_bot, executed, scenario.tool_faults, counts),
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
@@ -1335,6 +1346,22 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
 
         stack.enter_context(
             patch("src.tools.routines.RoutineRepository", routine_store)
+        )
+        bot_names_by_id = {
+            str(b["id"]): str(b["name"])
+            for b in scenario.bots
+            if b.get("id") and b.get("name")
+        }
+        if scenario.bot_id and scenario.bot_name:
+            bot_names_by_id.setdefault(scenario.bot_id, scenario.bot_name)
+        artifact_store = ScenarioArtifactStore(
+            scenario.initial_artifacts,
+            default_user_id="scenario-user",
+            default_chat_id="scenario-thread",
+            bot_names_by_id=bot_names_by_id,
+        )
+        stack.enter_context(
+            patch("src.tools.artifact.ArtifactRepository", artifact_store)
         )
         stack.enter_context(
             patch(
@@ -1641,6 +1668,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.child_questions_count = sum(len(report.questions) for report in child_reports)
     stream: list[str] = []
     todo_events: list[dict[str, Any]] = []
+    artifact_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
     while not queue.empty():
         item = queue.get_nowait()
@@ -1649,12 +1677,16 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             stream.append(parsed["type"])
             if parsed.get("type") == "data-todo":
                 todo_events.append(parsed["data"])
+            elif parsed.get("type") == "data-artifact":
+                artifact_events.append(parsed["data"])
             elif parsed.get("type") == "data-bot-call":
                 bot_call_events.append(parsed["data"])
     run.stream_types = stream
     run.todo_events = todo_events
+    run.artifact_events = artifact_events
     run.bot_call_events = bot_call_events
     run.final_todos = todo_store.snapshot("scenario-thread")
+    run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
     if result is not None:
         run.status = result.status
@@ -1810,6 +1842,43 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         compare("final_todos", actual_todos)
     if "todo_events_count" in expect:
         compare("todo_events_count", len(run.todo_events))
+    if "artifact_events_count" in expect:
+        compare("artifact_events_count", len(run.artifact_events))
+    if "final_artifacts" in expect:
+        actual_artifacts = [
+            {
+                key: item[key]
+                for key in expected_item
+                if key in item
+            }
+            for item, expected_item in zip(
+                run.final_artifacts, expect["final_artifacts"], strict=False
+            )
+        ]
+        if len(run.final_artifacts) != len(expect["final_artifacts"]):
+            failures.append(
+                f"final_artifacts: expected {len(expect['final_artifacts'])} artifact(s), "
+                f"got {len(run.final_artifacts)} ({run.final_artifacts!r})"
+            )
+        else:
+            compare("final_artifacts", actual_artifacts)
+    if "artifact_events" in expect:
+        actual_events = [
+            {
+                key: event.get(key)
+                for key in expected_ev
+            }
+            for event, expected_ev in zip(
+                run.artifact_events, expect["artifact_events"], strict=False
+            )
+        ]
+        if len(run.artifact_events) != len(expect["artifact_events"]):
+            failures.append(
+                f"artifact_events: expected {len(expect['artifact_events'])} event(s), "
+                f"got {len(run.artifact_events)} ({run.artifact_events!r})"
+            )
+        else:
+            compare("artifact_events", actual_events)
     if "bot_call_events_count" in expect:
         compare("bot_call_events_count", len(run.bot_call_events))
     if "bot_call_statuses" in expect:
@@ -1897,6 +1966,8 @@ def trace_for(
             "memories": run.memories,
             "final_todos": run.final_todos,
             "todo_events": run.todo_events,
+            "final_artifacts": run.final_artifacts,
+            "artifact_events": run.artifact_events,
         },
         "expect": scenario.expect,
     }

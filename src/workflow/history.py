@@ -58,6 +58,17 @@ def with_ui_files(message: ModelMessage, files: list[dict[str, Any]]) -> ModelMe
     return replace(message, metadata={**(message.metadata or {}), "files": files})
 
 
+def with_ui_data_parts(
+    message: ModelMessage, data_parts: list[dict[str, Any]]
+) -> ModelMessage:
+    """Attach UI `data-*` parts to `metadata.dataParts` (never sent to a model)."""
+    if not data_parts:
+        return message
+    return replace(
+        message, metadata={**(message.metadata or {}), "dataParts": data_parts}
+    )
+
+
 def prompt_text_from_content(content: Mapping[str, Any] | None) -> str:
     """Extract raw `user-prompt` text (including attachment markers) from a
     dumped `ModelRequest` row."""

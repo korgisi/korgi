@@ -352,6 +352,7 @@ async def run_step_loop(
             if getattr(deps, "goal_active", False)
             else None,
             client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
+            data_parts_collector=deps.data_parts_collector,
         ),
         **iter_kwargs,
     ) as agent_run:

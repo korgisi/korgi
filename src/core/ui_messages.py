@@ -162,8 +162,22 @@ def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, An
     ]
     text = _join_response_texts(step_texts)
     parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+    data_parts: list[dict[str, Any]] = []
+    data_index_by_id: dict[str, int] = {}
     for content in contents:
-        parts.extend(_metadata(content).get("files") or [])
+        meta = _metadata(content)
+        parts.extend(meta.get("files") or [])
+        for part in meta.get("dataParts") or []:
+            if not isinstance(part, dict):
+                continue
+            part_id = part.get("id")
+            if isinstance(part_id, str) and part_id and part_id in data_index_by_id:
+                data_parts[data_index_by_id[part_id]] = part
+            else:
+                if isinstance(part_id, str) and part_id:
+                    data_index_by_id[part_id] = len(data_parts)
+                data_parts.append(part)
+    parts.extend(data_parts)
     return parts
 
 

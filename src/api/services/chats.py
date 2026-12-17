@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from src.api.errors import ApiError, ApiErrorCode
 from src.api.goal_mapping import goal_to_detail
+from src.api.schemas.artifacts import ArtifactSummary
 from src.api.schemas.chats import (
     ChatDetail,
     ChatList,
@@ -22,6 +23,7 @@ from src.core.chat_groups import chat_group
 from src.core.realtime import publish_chat_updated
 from src.core.ui_messages import to_chat_messages, to_queued_messages
 from src.db.models import Chat
+from src.domain.artifact.repository import ArtifactRepository
 from src.domain.bookmark.repository import BookmarkRepository
 from src.domain.chat.repository import ChatRepository
 from src.domain.goal.repository import GoalRepository
@@ -64,6 +66,7 @@ class ChatsService:
             await RunRequestRepository.list_chat_requests_snapshot(chat_id, user_id)
         )
         todos = await TodoRepository.list_for_user_chat(chat_id, user_id)
+        artifacts = await ArtifactRepository.list_for_chat(chat_id, user_id)
         active_goal_row = await GoalRepository.get_active_for_chat(chat_id, user_id)
         return ChatDetail(
             **ChatSummary.model_validate(chat).model_dump(),
@@ -82,6 +85,7 @@ class ChatsService:
                 PendingRunRequest.model_validate(item) for item in answered_requests
             ],
             todos=[TodoItem.model_validate(item) for item in todos],
+            artifacts=[ArtifactSummary.model_validate(item) for item in artifacts],
             active_goal=goal_to_detail(active_goal_row)
             if active_goal_row is not None
             else None,

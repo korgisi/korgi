@@ -309,6 +309,78 @@ async def emit_routine_event(
     await emit_data(queue, "routine", data)
 
 
+def artifact_data_part(
+    *,
+    artifact_id: str,
+    title: str,
+    kind: str,
+    version: int,
+    language: str | None = None,
+    summary: str | None = None,
+    bot_id: str | None = None,
+    bot_name: str | None = None,
+) -> dict[str, object]:
+    """Build a `data-artifact` UI part dict suitable for SSE and `metadata.dataParts`."""
+    part_id = f"artifact:{artifact_id}"
+    data: dict[str, object] = {
+        "id": part_id,
+        "artifactId": artifact_id,
+        "title": title,
+        "kind": kind,
+        "language": language,
+        "version": version,
+        "summary": summary,
+        "botId": bot_id,
+        "botName": bot_name,
+    }
+    return {"type": "data-artifact", "id": part_id, "data": data}
+
+
+def record_data_part(
+    collector: list[dict[str, object]] | None,
+    part: dict[str, object],
+) -> None:
+    """Append `part` to `collector`, reconciling in place when `part["id"]` matches."""
+    if collector is None:
+        return
+    part_id = part.get("id")
+    if isinstance(part_id, str) and part_id:
+        for idx, existing in enumerate(collector):
+            if existing.get("id") == part_id:
+                collector[idx] = part
+                return
+    collector.append(part)
+
+
+async def emit_artifact(
+    queue,
+    *,
+    artifact_id: str,
+    title: str,
+    kind: str,
+    version: int,
+    language: str | None = None,
+    summary: str | None = None,
+    bot_id: str | None = None,
+    bot_name: str | None = None,
+) -> None:
+    """Stream a `data-artifact` part (`id: "artifact:<id>"`) so clients
+    reconcile version updates in place on the same card."""
+    part = artifact_data_part(
+        artifact_id=artifact_id,
+        title=title,
+        kind=kind,
+        version=version,
+        language=language,
+        summary=summary,
+        bot_id=bot_id,
+        bot_name=bot_name,
+    )
+    data = part["data"]
+    assert isinstance(data, dict)
+    await emit_data(queue, "artifact", data)
+
+
 @contextlib.asynccontextmanager
 async def step_marker(
     queue,  # noqa: ANN001 — asyncio.Queue

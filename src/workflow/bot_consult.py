@@ -38,6 +38,7 @@ from src.domain.chat_run.models import (
     TRIGGER_BOT_CONSULT,
 )
 from src.domain.user_memory.repository import UserMemoryRepository
+from src.tools.artifact import artifact_create, artifact_read, artifact_update
 from src.tools.bots import AskBotResult, ask_bot, list_bots, next_bot_call_chain
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
@@ -75,6 +76,9 @@ BOT_CONSULT_TOOLS: tuple[Callable[..., Any], ...] = (
     retrieve_attachment,
     memory,
     search_chats,
+    artifact_create,
+    artifact_update,
+    artifact_read,
     list_bots,
     ask_bot,
     ask_parent,
@@ -312,6 +316,7 @@ async def run_bot_consult(
             stream_event_queue=stream_queue,
             bot_consult_runner=parent_deps.bot_consult_runner,
             toolsets=child_toolsets,
+            data_parts_collector=parent_deps.data_parts_collector,
         )
 
         resolve_agent = agent_factory or bot_consult_agent

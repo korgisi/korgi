@@ -77,6 +77,7 @@ from src.workflow.events import (
     emit_queued_message,
     emit_run_status,
     jsonable_tool_output,
+    record_data_part,
 )
 from src.workflow.goal_progress import (
     compute_segment_limits,
@@ -92,6 +93,7 @@ from src.workflow.history import (
     prepare_chat_history,
     rows_to_model_messages,
     user_parts_from_content,
+    with_ui_data_parts,
 )
 from src.workflow.resume import plan_resume, tool_calls_from_messages
 from src.workflow.step_decision import PendingToolRequest
@@ -206,6 +208,7 @@ async def workflow_sse_source(
     compacted_step_count = 0
     usage: list[dict] = []
     tool_calls: dict[str, dict] = {}
+    data_parts: list[dict[str, Any]] = []
     user_message: MessageRecord | None = None
     model_msg_id = assistant_message_id or str(uuid.uuid4())
     before_message_id: str | None = None
@@ -250,6 +253,12 @@ async def workflow_sse_source(
             model_msg_id = first_assistant.id
         if completed_steps:
             tool_calls.update(tool_calls_from_messages(completed_steps))
+            for step in completed_steps:
+                meta = getattr(step, "metadata", None)
+                if isinstance(meta, dict):
+                    for part in meta.get("dataParts") or ():
+                        if isinstance(part, dict):
+                            record_data_part(data_parts, part)
         if not prompt:
             prompt = _prompt_from_messages(stored_run_messages)
 
@@ -430,12 +439,17 @@ async def workflow_sse_source(
         steps = list(messages[1:])
         completed_steps[:] = steps
         step_text_offset = len("".join(final_text))
+        checkpoint_steps = list(steps)
+        if data_parts and checkpoint_steps:
+            checkpoint_steps[-1] = with_ui_data_parts(
+                checkpoint_steps[-1], list(data_parts)
+            )
         save_kwargs: dict[str, Any] = {
             "chat_id": thread_id,
             "user_id": user_id,
             "messages": build_step_records(
                 assistant_message_id=model_msg_id,
-                messages=steps,
+                messages=checkpoint_steps,
                 compacted_count=compacted_step_count,
                 step_identities=step_identities,
             ),
@@ -581,6 +595,7 @@ async def workflow_sse_source(
             goal_objective=goal_row.objective if goal_row is not None else None,
             goal_active=goal_row is not None,
             client_capabilities=normalized_capabilities,
+            data_parts_collector=data_parts,
         )
 
         async def persist_run() -> tuple[RunRecord, list[Any]] | None:
@@ -616,6 +631,7 @@ async def workflow_sse_source(
                 compacted_count=compacted_step_count,
                 step_identities=step_identities,
                 pending_requests=pending_request_records,
+                data_parts=data_parts,
             )
             record_run_usage(record)
             try:

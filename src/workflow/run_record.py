@@ -42,7 +42,11 @@ from src.domain.chat_run.models import (
 )
 from src.domain.message.models import QueuedMessageRecord, QueueMode
 from src.domain.run_request.models import RunRequestRecord
-from src.workflow.history import dump_model_message, with_ui_files
+from src.workflow.history import (
+    dump_model_message,
+    with_ui_data_parts,
+    with_ui_files,
+)
 from src.workflow.payloads import extract_generated_files
 
 SCHEDULE_TOOL_NAME = "schedule_follow_up"
@@ -290,6 +294,7 @@ def build_run_record(
     compacted_count: int = 0,
     step_identities: Mapping[int, tuple[str, str]] | None = None,
     pending_requests: Sequence[RunRequestRecord] = (),
+    data_parts: Sequence[dict[str, Any]] = (),
 ) -> RunRecord:
     """`completed_steps` are the messages after the prompt that were already
     stored at step boundaries; `step_text_offset` is how much of `final_text`
@@ -319,16 +324,20 @@ def build_run_record(
         files = [
             {"type": "file", **file} for file in extract_generated_files(tool_calls)
         ]
+        ui_data_parts = [part for part in data_parts if isinstance(part, dict)]
         last_response = max(
             (i for i, m in enumerate(replies) if isinstance(m, ModelResponse)),
             default=None,
         )
+        decorated_replies: list[Any] = []
+        for i, message in enumerate(replies):
+            if i == last_response:
+                message = with_ui_files(message, files)
+                message = with_ui_data_parts(message, ui_data_parts)
+            decorated_replies.append(message)
         assistant_messages = build_step_records(
             assistant_message_id=assistant_message_id,
-            messages=[
-                with_ui_files(message, files) if i == last_response else message
-                for i, message in enumerate(replies)
-            ],
+            messages=decorated_replies,
             compacted_count=compacted_count,
             step_identities=step_identities,
         )
