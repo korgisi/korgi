@@ -12,9 +12,15 @@ from src.domain.artifact.models import (
     ArtifactEdit,
 )
 
-_HTML_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
+_HTML_TAG_START_RE = re.compile(r"<[a-zA-Z]")
 _SVG_OPEN_RE = re.compile(r"<svg\b", re.IGNORECASE)
 _SVG_CLOSE_RE = re.compile(r"</svg\s*>", re.IGNORECASE)
+
+
+def _has_html_tag(content: str) -> bool:
+    """Return True when a `<letter` start is followed later by `>` (O(n))."""
+    start = _HTML_TAG_START_RE.search(content)
+    return start is not None and content.find(">", start.end()) != -1
 
 
 class ArtifactValidationError(ValueError):
@@ -77,7 +83,7 @@ def validate_artifact_content(
             f"(got {len(content):,} characters).",
         )
 
-    if kind == "html" and not _HTML_TAG_RE.search(content):
+    if kind == "html" and not _has_html_tag(content):
         raise ArtifactValidationError(
             "invalid_html",
             "HTML artifact content must contain valid HTML markup (at least one HTML tag).",
@@ -113,20 +119,25 @@ def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
                 "empty_anchor",
                 f"Edit #{index} failed: `old_string` must be non-empty.",
             )
-        occurrences = current.count(edit.old_string)
-        if occurrences == 0:
+        first_index = current.find(edit.old_string)
+        if first_index == -1:
             raise ArtifactPatchError(
                 "patch_anchor_not_found",
                 f"Edit #{index} failed: `old_string` was not found in the current artifact. "
                 "Call `artifact_read` to inspect the exact source and retry with an exact anchor.",
             )
-        if occurrences > 1:
+        second_index = current.find(edit.old_string, first_index + 1)
+        if second_index != -1:
             raise ArtifactPatchError(
                 "patch_anchor_ambiguous",
-                f"Edit #{index} failed: `old_string` matched {occurrences} times. "
+                f"Edit #{index} failed: `old_string` matched multiple times. "
                 "Include more surrounding lines so `old_string` matches uniquely.",
             )
-        current = current.replace(edit.old_string, edit.new_string, 1)
+        current = (
+            current[:first_index]
+            + edit.new_string
+            + current[first_index + len(edit.old_string) :]
+        )
 
     if not current.strip():
         raise ArtifactPatchError(

@@ -3,6 +3,8 @@ and `metadata.dataParts` folding on chats and bookmarks."""
 
 from __future__ import annotations
 
+import asyncio
+import time
 import unittest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -15,6 +17,7 @@ from secret_fakes import SECRET_SETTINGS
 from sqlalchemy.ext.asyncio import create_async_engine
 from storage_fakes import S3_SETTINGS
 
+from evals.harness.artifact_fakes import ScenarioArtifactStore
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
 from src.core.settings import Settings
@@ -103,6 +106,20 @@ class TestArtifactPatching(unittest.TestCase):
                 [ArtifactEdit("<li>item</li>", "<li>changed</li>")],
             )
         self.assertEqual(ctx.exception.error, "patch_anchor_ambiguous")
+
+    def test_overlapping_anchor_is_rejected_as_ambiguous(self) -> None:
+        with self.assertRaises(ArtifactPatchError) as ctx:
+            apply_artifact_edits("aaa", [ArtifactEdit("aa", "b")])
+        self.assertEqual(ctx.exception.error, "patch_anchor_ambiguous")
+
+    def test_html_validation_rejects_large_unclosed_tags_linearly(self) -> None:
+        payload = "<a" * 50_000
+        started = time.monotonic()
+        with self.assertRaises(ArtifactValidationError) as ctx:
+            validate_artifact_content("html", payload)
+        elapsed = time.monotonic() - started
+        self.assertEqual(ctx.exception.error, "invalid_html")
+        self.assertLess(elapsed, 0.5)
 
     def test_empty_anchor_and_empty_result_rejected(self) -> None:
         with self.assertRaises(ArtifactPatchError) as ctx:
@@ -218,6 +235,56 @@ class TestArtifactDataPartsAndFolding(unittest.TestCase):
             bookmarked_ui.parts,
             [{"type": "text", "text": "Updated to v2."}, part],
         )
+
+    def test_scenario_store_skips_explicit_ids_and_enforces_incognito(self) -> None:
+        store = ScenarioArtifactStore(
+            initial=[
+                {"id": "art-2", "title": "Seeded", "kind": "markdown", "content": "# S"},
+                {"title": "Auto1", "kind": "markdown", "content": "# 1"},
+                {"title": "Auto3", "kind": "markdown", "content": "# 3"},
+                {
+                    "id": "art-incog",
+                    "title": "Secret",
+                    "kind": "markdown",
+                    "content": "# Hush",
+                    "is_incognito": True,
+                },
+            ]
+        )
+        self.assertEqual(set(store.rows), {"art-1", "art-2", "art-3", "art-incog"})
+        self.assertEqual(store.rows["art-2"].title, "Seeded")
+
+        created = asyncio.run(
+            store.create(
+                user_id="scenario-user",
+                chat_id="scenario-thread",
+                title="Auto4",
+                kind="markdown",
+                content="# 4",
+            )
+        )
+        self.assertEqual(created.artifact_id, "art-4")
+        self.assertEqual(store.rows["art-2"].title, "Seeded")
+
+        self.assertIsNone(
+            asyncio.run(
+                store.get_with_version("art-2", "scenario-user", incognito=True)
+            )
+        )
+        self.assertIsNone(
+            asyncio.run(
+                store.get_with_version("art-incog", "scenario-user", incognito=False)
+            )
+        )
+        with self.assertRaises(LookupError):
+            asyncio.run(
+                store.update(
+                    artifact_id="art-2",
+                    user_id="scenario-user",
+                    content="# Nope",
+                    incognito=True,
+                )
+            )
 
 
 class TestArtifactsHttpContract(unittest.IsolatedAsyncioTestCase):

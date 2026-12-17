@@ -191,6 +191,7 @@ async def artifact_create(
             bot_id=ctx.deps.bot_id,
             run_id=ctx.deps.run_id,
             idempotency_key=idem_key,
+            incognito=bool(ctx.deps.incognito),
         )
     except ArtifactValidationError as exc:
         return ArtifactError(error=exc.error, message=exc.message)
@@ -312,6 +313,7 @@ async def artifact_update(
             bot_id=ctx.deps.bot_id,
             run_id=ctx.deps.run_id,
             idempotency_key=idem_key,
+            incognito=bool(ctx.deps.incognito),
         )
     except LookupError:
         return ArtifactError(
@@ -375,7 +377,10 @@ async def artifact_read(
 
     try:
         record = await ArtifactRepository.get_with_version(
-            artifact_id, user_id, version=version
+            artifact_id,
+            user_id,
+            version=version,
+            incognito=bool(ctx.deps.incognito),
         )
     except Exception:
         logger.exception("[artifact_read] failed artifact_id=%s", artifact_id)

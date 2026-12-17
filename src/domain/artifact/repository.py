@@ -82,6 +82,7 @@ class ArtifactRepository:
         bot_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
+        incognito: bool | None = None,
     ) -> ArtifactMutationRecord:
         """Create a new artifact and its initial `v1` version in one transaction.
 
@@ -190,6 +191,7 @@ class ArtifactRepository:
         bot_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
+        incognito: bool | None = None,
     ) -> ArtifactMutationRecord:
         """Create `v(N+1)` on an owned artifact via exact `edits` or full `content`.
 
@@ -215,11 +217,16 @@ class ArtifactRepository:
                             existing.artifact, existing
                         )
 
-                artifact = await session.scalar(
+                stmt = (
                     select(Artifact)
                     .where(Artifact.id == artifact_id, Artifact.user_id == user_id)
-                    .with_for_update()
+                    .with_for_update(of=Artifact)
                 )
+                if incognito is not None:
+                    stmt = stmt.join(Chat, Chat.id == Artifact.chat_id).where(
+                        Chat.is_incognito.is_(incognito)
+                    )
+                artifact = await session.scalar(stmt)
                 if artifact is None:
                     raise LookupError(f"Artifact '{artifact_id}' not found")
 
@@ -303,14 +310,18 @@ class ArtifactRepository:
         user_id: str,
         *,
         version: int | None = None,
+        incognito: bool | None = None,
     ) -> ArtifactReadRecord | None:
         """Read an owned artifact's metadata and source at `version` (default latest)."""
         async with session_scope() as session:
-            artifact = await session.scalar(
-                select(Artifact).where(
-                    Artifact.id == artifact_id, Artifact.user_id == user_id
-                )
+            stmt = select(Artifact).where(
+                Artifact.id == artifact_id, Artifact.user_id == user_id
             )
+            if incognito is not None:
+                stmt = stmt.join(Chat, Chat.id == Artifact.chat_id).where(
+                    Chat.is_incognito.is_(incognito)
+                )
+            artifact = await session.scalar(stmt)
             if artifact is None:
                 return None
             target_version = artifact.latest_version if version is None else version
@@ -403,20 +414,33 @@ class ArtifactRepository:
             )
             if artifact is None:
                 return None
-            versions = list(
-                await session.scalars(
-                    select(ArtifactVersion)
-                    .options(selectinload(ArtifactVersion.bot))
-                    .where(ArtifactVersion.artifact_id == artifact.id)
+            version_rows = (
+                await session.execute(
+                    select(
+                        ArtifactVersion.version,
+                        ArtifactVersion.summary,
+                        ArtifactVersion.bot_id,
+                        Bot.name.label("bot_name"),
+                        ArtifactVersion.created_at,
+                    )
+                    .outerjoin(Bot, Bot.id == ArtifactVersion.bot_id)
+                    .where(
+                        ArtifactVersion.artifact_id == artifact.id,
+                        ArtifactVersion.version <= artifact.latest_version,
+                    )
                     .order_by(ArtifactVersion.version.asc())
                 )
-            )
-            if not versions:
+            ).all()
+            if not version_rows:
                 return None
-            latest = next(
-                (v for v in versions if v.version == artifact.latest_version),
-                versions[-1],
+            latest_content = await session.scalar(
+                select(ArtifactVersion.content).where(
+                    ArtifactVersion.artifact_id == artifact.id,
+                    ArtifactVersion.version == artifact.latest_version,
+                )
             )
+            if latest_content is None:
+                return None
             return ArtifactDetailRecord(
                 id=artifact.id,
                 chat_id=artifact.chat_id,
@@ -426,16 +450,16 @@ class ArtifactRepository:
                 kind=artifact.kind,
                 language=artifact.language,
                 latest_version=artifact.latest_version,
-                content=latest.content,
+                content=latest_content,
                 versions=tuple(
                     ArtifactVersionSummaryRecord(
-                        version=v.version,
-                        summary=v.summary,
-                        bot_id=v.bot_id,
-                        bot_name=ArtifactRepository._bot_name(v.bot),
-                        created_at=v.created_at,
+                        version=row.version,
+                        summary=row.summary,
+                        bot_id=row.bot_id,
+                        bot_name=row.bot_name,
+                        created_at=row.created_at,
                     )
-                    for v in versions
+                    for row in version_rows
                 ),
                 created_at=artifact.created_at,
                 updated_at=artifact.updated_at,

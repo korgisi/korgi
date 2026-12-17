@@ -47,13 +47,13 @@ expect:
   tool_call_returns_contain:
     - tool: artifact_update
       call: 1
-      contains: patch_anchor_not_found
+      contains: [patch_anchor_not_found]
     - tool: artifact_read
       call: 1
-      contains: "# Release Draft"
+      contains: ["# Release Draft"]
     - tool: artifact_update
       call: 2
-      contains: '"version": 2'
+      contains: ['"version":2']
   artifact_events_count: 1
   artifact_events:
     - id: "artifact:art-1"

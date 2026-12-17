@@ -48,13 +48,18 @@ expect:
   tool_call_returns_contain:
     - tool: artifact_create
       call: 1
-      contains: invalid_svg
+      contains: [invalid_svg]
     - tool: artifact_update
       call: 1
-      contains: patch_anchor_ambiguous
+      contains: [patch_anchor_ambiguous]
   artifact_events_count: 2
   final_artifacts:
     - id: art-1
       kind: svg
       latest_version: 2
+      content: |
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+          <g id="first"><circle cx="10" cy="10" r="6" fill="red" /></g>
+          <g id="second"><circle cx="30" cy="10" r="6" fill="green" /></g>
+        </svg>
   final_text_contains: green

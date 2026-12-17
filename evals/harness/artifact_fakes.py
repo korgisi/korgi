@@ -37,6 +37,7 @@ class FakeArtifactRow:
     language: str | None = None
     bot_id: str | None = None
     bot_name: str | None = None
+    is_incognito: bool = False
     versions: list[FakeArtifactVersionRow] = field(default_factory=list)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -67,8 +68,8 @@ class ScenarioArtifactStore:
         self._bot_names = dict(bot_names_by_id or {})
         self._next_id = 1
         for item in initial or []:
-            art_id = str(item.get("id") or f"art-{self._next_id}")
-            self._next_id += 1
+            explicit_id = item.get("id")
+            art_id = str(explicit_id) if explicit_id else self._next_auto_id()
             bot_id = str(item["bot_id"]) if item.get("bot_id") is not None else None
             bot_name = (
                 str(item["bot_name"])
@@ -125,8 +126,16 @@ class ScenarioArtifactStore:
                 ),
                 bot_id=bot_id,
                 bot_name=bot_name,
+                is_incognito=bool(item.get("is_incognito", False)),
                 versions=versions,
             )
+
+    def _next_auto_id(self) -> str:
+        while True:
+            art_id = f"art-{self._next_id}"
+            self._next_id += 1
+            if art_id not in self.rows:
+                return art_id
 
     def _resolve_bot_name(self, bot_id: str | None) -> str | None:
         if bot_id is None:
@@ -146,6 +155,7 @@ class ScenarioArtifactStore:
         bot_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
+        incognito: bool | None = None,
     ) -> ArtifactMutationRecord:
         validated_content, normalized_language = validate_artifact_content(
             kind, content, language
@@ -166,8 +176,7 @@ class ScenarioArtifactStore:
                 updated_at=art.updated_at,
             )
 
-        art_id = f"art-{self._next_id}"
-        self._next_id += 1
+        art_id = self._next_auto_id()
         now = datetime.now(UTC)
         bot_name = self._resolve_bot_name(bot_id)
         cleaned_summary = summary.strip() if summary and summary.strip() else None
@@ -223,6 +232,7 @@ class ScenarioArtifactStore:
         bot_id: str | None = None,
         run_id: str | None = None,
         idempotency_key: str | None = None,
+        incognito: bool | None = None,
     ) -> ArtifactMutationRecord:
         if idempotency_key and idempotency_key in self._by_idem:
             art, ver = self._by_idem[idempotency_key]
@@ -241,7 +251,11 @@ class ScenarioArtifactStore:
             )
 
         art = self.rows.get(artifact_id)
-        if art is None or art.user_id != user_id:
+        if (
+            art is None
+            or art.user_id != user_id
+            or (incognito is not None and art.is_incognito != incognito)
+        ):
             raise LookupError(f"Artifact '{artifact_id}' not found")
 
         latest = art.versions[-1]
@@ -291,9 +305,14 @@ class ScenarioArtifactStore:
         user_id: str,
         *,
         version: int | None = None,
+        incognito: bool | None = None,
     ) -> ArtifactReadRecord | None:
         art = self.rows.get(artifact_id)
-        if art is None or art.user_id != user_id:
+        if (
+            art is None
+            or art.user_id != user_id
+            or (incognito is not None and art.is_incognito != incognito)
+        ):
             return None
         target = art.latest_version if version is None else version
         ver = next((v for v in art.versions if v.version == target), None)

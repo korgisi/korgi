@@ -14,7 +14,6 @@ from openrouter_fakes import OPENROUTER_SETTINGS
 from secret_fakes import SECRET_SETTINGS
 from shared_db_case import SharedDbTestCase
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import create_async_engine
 from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
@@ -52,18 +51,17 @@ class TestArtifactsRepositoryAndApiDb(SharedDbTestCase):
                 ]
             )
 
-    def _app_and_engine(self):
+    def _app(self):
         settings = Settings(
-            database_url=self.database_url,
+            database_url=self.url,
             **ADMIN_SETTINGS,
             **OPENROUTER_SETTINGS,
             **S3_SETTINGS,
             **SECRET_SETTINGS,
         )
-        engine = create_async_engine(self.database_url)
-        app = create_app(settings, engine=engine)
+        app = create_app(settings, engine=self.engine)
         app.dependency_overrides[require_user] = lambda: CurrentUser(id="u1")
-        return app, engine
+        return app
 
     async def test_create_patch_idempotency_and_cross_bot_attribution(self) -> None:
         create_key = tool_idempotency_key("artifact_create", "run-1", "call-1")
@@ -170,6 +168,39 @@ class TestArtifactsRepositoryAndApiDb(SharedDbTestCase):
         listed = await ArtifactRepository.list_for_user("u1")
         self.assertEqual([a.id for a in listed], [reg.artifact_id])
 
+        # Cross-mode reads/updates are blocked; same-mode incognito works.
+        self.assertIsNone(
+            await ArtifactRepository.get_with_version(
+                reg.artifact_id, "u1", incognito=True
+            )
+        )
+        self.assertIsNone(
+            await ArtifactRepository.get_with_version(
+                incog.artifact_id, "u1", incognito=False
+            )
+        )
+        with self.assertRaises(LookupError):
+            await ArtifactRepository.update(
+                artifact_id=reg.artifact_id,
+                user_id="u1",
+                content="# Leaked",
+                incognito=True,
+            )
+        with self.assertRaises(LookupError):
+            await ArtifactRepository.update(
+                artifact_id=incog.artifact_id,
+                user_id="u1",
+                content="# Hijacked",
+                incognito=False,
+            )
+        incog_v2 = await ArtifactRepository.update(
+            artifact_id=incog.artifact_id,
+            user_id="u1",
+            content="# Secret v2",
+            incognito=True,
+        )
+        self.assertEqual(incog_v2.version, 2)
+
         # Deleting a chat cascades its artifacts and versions.
         deleted = await ChatRepository.delete_owned("c2", "u1")
         self.assertTrue(deleted)
@@ -237,74 +268,71 @@ class TestArtifactsRepositoryAndApiDb(SharedDbTestCase):
             content="x = 1",
         )
 
-        app, engine = self._app_and_engine()
-        try:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://test",
-            ) as client:
-                # List excludes incognito and other user's artifacts.
-                res = await client.get("/api/v1/artifacts")
-                self.assertEqual(res.status_code, 200)
-                ids = [item["id"] for item in res.json()]
-                self.assertCountEqual(ids, [a1.artifact_id, a2.artifact_id])
-                self.assertNotIn(incog.artifact_id, ids)
-                self.assertNotIn(other.artifact_id, ids)
+        app = self._app()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            # List excludes incognito and other user's artifacts.
+            res = await client.get("/api/v1/artifacts")
+            self.assertEqual(res.status_code, 200)
+            ids = [item["id"] for item in res.json()]
+            self.assertCountEqual(ids, [a1.artifact_id, a2.artifact_id])
+            self.assertNotIn(incog.artifact_id, ids)
+            self.assertNotIn(other.artifact_id, ids)
 
-                # Filters: botId, chatId, kind
-                res_bot = await client.get("/api/v1/artifacts", params={"botId": "bot-1"})
-                self.assertEqual([i["id"] for i in res_bot.json()], [a1.artifact_id])
+            # Filters: botId, chatId, kind
+            res_bot = await client.get("/api/v1/artifacts", params={"botId": "bot-1"})
+            self.assertEqual([i["id"] for i in res_bot.json()], [a1.artifact_id])
 
-                res_chat = await client.get("/api/v1/artifacts", params={"chatId": "c2"})
-                self.assertEqual([i["id"] for i in res_chat.json()], [a2.artifact_id])
+            res_chat = await client.get("/api/v1/artifacts", params={"chatId": "c2"})
+            self.assertEqual([i["id"] for i in res_chat.json()], [a2.artifact_id])
 
-                res_kind = await client.get("/api/v1/artifacts", params={"kind": "mermaid"})
-                self.assertEqual([i["id"] for i in res_kind.json()], [a2.artifact_id])
+            res_kind = await client.get("/api/v1/artifacts", params={"kind": "mermaid"})
+            self.assertEqual([i["id"] for i in res_kind.json()], [a2.artifact_id])
 
-                # Detail returns latest content + ordered version summaries.
-                detail_res = await client.get(f"/api/v1/artifacts/{a1.artifact_id}")
-                self.assertEqual(detail_res.status_code, 200)
-                detail = detail_res.json()
-                self.assertEqual(detail["content"], "<h1>v2</h1>")
-                self.assertEqual(detail["latestVersion"], 2)
-                self.assertEqual(
-                    [(v["version"], v["botName"]) for v in detail["versions"]],
-                    [(1, "Builder"), (2, "Reviewer")],
-                )
+            # Detail returns latest content + ordered version summaries.
+            detail_res = await client.get(f"/api/v1/artifacts/{a1.artifact_id}")
+            self.assertEqual(detail_res.status_code, 200)
+            detail = detail_res.json()
+            self.assertEqual(detail["content"], "<h1>v2</h1>")
+            self.assertEqual(detail["latestVersion"], 2)
+            self.assertEqual(
+                [(v["version"], v["botName"]) for v in detail["versions"]],
+                [(1, "Builder"), (2, "Reviewer")],
+            )
 
-                # Specific version detail returns v1 content.
-                v1_res = await client.get(
-                    f"/api/v1/artifacts/{a1.artifact_id}/versions/1"
-                )
-                self.assertEqual(v1_res.status_code, 200)
-                self.assertEqual(v1_res.json()["content"], "<h1>v1</h1>")
-                self.assertEqual(v1_res.json()["botName"], "Builder")
+            # Specific version detail returns v1 content.
+            v1_res = await client.get(
+                f"/api/v1/artifacts/{a1.artifact_id}/versions/1"
+            )
+            self.assertEqual(v1_res.status_code, 200)
+            self.assertEqual(v1_res.json()["content"], "<h1>v1</h1>")
+            self.assertEqual(v1_res.json()["botName"], "Builder")
 
-                # Missing version -> 404.
-                missing_v = await client.get(
-                    f"/api/v1/artifacts/{a1.artifact_id}/versions/99"
-                )
-                self.assertEqual(missing_v.status_code, 404)
+            # Missing version -> 404.
+            missing_v = await client.get(
+                f"/api/v1/artifacts/{a1.artifact_id}/versions/99"
+            )
+            self.assertEqual(missing_v.status_code, 404)
 
-                # Other user's artifact -> 404.
-                other_res = await client.get(f"/api/v1/artifacts/{other.artifact_id}")
-                self.assertEqual(other_res.status_code, 404)
+            # Other user's artifact -> 404.
+            other_res = await client.get(f"/api/v1/artifacts/{other.artifact_id}")
+            self.assertEqual(other_res.status_code, 404)
 
-                # GET /api/v1/chats/{id} includes chat's artifacts summary list.
-                chat_res = await client.get("/api/v1/chats/c1")
-                self.assertEqual(chat_res.status_code, 200)
-                chat_artifacts = chat_res.json()["artifacts"]
-                self.assertEqual([a["id"] for a in chat_artifacts], [a1.artifact_id])
-                self.assertEqual(chat_artifacts[0]["latestVersion"], 2)
+            # GET /api/v1/chats/{id} includes chat's artifacts summary list.
+            chat_res = await client.get("/api/v1/chats/c1")
+            self.assertEqual(chat_res.status_code, 200)
+            chat_artifacts = chat_res.json()["artifacts"]
+            self.assertEqual([a["id"] for a in chat_artifacts], [a1.artifact_id])
+            self.assertEqual(chat_artifacts[0]["latestVersion"], 2)
 
-                # DELETE /api/v1/artifacts/{id} removes artifact (and is idempotent).
-                del_res = await client.delete(f"/api/v1/artifacts/{a2.artifact_id}")
-                self.assertEqual(del_res.status_code, 200)
-                self.assertEqual(del_res.json(), {"ok": True})
-                after_del = await client.get(f"/api/v1/artifacts/{a2.artifact_id}")
-                self.assertEqual(after_del.status_code, 404)
-        finally:
-            await engine.dispose()
+            # DELETE /api/v1/artifacts/{id} removes artifact (and is idempotent).
+            del_res = await client.delete(f"/api/v1/artifacts/{a2.artifact_id}")
+            self.assertEqual(del_res.status_code, 200)
+            self.assertEqual(del_res.json(), {"ok": True})
+            after_del = await client.get(f"/api/v1/artifacts/{a2.artifact_id}")
+            self.assertEqual(after_del.status_code, 404)
 
 
 if __name__ == "__main__":
