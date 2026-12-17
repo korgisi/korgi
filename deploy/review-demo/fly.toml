@@ -1,0 +1,43 @@
+# Temporary on-demand Fly.io configuration for Apple App Store Review.
+# Spin up:   ./deploy/review-demo/up.sh
+# Tear down: ./deploy/review-demo/down.sh
+
+app = "korgi-review-demo"
+primary_region = "fra"
+
+[build]
+  dockerfile = "../../Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  SERVER_NAME = "Korgi Review Demo"
+  ADMIN_USERNAME = "reviewer"
+  RUN_MAX_STEPS = "12"
+  RUN_MAX_COST_USD = "0.25"
+  RUN_TIMEOUT_SECONDS = "120"
+  CHILD_RUN_MAX_STEPS = "6"
+  CHILD_RUN_MAX_COST_USD = "0.10"
+  GOAL_MAX_COST_USD = "0.50"
+  INCOGNITO_CHAT_TTL_HOURS = "1"
+  FILE_ORPHAN_TTL_HOURS = "1"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
