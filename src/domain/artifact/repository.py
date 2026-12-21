@@ -21,7 +21,11 @@ from src.domain.artifact.models import (
     ArtifactVersionDetailRecord,
     ArtifactVersionSummaryRecord,
 )
-from src.domain.artifact.utils import apply_artifact_edits, validate_artifact_content
+from src.domain.artifact.utils import (
+    ArtifactValidationError,
+    apply_artifact_edits,
+    validate_artifact_content,
+)
 
 
 class ArtifactRepository:
@@ -98,24 +102,40 @@ class ArtifactRepository:
         try:
             async with session_scope() as session:
                 if idempotency_key is not None:
-                    existing = await session.scalar(
+                    idem_stmt = (
                         select(ArtifactVersion)
+                        .join(Artifact, Artifact.id == ArtifactVersion.artifact_id)
                         .options(
                             selectinload(ArtifactVersion.artifact),
                             selectinload(ArtifactVersion.bot),
                         )
-                        .where(ArtifactVersion.idempotency_key == idempotency_key)
+                        .where(
+                            ArtifactVersion.idempotency_key == idempotency_key,
+                            Artifact.user_id == user_id,
+                        )
                     )
+                    if incognito is not None:
+                        idem_stmt = idem_stmt.join(
+                            Chat, Chat.id == Artifact.chat_id
+                        ).where(Chat.is_incognito.is_(incognito))
+                    existing = await session.scalar(idem_stmt)
                     if existing is not None:
                         return ArtifactRepository._to_mutation(
                             existing.artifact, existing
                         )
 
-                chat_exists = await session.scalar(
-                    select(Chat.id).where(Chat.id == chat_id, Chat.user_id == user_id)
+                chat_incognito = await session.scalar(
+                    select(Chat.is_incognito).where(
+                        Chat.id == chat_id, Chat.user_id == user_id
+                    )
                 )
-                if chat_exists is None:
+                if chat_incognito is None:
                     raise LookupError(f"Chat '{chat_id}' not found")
+                if incognito is not None and bool(chat_incognito) != incognito:
+                    raise ArtifactValidationError(
+                        "incognito_mode_mismatch",
+                        "Cannot create an artifact when the run's incognito mode does not match the chat.",
+                    )
 
                 bot_name: str | None = None
                 if bot_id is not None:
@@ -167,14 +187,23 @@ class ArtifactRepository:
             if idempotency_key is None:
                 raise
             async with session_scope() as session:
-                existing = await session.scalar(
+                idem_stmt = (
                     select(ArtifactVersion)
+                    .join(Artifact, Artifact.id == ArtifactVersion.artifact_id)
                     .options(
                         selectinload(ArtifactVersion.artifact),
                         selectinload(ArtifactVersion.bot),
                     )
-                    .where(ArtifactVersion.idempotency_key == idempotency_key)
+                    .where(
+                        ArtifactVersion.idempotency_key == idempotency_key,
+                        Artifact.user_id == user_id,
+                    )
                 )
+                if incognito is not None:
+                    idem_stmt = idem_stmt.join(Chat, Chat.id == Artifact.chat_id).where(
+                        Chat.is_incognito.is_(incognito)
+                    )
+                existing = await session.scalar(idem_stmt)
                 if existing is not None:
                     return ArtifactRepository._to_mutation(existing.artifact, existing)
             raise
@@ -204,14 +233,23 @@ class ArtifactRepository:
         try:
             async with session_scope() as session:
                 if idempotency_key is not None:
-                    existing = await session.scalar(
+                    idem_stmt = (
                         select(ArtifactVersion)
+                        .join(Artifact, Artifact.id == ArtifactVersion.artifact_id)
                         .options(
                             selectinload(ArtifactVersion.artifact),
                             selectinload(ArtifactVersion.bot),
                         )
-                        .where(ArtifactVersion.idempotency_key == idempotency_key)
+                        .where(
+                            ArtifactVersion.idempotency_key == idempotency_key,
+                            Artifact.user_id == user_id,
+                        )
                     )
+                    if incognito is not None:
+                        idem_stmt = idem_stmt.join(
+                            Chat, Chat.id == Artifact.chat_id
+                        ).where(Chat.is_incognito.is_(incognito))
+                    existing = await session.scalar(idem_stmt)
                     if existing is not None:
                         return ArtifactRepository._to_mutation(
                             existing.artifact, existing
@@ -292,14 +330,23 @@ class ArtifactRepository:
             if idempotency_key is None:
                 raise
             async with session_scope() as session:
-                existing = await session.scalar(
+                idem_stmt = (
                     select(ArtifactVersion)
+                    .join(Artifact, Artifact.id == ArtifactVersion.artifact_id)
                     .options(
                         selectinload(ArtifactVersion.artifact),
                         selectinload(ArtifactVersion.bot),
                     )
-                    .where(ArtifactVersion.idempotency_key == idempotency_key)
+                    .where(
+                        ArtifactVersion.idempotency_key == idempotency_key,
+                        Artifact.user_id == user_id,
+                    )
                 )
+                if incognito is not None:
+                    idem_stmt = idem_stmt.join(Chat, Chat.id == Artifact.chat_id).where(
+                        Chat.is_incognito.is_(incognito)
+                    )
+                existing = await session.scalar(idem_stmt)
                 if existing is not None:
                     return ArtifactRepository._to_mutation(existing.artifact, existing)
             raise
@@ -384,9 +431,7 @@ class ArtifactRepository:
             return [ArtifactRepository._to_summary(row) for row in rows]
 
     @staticmethod
-    async def list_for_chat(
-        chat_id: str, user_id: str
-    ) -> list[ArtifactSummaryRecord]:
+    async def list_for_chat(chat_id: str, user_id: str) -> list[ArtifactSummaryRecord]:
         """List artifacts belonging to `chat_id` (owned by `user_id`), newest updated first."""
         async with session_scope() as session:
             rows = await session.scalars(
@@ -402,9 +447,7 @@ class ArtifactRepository:
             return [ArtifactRepository._to_summary(row) for row in rows]
 
     @staticmethod
-    async def get_detail(
-        artifact_id: str, user_id: str
-    ) -> ArtifactDetailRecord | None:
+    async def get_detail(artifact_id: str, user_id: str) -> ArtifactDetailRecord | None:
         """Fetch an owned artifact with its latest content and ordered version summaries."""
         async with session_scope() as session:
             artifact = await session.scalar(
@@ -492,6 +535,41 @@ class ArtifactRepository:
                 content=ver.content,
                 created_at=ver.created_at,
             )
+
+    @staticmethod
+    async def get_by_idempotency_keys(
+        idempotency_keys: Sequence[str],
+        user_id: str,
+        *,
+        incognito: bool | None = None,
+    ) -> dict[str, ArtifactMutationRecord]:
+        """Fetch committed artifact mutations matching `idempotency_keys` for `user_id`."""
+        keys = [k for k in dict.fromkeys(idempotency_keys) if k]
+        if not keys or not user_id:
+            return {}
+        async with session_scope() as session:
+            stmt = (
+                select(ArtifactVersion)
+                .join(Artifact, Artifact.id == ArtifactVersion.artifact_id)
+                .options(
+                    selectinload(ArtifactVersion.artifact),
+                    selectinload(ArtifactVersion.bot),
+                )
+                .where(
+                    ArtifactVersion.idempotency_key.in_(keys),
+                    Artifact.user_id == user_id,
+                )
+            )
+            if incognito is not None:
+                stmt = stmt.join(Chat, Chat.id == Artifact.chat_id).where(
+                    Chat.is_incognito.is_(incognito)
+                )
+            rows = await session.scalars(stmt)
+            return {
+                row.idempotency_key: ArtifactRepository._to_mutation(row.artifact, row)
+                for row in rows
+                if row.idempotency_key is not None
+            }
 
     @staticmethod
     async def delete_owned(artifact_id: str, user_id: str) -> bool:

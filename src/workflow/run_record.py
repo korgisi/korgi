@@ -115,7 +115,11 @@ def user_file_keys(parts: list[dict] | None) -> tuple[str, ...]:
         if not isinstance(part, dict) or part.get("type") != "file":
             continue
         key = part.get("s3Key") or part.get("url")
-        if isinstance(key, str) and key and not key.startswith(("http", "blob:", "data:")):
+        if (
+            isinstance(key, str)
+            and key
+            and not key.startswith(("http", "blob:", "data:"))
+        ):
             keys.append(key)
     return tuple(dict.fromkeys(keys))
 
@@ -126,18 +130,27 @@ def build_user_message(
     prompt: str,
     parts: list[dict] | None,
     role: str = "user",
+    is_incognito: bool = False,
 ) -> MessageRecord:
     """
     The run's request row (seq 0): the prompt as a `ModelRequest`, the UI file
-    parts in `metadata.files`. A `data` row (scheduled trigger card) keeps
-    its UI parts in `metadata.dataParts` and is never replayed to a model.
+    parts in `metadata.files`, and `metadata.isIncognito` when the run started
+    in incognito mode so resumed continuations preserve effective run mode. A
+    `data` row (scheduled trigger card) keeps its UI parts in
+    `metadata.dataParts` and is never replayed to a model.
     """
     ui_parts = [part for part in parts or [] if isinstance(part, dict)]
+    meta_dict: dict[str, Any] = {}
     if role == "data":
-        metadata = {"dataParts": ui_parts} if ui_parts else None
+        if ui_parts:
+            meta_dict["dataParts"] = ui_parts
     else:
         files = [part for part in ui_parts if part.get("type") == "file"]
-        metadata = {"files": files} if files else None
+        if files:
+            meta_dict["files"] = files
+    if is_incognito:
+        meta_dict["isIncognito"] = True
+    metadata = meta_dict or None
     request = ModelRequest(parts=[UserPromptPart(content=prompt)], metadata=metadata)
     return MessageRecord(
         id=message_id,

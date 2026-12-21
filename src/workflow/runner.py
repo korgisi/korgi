@@ -42,11 +42,8 @@ from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
 from src.core.observability import record_run_usage, record_span_error
 from src.core.run_limits import RunLimits, default_run_limits, merge_run_limits
+from src.domain.artifact.repository import ArtifactRepository
 from src.domain.bot.repository import BotRepository
-from src.domain.goal.models import GOAL_ACTIVE
-from src.domain.goal.repository import GoalRepository
-from src.domain.todo.repository import TodoRepository
-from src.mcp.pool import get_mcp_pool
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_FAILED,
@@ -62,15 +59,20 @@ from src.domain.chat_run.models import (
     RunStart,
 )
 from src.domain.chat_run.repository import ChatRunRepository
+from src.domain.goal.models import GOAL_ACTIVE
+from src.domain.goal.repository import GoalRepository
 from src.domain.message.models import QUEUE_MODE_STEER
 from src.domain.message.repository import MessageRepository
 from src.domain.run_request.models import REQUEST_KIND_QUESTION, RunRequestRecord
+from src.domain.todo.repository import TodoRepository
 from src.domain.user.repository import UserRepository
 from src.domain.user_memory.repository import UserMemoryRepository
+from src.mcp.pool import get_mcp_pool
 from src.workflow.chat import run_chat_turn
 from src.workflow.context import build_chat_instructions
 from src.workflow.error_utils import stream_error_explanation
 from src.workflow.events import (
+    emit_artifact,
     emit_goal_status,
     emit_permission_request,
     emit_question_request,
@@ -79,32 +81,38 @@ from src.workflow.events import (
     jsonable_tool_output,
     record_data_part,
 )
+from src.workflow.faults import NO_FAULTS, FaultInjector
 from src.workflow.goal_progress import (
     compute_segment_limits,
     serialize_goal,
     todo_snapshot,
 )
 from src.workflow.goal_run import settle_goal_segment
-from src.workflow.payloads import extract_generated_files
 from src.workflow.history import (
     dump_model_message,
     load_model_message,
     order_tool_returns_before_user_prompts,
     prepare_chat_history,
     rows_to_model_messages,
+    run_is_incognito_from_rows,
     user_parts_from_content,
     with_ui_data_parts,
 )
-from src.workflow.resume import plan_resume, tool_calls_from_messages
-from src.workflow.step_decision import PendingToolRequest
+from src.workflow.payloads import extract_generated_files
+from src.workflow.resume import (
+    cutoff_artifact_idempotency_keys,
+    plan_resume,
+    reconciled_artifact_mutation,
+    tool_calls_from_messages,
+)
 from src.workflow.run_record import (
     build_run_record,
     build_step_records,
     build_user_message,
     run_cost_usd,
 )
-from src.workflow.faults import NO_FAULTS, FaultInjector
 from src.workflow.state import SteeringMessage, WorkflowDeps
+from src.workflow.step_decision import PendingToolRequest
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +236,7 @@ async def workflow_sse_source(
             if isinstance(prior_calls, list):
                 usage.extend(prior_calls)
         run_rows = await MessageRepository.list_run_rows(run_id)
+        incognito = incognito or run_is_incognito_from_rows(run_rows)
         user_rows = [row for row in run_rows if row.seq == 0]
         step_rows = [row for row in run_rows if row.seq > 0]
         if user_rows:
@@ -377,6 +386,7 @@ async def workflow_sse_source(
             prompt=prompt,
             parts=user_message_parts,
             role=user_message_role,
+            is_incognito=incognito,
         )
         try:
             await ChatRunRepository.start(
@@ -725,12 +735,58 @@ async def workflow_sse_source(
                         if deferred_tool_results is not None
                         else None
                     )
-                    plan = plan_resume(
+                    plan_messages = (
                         uncompacted_run_messages
                         if run_compacted
-                        else stored_run_messages,
+                        else stored_run_messages
+                    )
+                    reconciled_returns: dict[str, Any] = {}
+                    artifact_keys = cutoff_artifact_idempotency_keys(
+                        plan_messages,
+                        run_id=run_id,
+                        deferred_tool_call_ids=deferred_ids,
+                    )
+                    if artifact_keys and user_id:
+                        try:
+                            committed_artifacts = (
+                                await ArtifactRepository.get_by_idempotency_keys(
+                                    list(artifact_keys.values()),
+                                    user_id,
+                                    incognito=incognito,
+                                )
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Failed to reconcile cut-off artifacts for run_id=%s",
+                                run_id,
+                                exc_info=True,
+                            )
+                            committed_artifacts = {}
+                        for call_id, idem_key in artifact_keys.items():
+                            committed = committed_artifacts.get(idem_key)
+                            if committed is None:
+                                continue
+                            return_payload, ui_part = reconciled_artifact_mutation(
+                                committed, fallback_bot_name=bot_name
+                            )
+                            reconciled_returns[call_id] = return_payload
+                            record_data_part(data_parts, ui_part)
+                            await emit_artifact(
+                                queue,
+                                artifact_id=committed.artifact_id,
+                                title=committed.title,
+                                kind=committed.kind,
+                                version=committed.version,
+                                language=committed.language,
+                                summary=committed.summary,
+                                bot_id=committed.bot_id,
+                                bot_name=committed.bot_name or bot_name,
+                            )
+                    plan = plan_resume(
+                        plan_messages,
                         tool_metadata=tool_metadata,
                         deferred_tool_call_ids=deferred_ids,
+                        reconciled_tool_returns=reconciled_returns or None,
                     )
                     if plan.already_completed:
                         should_run_turn = False

@@ -1,0 +1,93 @@
+id: artifacts.incognito-guard
+version: 1
+description: >
+  In an incognito run, reading or updating a regular-mode artifact is rejected
+  with artifact_not_found without creating a version, while incognito
+  artifact_create -> artifact_read -> artifact_update succeeds end to end.
+tags: [critical, artifacts]
+incognito: true
+prompt: Create an incognito scratchpad and add a second item; ignore regular artifacts.
+initial_artifacts:
+  - id: art-reg
+    title: Regular Roadmap
+    kind: markdown
+    is_incognito: false
+    content: "# Regular Roadmap"
+turns:
+  - tool_calls:
+      - name: artifact_read
+        args:
+          artifact_id: art-reg
+      - name: artifact_update
+        args:
+          artifact_id: art-reg
+          summary: Attempt cross-mode overwrite
+          content: "# Overwritten"
+  - tool_calls:
+      - name: artifact_create
+        args:
+          title: Scratchpad
+          kind: markdown
+          summary: Initial incognito draft
+          content: |
+            # Private Scratchpad
+
+            - First note
+  - tool_calls:
+      - name: artifact_read
+        args:
+          artifact_id: art-1
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Add second note
+          edits:
+            - old_string: "- First note"
+              new_string: "- First note\n- Second note"
+  - text: Created and updated the incognito scratchpad to v2.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 5
+  tool_calls:
+    - artifact_read
+    - artifact_update
+    - artifact_create
+    - artifact_read
+    - artifact_update
+  tools_executed:
+    - artifact_read
+    - artifact_update
+    - artifact_create
+    - artifact_read
+    - artifact_update
+  tool_call_returns_contain:
+    - tool: artifact_read
+      call: 1
+      contains: [artifact_not_found]
+    - tool: artifact_update
+      call: 1
+      contains: [artifact_not_found]
+    - tool: artifact_create
+      call: 1
+      contains: ['"artifact_id":"art-1"', '"version":1']
+    - tool: artifact_read
+      call: 2
+      contains: ["# Private Scratchpad"]
+    - tool: artifact_update
+      call: 2
+      contains: ['"version":2']
+  artifact_events_count: 2
+  final_artifacts:
+    - id: art-reg
+      latest_version: 1
+      content: "# Regular Roadmap"
+    - id: art-1
+      latest_version: 2
+      content: |
+        # Private Scratchpad
+
+        - First note
+        - Second note
+  final_text_contains: v2

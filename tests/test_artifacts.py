@@ -36,7 +36,13 @@ from src.domain.artifact import (
     validate_artifact_content,
 )
 from src.workflow.events import artifact_data_part, record_data_part
-from src.workflow.run_record import build_run_record
+from src.workflow.history import run_is_incognito_from_rows
+from src.workflow.resume import (
+    cutoff_artifact_idempotency_keys,
+    plan_resume,
+    reconciled_artifact_mutation,
+)
+from src.workflow.run_record import build_run_record, build_user_message
 
 CREATED_AT = datetime(2026, 12, 16, 12, 0)
 
@@ -66,7 +72,9 @@ class TestArtifactValidation(unittest.TestCase):
         self.assertEqual(ctx.exception.error, "empty_content")
 
         with self.assertRaises(ArtifactValidationError) as ctx:
-            validate_artifact_content("markdown", "x" * (ARTIFACT_MAX_CONTENT_CHARS + 1))
+            validate_artifact_content(
+                "markdown", "x" * (ARTIFACT_MAX_CONTENT_CHARS + 1)
+            )
         self.assertEqual(ctx.exception.error, "content_too_large")
 
     def test_rejects_invalid_html_and_svg(self) -> None:
@@ -239,7 +247,12 @@ class TestArtifactDataPartsAndFolding(unittest.TestCase):
     def test_scenario_store_skips_explicit_ids_and_enforces_incognito(self) -> None:
         store = ScenarioArtifactStore(
             initial=[
-                {"id": "art-2", "title": "Seeded", "kind": "markdown", "content": "# S"},
+                {
+                    "id": "art-2",
+                    "title": "Seeded",
+                    "kind": "markdown",
+                    "content": "# S",
+                },
                 {"title": "Auto1", "kind": "markdown", "content": "# 1"},
                 {"title": "Auto3", "kind": "markdown", "content": "# 3"},
                 {
@@ -285,6 +298,142 @@ class TestArtifactDataPartsAndFolding(unittest.TestCase):
                     incognito=True,
                 )
             )
+
+        incog_created = asyncio.run(
+            store.create(
+                user_id="scenario-user",
+                chat_id="scenario-incog-thread",
+                title="Incognito Created",
+                kind="markdown",
+                content="# Incog v1",
+                incognito=True,
+            )
+        )
+        self.assertTrue(store.rows[incog_created.artifact_id].is_incognito)
+        incog_read = asyncio.run(
+            store.get_with_version(
+                incog_created.artifact_id, "scenario-user", incognito=True
+            )
+        )
+        self.assertIsNotNone(incog_read)
+        assert incog_read is not None
+        self.assertEqual(incog_read.content, "# Incog v1")
+        self.assertIsNone(
+            asyncio.run(
+                store.get_with_version(
+                    incog_created.artifact_id, "scenario-user", incognito=False
+                )
+            )
+        )
+        incog_updated = asyncio.run(
+            store.update(
+                artifact_id=incog_created.artifact_id,
+                user_id="scenario-user",
+                content="# Incog v2",
+                incognito=True,
+            )
+        )
+        self.assertEqual(incog_updated.version, 2)
+
+        strict_store = ScenarioArtifactStore(
+            chat_incognito_by_id={"regular-chat": False, "incog-chat": True}
+        )
+        with self.assertRaises(ArtifactValidationError) as mismatch_ctx:
+            asyncio.run(
+                strict_store.create(
+                    user_id="scenario-user",
+                    chat_id="regular-chat",
+                    title="Mismatch",
+                    kind="markdown",
+                    content="# Should reject",
+                    incognito=True,
+                )
+            )
+        self.assertEqual(mismatch_ctx.exception.error, "incognito_mode_mismatch")
+
+    def test_user_message_persists_incognito_flag_and_resume_helpers_reconcile_cutoff_artifact(
+        self,
+    ) -> None:
+        from pydantic_ai.messages import ModelRequest, ToolCallPart, UserPromptPart
+
+        regular_msg = build_user_message(
+            message_id="m-reg",
+            prompt="Hello",
+            parts=[{"type": "text", "text": "Hello"}],
+        )
+        incog_msg = build_user_message(
+            message_id="m-inc",
+            prompt="Secret",
+            parts=[{"type": "text", "text": "Secret"}],
+            is_incognito=True,
+        )
+        reg_row = Message(
+            id="m-reg",
+            chat_id="c1",
+            user_id="u1",
+            role="user",
+            content=regular_msg.content,
+            kind="request",
+            seq=0,
+            is_forked=False,
+        )
+        inc_row = Message(
+            id="m-inc",
+            chat_id="c1",
+            user_id="u1",
+            role="user",
+            content=incog_msg.content,
+            kind="request",
+            seq=0,
+            is_forked=False,
+        )
+        self.assertFalse(run_is_incognito_from_rows([reg_row]))
+        self.assertTrue(run_is_incognito_from_rows([inc_row]))
+
+        from src.tools.idempotency import tool_idempotency_key
+
+        idem = tool_idempotency_key("artifact_create", "run-42", "tc-1")
+        assert idem is not None
+        store = ScenarioArtifactStore()
+        committed = asyncio.run(
+            store.create(
+                user_id="u1",
+                chat_id="c1",
+                title="Page",
+                kind="html",
+                content="<h1>v1</h1>",
+                summary="Initial",
+                run_id="run-42",
+                idempotency_key=idem,
+            )
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart(content="Build page")]),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="artifact_create",
+                        tool_call_id="tc-1",
+                        args={
+                            "title": "Page",
+                            "kind": "html",
+                            "content": "<h1>v1</h1>",
+                        },
+                    )
+                ]
+            ),
+        ]
+        keys = cutoff_artifact_idempotency_keys(messages, run_id="run-42")
+        self.assertEqual(keys, {"tc-1": idem})
+        found = asyncio.run(store.get_by_idempotency_keys(list(keys.values()), "u1"))
+        payload, ui_part = reconciled_artifact_mutation(found[idem])
+        self.assertEqual(payload["artifact_id"], committed.artifact_id)
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(ui_part["id"], f"artifact:{committed.artifact_id}")
+        plan = plan_resume(messages, reconciled_tool_returns={"tc-1": payload})
+        assert plan.interrupted_request is not None
+        (ret_part,) = plan.interrupted_request.parts
+        self.assertEqual(ret_part.content, payload)
 
 
 class TestArtifactsHttpContract(unittest.IsolatedAsyncioTestCase):

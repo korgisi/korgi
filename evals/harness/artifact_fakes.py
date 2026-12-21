@@ -12,7 +12,11 @@ from src.domain.artifact.models import (
     ArtifactMutationRecord,
     ArtifactReadRecord,
 )
-from src.domain.artifact.utils import apply_artifact_edits, validate_artifact_content
+from src.domain.artifact.utils import (
+    ArtifactValidationError,
+    apply_artifact_edits,
+    validate_artifact_content,
+)
 
 
 @dataclass
@@ -62,10 +66,12 @@ class ScenarioArtifactStore:
         default_user_id: str = "scenario-user",
         default_chat_id: str = "scenario-thread",
         bot_names_by_id: dict[str, str] | None = None,
+        chat_incognito_by_id: dict[str, bool] | None = None,
     ) -> None:
         self.rows: dict[str, FakeArtifactRow] = {}
         self._by_idem: dict[str, tuple[FakeArtifactRow, FakeArtifactVersionRow]] = {}
         self._bot_names = dict(bot_names_by_id or {})
+        self._chat_incognito = dict(chat_incognito_by_id or {})
         self._next_id = 1
         for item in initial or []:
             explicit_id = item.get("id")
@@ -99,6 +105,16 @@ class ScenarioArtifactStore:
                             ),
                             bot_id=v_bot_id,
                             bot_name=v_bot_name,
+                            run_id=(
+                                str(v["run_id"])
+                                if v.get("run_id") is not None
+                                else None
+                            ),
+                            idempotency_key=(
+                                str(v["idempotency_key"])
+                                if v.get("idempotency_key") is not None
+                                else None
+                            ),
                         )
                     )
             else:
@@ -113,9 +129,19 @@ class ScenarioArtifactStore:
                         ),
                         bot_id=bot_id,
                         bot_name=bot_name,
+                        run_id=(
+                            str(item["run_id"])
+                            if item.get("run_id") is not None
+                            else None
+                        ),
+                        idempotency_key=(
+                            str(item["idempotency_key"])
+                            if item.get("idempotency_key") is not None
+                            else None
+                        ),
                     )
                 )
-            self.rows[art_id] = FakeArtifactRow(
+            row = FakeArtifactRow(
                 id=art_id,
                 user_id=str(item.get("user_id", default_user_id)),
                 chat_id=str(item.get("chat_id", default_chat_id)),
@@ -129,6 +155,10 @@ class ScenarioArtifactStore:
                 is_incognito=bool(item.get("is_incognito", False)),
                 versions=versions,
             )
+            self.rows[art_id] = row
+            for ver in versions:
+                if ver.idempotency_key:
+                    self._by_idem[ver.idempotency_key] = (row, ver)
 
     def _next_auto_id(self) -> str:
         while True:
@@ -162,18 +192,31 @@ class ScenarioArtifactStore:
         )
         if idempotency_key and idempotency_key in self._by_idem:
             art, ver = self._by_idem[idempotency_key]
-            return ArtifactMutationRecord(
-                artifact_id=art.id,
-                chat_id=art.chat_id,
-                title=art.title,
-                kind=art.kind,
-                language=art.language,
-                version=ver.version,
-                summary=ver.summary,
-                bot_id=ver.bot_id,
-                bot_name=ver.bot_name,
-                created_at=ver.created_at,
-                updated_at=art.updated_at,
+            if art.user_id == user_id and (
+                incognito is None or art.is_incognito == incognito
+            ):
+                return ArtifactMutationRecord(
+                    artifact_id=art.id,
+                    chat_id=art.chat_id,
+                    title=art.title,
+                    kind=art.kind,
+                    language=art.language,
+                    version=ver.version,
+                    summary=ver.summary,
+                    bot_id=ver.bot_id,
+                    bot_name=ver.bot_name,
+                    created_at=ver.created_at,
+                    updated_at=art.updated_at,
+                )
+
+        if (
+            incognito is not None
+            and chat_id in self._chat_incognito
+            and self._chat_incognito[chat_id] != incognito
+        ):
+            raise ArtifactValidationError(
+                "incognito_mode_mismatch",
+                "Cannot create an artifact when the run's incognito mode does not match the chat.",
             )
 
         art_id = self._next_auto_id()
@@ -199,6 +242,7 @@ class ScenarioArtifactStore:
             language=normalized_language,
             bot_id=bot_id,
             bot_name=bot_name,
+            is_incognito=bool(incognito),
             versions=[ver],
             created_at=now,
             updated_at=now,
@@ -236,19 +280,22 @@ class ScenarioArtifactStore:
     ) -> ArtifactMutationRecord:
         if idempotency_key and idempotency_key in self._by_idem:
             art, ver = self._by_idem[idempotency_key]
-            return ArtifactMutationRecord(
-                artifact_id=art.id,
-                chat_id=art.chat_id,
-                title=art.title,
-                kind=art.kind,
-                language=art.language,
-                version=ver.version,
-                summary=ver.summary,
-                bot_id=ver.bot_id,
-                bot_name=ver.bot_name,
-                created_at=ver.created_at,
-                updated_at=art.updated_at,
-            )
+            if art.user_id == user_id and (
+                incognito is None or art.is_incognito == incognito
+            ):
+                return ArtifactMutationRecord(
+                    artifact_id=art.id,
+                    chat_id=art.chat_id,
+                    title=art.title,
+                    kind=art.kind,
+                    language=art.language,
+                    version=ver.version,
+                    summary=ver.summary,
+                    bot_id=ver.bot_id,
+                    bot_name=ver.bot_name,
+                    created_at=ver.created_at,
+                    updated_at=art.updated_at,
+                )
 
         art = self.rows.get(artifact_id)
         if (
@@ -332,6 +379,38 @@ class ScenarioArtifactStore:
             content=ver.content,
             created_at=ver.created_at,
         )
+
+    async def get_by_idempotency_keys(
+        self,
+        idempotency_keys: Sequence[str],
+        user_id: str,
+        *,
+        incognito: bool | None = None,
+    ) -> dict[str, ArtifactMutationRecord]:
+        found: dict[str, ArtifactMutationRecord] = {}
+        for key in idempotency_keys:
+            hit = self._by_idem.get(key)
+            if hit is None:
+                continue
+            art, ver = hit
+            if art.user_id != user_id:
+                continue
+            if incognito is not None and art.is_incognito != incognito:
+                continue
+            found[key] = ArtifactMutationRecord(
+                artifact_id=art.id,
+                chat_id=art.chat_id,
+                title=art.title,
+                kind=art.kind,
+                language=art.language,
+                version=ver.version,
+                summary=ver.summary,
+                bot_id=ver.bot_id,
+                bot_name=ver.bot_name,
+                created_at=ver.created_at,
+                updated_at=art.updated_at,
+            )
+        return found
 
     def snapshot(self) -> list[dict[str, Any]]:
         return [

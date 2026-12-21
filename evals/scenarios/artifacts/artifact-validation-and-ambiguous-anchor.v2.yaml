@@ -1,5 +1,5 @@
 id: artifacts.validation-and-ambiguous-anchor
-version: 1
+version: 2
 description: >
   Invalid SVG content is rejected with a structured error and repaired on retry;
   an ambiguous patch anchor is rejected and repaired with surrounding context.

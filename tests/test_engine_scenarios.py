@@ -28,7 +28,6 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from auth_fakes import ADMIN_SETTINGS
 from openrouter_fakes import OPENROUTER_SETTINGS
-from secret_fakes import SECRET_SETTINGS
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.messages import (
     ModelMessage,
@@ -38,6 +37,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from secret_fakes import SECRET_SETTINGS
 from shared_db_case import SharedDbTestCase
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -48,8 +48,17 @@ from evals.harness.scripted import ScriptedModel, ScriptedTurn
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
 from src.core.settings import Settings
-from src.db.models import ChatRun, Message, RunRequest, ScheduledJob
+from src.db.models import (
+    Artifact,
+    ArtifactVersion,
+    Chat,
+    ChatRun,
+    Message,
+    RunRequest,
+    ScheduledJob,
+)
 from src.deps import RunDeps
+from src.domain.artifact import ArtifactRepository
 from src.domain.chat_run.models import (
     RUN_COMPLETED,
     RUN_INTERRUPTED,
@@ -67,6 +76,7 @@ from src.domain.run_request.models import (
 from src.domain.run_request.repository import RunRequestRepository
 from src.runs.engine import RunEngine
 from src.runs.models import RunJob, UserMessage
+from src.tools.artifact import artifact_create, artifact_read
 from src.tools.question import question
 from src.tools.schedule_follow_up import schedule_follow_up
 from src.workflow.faults import (
@@ -413,7 +423,10 @@ class TestEngineScenarios(SharedDbTestCase):
     async def test_new_message_after_crash_mid_tool_call_repairs_history(self) -> None:
         first_run_id = "run-crash-then-new-msg"
         second_run_id = "run-after-crash-new-msg"
-        async with self._traced("recovery.new-message-after-cutoff-tool", 1, second_run_id):
+        async with self._traced(
+            "recovery.new-message-after-cutoff-tool", 1, second_run_id
+        ):
+
             def calc(expr: str) -> str:
                 """Evaluate an arithmetic expression."""
                 return "4"
@@ -920,6 +933,191 @@ class TestEngineScenarios(SharedDbTestCase):
             self.assertEqual(text, "Hello there, friend.")
             self.assertEqual(types.count("text-start"), 1)
             self.assertEqual(types.count("text-end"), 1)
+
+    async def test_cutoff_artifact_create_reconciles_committed_version_and_card_on_resume(
+        self,
+    ) -> None:
+        run_id = "run-cutoff-artifact"
+        async with self._traced(
+            "artifacts.cutoff-create-reconciled-on-resume", 1, run_id
+        ):
+            agent = _agent([artifact_create])
+            faults = PauseAt(AFTER_TOOL_BEFORE_STORE)
+            engine = self._engine(faults=faults)
+            first = ScriptedModel(
+                [
+                    ScriptedTurn(
+                        tool_calls=[
+                            ToolCallPart(
+                                tool_name="artifact_create",
+                                args={
+                                    "title": "Status Board",
+                                    "kind": "html",
+                                    "summary": "Initial board",
+                                    "content": "<h1>Status v1</h1>",
+                                },
+                                tool_call_id="tc-art-cutoff",
+                            )
+                        ]
+                    ),
+                    ScriptedTurn(text="Created Status Board."),
+                ]
+            )
+            with self._serving(agent, first):
+                await engine.start(_job(run_id, "Build a status board"))
+                await asyncio.wait_for(faults.reached.wait(), WAIT_SECONDS)
+                await engine.shutdown()
+
+            run, rows = await self._run_rows(run_id)
+            assert run is not None
+            self.assertEqual(run.status, RUN_INTERRUPTED)
+            self.assertEqual([row.kind for row in rows], ["request", "response"])
+            async with self.Session() as session:
+                committed_arts = list(await session.scalars(select(Artifact)))
+                committed_vers = list(await session.scalars(select(ArtifactVersion)))
+            self.assertEqual(len(committed_arts), 1)
+            self.assertEqual(len(committed_vers), 1)
+            art_id = committed_arts[0].id
+
+            restarted = self._engine()
+            await restarted.recover()
+            seen: list[list[ModelMessage]] = []
+            resumed = ScriptedModel(
+                [ScriptedTurn(text="Status Board v1 is ready.")],
+                on_request=lambda msgs: seen.append(list(msgs)),
+            )
+            client = self._client(restarted)
+            with self._serving(agent, resumed):
+                response = await client.post(f"/api/v1/runs/{run_id}/resume")
+
+            self.assertEqual(response.status_code, 200, response.text)
+            (reconciled_part,) = seen[0][-1].parts
+            self.assertIsInstance(reconciled_part, ToolReturnPart)
+            self.assertEqual(
+                reconciled_part.content,
+                {
+                    "success": True,
+                    "artifact_id": art_id,
+                    "version": 1,
+                    "title": "Status Board",
+                    "kind": "html",
+                    "language": None,
+                    "summary": "Initial board",
+                },
+            )
+            async with self.Session() as session:
+                self.assertEqual(
+                    await session.scalar(select(func.count()).select_from(Artifact)), 1
+                )
+                self.assertEqual(
+                    await session.scalar(
+                        select(func.count()).select_from(ArtifactVersion)
+                    ),
+                    1,
+                )
+            chat_detail = await client.get(f"/api/v1/chats/{CHAT_ID}")
+            self.assertEqual(chat_detail.status_code, 200)
+            assistant_msgs = [
+                m for m in chat_detail.json()["messages"] if m["role"] == "assistant"
+            ]
+            self.assertEqual(len(assistant_msgs), 1)
+            card_parts = [
+                p
+                for p in assistant_msgs[0]["parts"]
+                if p.get("type") == "data-artifact"
+            ]
+            self.assertEqual(len(card_parts), 1)
+            self.assertEqual(card_parts[0]["data"]["artifactId"], art_id)
+            self.assertEqual(card_parts[0]["data"]["version"], 1)
+
+    async def test_incognito_run_on_regular_chat_preserves_incognito_mode_after_resume(
+        self,
+    ) -> None:
+        run_id = "run-incog-resume-guard"
+        async with self._traced(
+            "artifacts.incognito-preserved-across-resume", 1, run_id
+        ):
+            async with self.Session() as session, session.begin():
+                session.add(Chat(id="c-reg-2", user_id=USER_ID, title="Other Regular"))
+            reg_artifact = await ArtifactRepository.create(
+                user_id=USER_ID,
+                chat_id="c-reg-2",
+                title="Private Plan",
+                kind="markdown",
+                content="# Account Plan",
+                incognito=False,
+            )
+
+            agent = _agent([artifact_create, artifact_read])
+            faults = PauseAt(MID_MODEL_STREAM)
+            engine = self._engine(faults=faults)
+            first = ScriptedModel([ScriptedTurn(text="Starting...")])
+            incog_job = RunJob(
+                id=run_id,
+                chat_id=CHAT_ID,
+                user_id=USER_ID,
+                messages=[
+                    {
+                        "id": run_id,
+                        "role": "user",
+                        "parts": [
+                            {"type": "text", "text": "Try reading regular artifact"}
+                        ],
+                    }
+                ],
+                user_message=UserMessage(
+                    parts=[{"type": "text", "text": "Try reading regular artifact"}]
+                ),
+                is_incognito=True,
+            )
+            with self._serving(agent, first):
+                await engine.start(incog_job)
+                await asyncio.wait_for(faults.reached.wait(), WAIT_SECONDS)
+                await engine.shutdown()
+
+            restarted = self._engine()
+            await restarted.recover()
+            seen: list[list[ModelMessage]] = []
+            resumed = ScriptedModel(
+                [
+                    ScriptedTurn(
+                        tool_calls=[
+                            ToolCallPart(
+                                tool_name="artifact_read",
+                                args={"artifact_id": reg_artifact.artifact_id},
+                                tool_call_id="tc-read-reg",
+                            ),
+                            ToolCallPart(
+                                tool_name="artifact_create",
+                                args={
+                                    "title": "Mismatch Doc",
+                                    "kind": "markdown",
+                                    "content": "# Mismatch",
+                                },
+                                tool_call_id="tc-create-mismatch",
+                            ),
+                        ]
+                    ),
+                    ScriptedTurn(text="Blocked in incognito mode."),
+                ],
+                on_request=lambda msgs: seen.append(list(msgs)),
+            )
+            with self._serving(agent, resumed):
+                response = await self._client(restarted).post(
+                    f"/api/v1/runs/{run_id}/resume"
+                )
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(seen), 2)
+            returns_by_id = {
+                part.tool_call_id: part.model_response_str()
+                for part in seen[1][-1].parts
+                if isinstance(part, ToolReturnPart)
+            }
+            self.assertIn("artifact_not_found", returns_by_id["tc-read-reg"])
+            self.assertIn(
+                "incognito_mode_mismatch", returns_by_id["tc-create-mismatch"]
+            )
 
 
 if __name__ == "__main__":

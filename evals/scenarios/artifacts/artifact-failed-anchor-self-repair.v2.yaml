@@ -1,5 +1,5 @@
 id: artifacts.failed-anchor-self-repair
-version: 1
+version: 2
 description: >
   A failed patch anchor returns a structured tool error; the model calls
   artifact_read to inspect the exact source and repairs the patch on the next

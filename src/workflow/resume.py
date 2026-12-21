@@ -20,15 +20,19 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
-from src.workflow.events import jsonable_tool_args, jsonable_tool_output
-from src.workflow.history import (
-    INTERRUPTED_TOOL_MESSAGE,
-    interrupted_tool_return_part,
+from src.domain.artifact.models import ArtifactMutationRecord
+from src.tools.idempotency import tool_idempotency_key
+from src.workflow.events import (
+    artifact_data_part,
+    jsonable_tool_args,
+    jsonable_tool_output,
 )
+from src.workflow.history import interrupted_tool_return_part
 from src.workflow.step_decision import PendingToolRequest
 
 MCP_TOOL_PREFIX = "mcp__"
 SKIPPED_TOOL_MESSAGE = "Tool execution was skipped because the run stopped."
+ARTIFACT_MUTATION_TOOLS = frozenset({"artifact_create", "artifact_update"})
 
 
 @dataclass(frozen=True)
@@ -53,7 +57,9 @@ def is_read_only_tool(
     """Whether tool metadata explicitly marks the tool as read-only."""
     if not metadata:
         return False
-    return bool(metadata.get("readOnlyHint") is True or metadata.get("read_only") is True)
+    return bool(
+        metadata.get("readOnlyHint") is True or metadata.get("read_only") is True
+    )
 
 
 def tool_calls_from_messages(
@@ -77,7 +83,10 @@ def tool_calls_from_messages(
                     entry["input"] = jsonable_tool_args(part.args)
         elif isinstance(message, ModelRequest):
             for part in message.parts:
-                if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_call_id:
+                if (
+                    isinstance(part, (ToolReturnPart, RetryPromptPart))
+                    and part.tool_call_id
+                ):
                     entry = collector.setdefault(
                         part.tool_call_id,
                         {
@@ -120,11 +129,79 @@ def skipped_tool_request(
     return ModelRequest(parts=parts)
 
 
+def cutoff_artifact_idempotency_keys(
+    run_messages: Sequence[ModelMessage],
+    *,
+    run_id: str | None,
+    deferred_tool_call_ids: Collection[str] | None = None,
+) -> dict[str, str]:
+    """Map cut-off `artifact_create` / `artifact_update` `tool_call_id`s to
+    their deterministic `tool_idempotency_key` so resume can reconcile versions
+    that committed before the tool return was checkpointed."""
+    if not run_id:
+        return {}
+    resolved_ids: set[str] = set(deferred_tool_call_ids or ())
+    for message in run_messages:
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if (
+                    isinstance(part, (ToolReturnPart, RetryPromptPart))
+                    and part.tool_call_id
+                ):
+                    resolved_ids.add(part.tool_call_id)
+    keys: dict[str, str] = {}
+    for message in run_messages:
+        if isinstance(message, ModelResponse):
+            for part in message.parts:
+                if (
+                    isinstance(part, ToolCallPart)
+                    and part.tool_call_id
+                    and part.tool_call_id not in resolved_ids
+                    and part.tool_name in ARTIFACT_MUTATION_TOOLS
+                ):
+                    idem_key = tool_idempotency_key(
+                        part.tool_name, run_id, part.tool_call_id
+                    )
+                    if idem_key is not None:
+                        keys[part.tool_call_id] = idem_key
+    return keys
+
+
+def reconciled_artifact_mutation(
+    record: ArtifactMutationRecord,
+    *,
+    fallback_bot_name: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build `(tool_return_payload, ui_data_part)` for an already-committed
+    artifact version recovered during crash resume."""
+    return_payload: dict[str, Any] = {
+        "success": True,
+        "artifact_id": record.artifact_id,
+        "version": record.version,
+        "title": record.title,
+        "kind": record.kind,
+        "language": record.language,
+        "summary": record.summary,
+    }
+    ui_part = artifact_data_part(
+        artifact_id=record.artifact_id,
+        title=record.title,
+        kind=record.kind,
+        version=record.version,
+        language=record.language,
+        summary=record.summary,
+        bot_id=record.bot_id,
+        bot_name=record.bot_name or fallback_bot_name,
+    )
+    return return_payload, ui_part
+
+
 def plan_resume(
     run_messages: Sequence[ModelMessage],
     *,
     tool_metadata: Mapping[str, Mapping[str, Any]] | None = None,
     deferred_tool_call_ids: Collection[str] | None = None,
+    reconciled_tool_returns: Mapping[str, Any] | None = None,
 ) -> ResumePlan:
     """Inspect a run's stored `ModelMessage`s (seq 0..N) to resume safely.
 
@@ -146,20 +223,35 @@ def plan_resume(
     for message in run_messages:
         if isinstance(message, ModelRequest):
             for part in message.parts:
-                if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_call_id:
+                if (
+                    isinstance(part, (ToolReturnPart, RetryPromptPart))
+                    and part.tool_call_id
+                ):
                     resolved_ids.add(part.tool_call_id)
 
     cutoff_calls: list[ToolCallPart] = []
     for message in run_messages:
         if isinstance(message, ModelResponse):
             for part in message.parts:
-                if isinstance(part, ToolCallPart) and part.tool_call_id not in resolved_ids:
+                if (
+                    isinstance(part, ToolCallPart)
+                    and part.tool_call_id not in resolved_ids
+                ):
                     cutoff_calls.append(part)
 
     if cutoff_calls:
         mcp_asks: list[PendingToolRequest] = []
         interrupted_parts: list[ToolReturnPart] = []
         for call in cutoff_calls:
+            if reconciled_tool_returns and call.tool_call_id in reconciled_tool_returns:
+                interrupted_parts.append(
+                    ToolReturnPart(
+                        tool_name=call.tool_name,
+                        tool_call_id=call.tool_call_id,
+                        content=reconciled_tool_returns[call.tool_call_id],
+                    )
+                )
+                continue
             meta = (tool_metadata or {}).get(call.tool_name)
             if is_mcp_tool(call.tool_name, meta) and not is_read_only_tool(
                 call.tool_name, meta
@@ -187,7 +279,11 @@ def plan_resume(
             mcp_ask_requests=tuple(mcp_asks),
         )
 
-    if not deferred_ids and run_messages and isinstance(run_messages[-1], ModelResponse):
+    if (
+        not deferred_ids
+        and run_messages
+        and isinstance(run_messages[-1], ModelResponse)
+    ):
         return ResumePlan(already_completed=True)
 
     return ResumePlan()

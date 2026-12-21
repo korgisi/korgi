@@ -24,6 +24,7 @@ from src.domain.artifact import (
     ArtifactEdit,
     ArtifactPatchError,
     ArtifactRepository,
+    ArtifactValidationError,
 )
 from src.domain.chat.repository import ChatRepository
 from src.jobs.incognito_purge import incognito_purge
@@ -149,12 +150,36 @@ class TestArtifactsRepositoryAndApiDb(SharedDbTestCase):
         )
 
     async def test_chat_delete_and_incognito_purge_cascade_cleanly(self) -> None:
+        # Creating an incognito artifact on a regular chat (or vice versa) is rejected.
+        with self.assertRaises(ArtifactValidationError) as mismatch_reg:
+            await ArtifactRepository.create(
+                user_id="u1",
+                chat_id="c2",
+                title="Leaked Incognito",
+                kind="markdown",
+                content="# Should not persist",
+                incognito=True,
+            )
+        self.assertEqual(mismatch_reg.exception.error, "incognito_mode_mismatch")
+
+        with self.assertRaises(ArtifactValidationError) as mismatch_incog:
+            await ArtifactRepository.create(
+                user_id="u1",
+                chat_id="c-incog",
+                title="Mismatched Regular",
+                kind="markdown",
+                content="# Should not persist",
+                incognito=False,
+            )
+        self.assertEqual(mismatch_incog.exception.error, "incognito_mode_mismatch")
+
         reg = await ArtifactRepository.create(
             user_id="u1",
             chat_id="c2",
             title="Doc",
             kind="markdown",
             content="# Hello",
+            incognito=False,
         )
         incog = await ArtifactRepository.create(
             user_id="u1",
@@ -162,6 +187,7 @@ class TestArtifactsRepositoryAndApiDb(SharedDbTestCase):
             title="Secret Notes",
             kind="markdown",
             content="# Secret",
+            incognito=True,
         )
 
         # Incognito artifacts never appear in list_for_user.
@@ -303,9 +329,7 @@ class TestArtifactsRepositoryAndApiDb(SharedDbTestCase):
             )
 
             # Specific version detail returns v1 content.
-            v1_res = await client.get(
-                f"/api/v1/artifacts/{a1.artifact_id}/versions/1"
-            )
+            v1_res = await client.get(f"/api/v1/artifacts/{a1.artifact_id}/versions/1")
             self.assertEqual(v1_res.status_code, 200)
             self.assertEqual(v1_res.json()["content"], "<h1>v1</h1>")
             self.assertEqual(v1_res.json()["botName"], "Builder")

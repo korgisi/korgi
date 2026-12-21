@@ -99,6 +99,20 @@ def user_parts_from_content(content: Mapping[str, Any] | None) -> list[dict[str,
     return parts
 
 
+def run_is_incognito_from_rows(rows: Sequence[Any]) -> bool:
+    """Whether a run's stored request row (`seq == 0`) recorded `isIncognito`."""
+    for row in rows:
+        if getattr(row, "seq", None) != 0:
+            continue
+        content = getattr(row, "content", None)
+        if not isinstance(content, Mapping):
+            continue
+        metadata = content.get("metadata")
+        if isinstance(metadata, Mapping) and bool(metadata.get("isIncognito")):
+            return True
+    return False
+
+
 def attribute_bot_response(message: ModelMessage, bot_name: str) -> ModelMessage:
     """Prefix the first non-empty text part of a peer bot's `ModelResponse`
     with `[Bot: <Name>]: ` so the current speaker distinguishes peer turns
