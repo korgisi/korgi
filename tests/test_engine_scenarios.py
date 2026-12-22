@@ -1048,10 +1048,27 @@ class TestEngineScenarios(SharedDbTestCase):
                 incognito=False,
             )
 
-            agent = _agent([artifact_create, artifact_read])
-            faults = PauseAt(MID_MODEL_STREAM)
+            def noop() -> str:
+                """No-op helper used to pause before tool return persistence."""
+                return "ok"
+
+            agent = _agent([noop, artifact_create, artifact_read])
+            faults = PauseAt(AFTER_TOOL_BEFORE_STORE)
             engine = self._engine(faults=faults)
-            first = ScriptedModel([ScriptedTurn(text="Starting...")])
+            first = ScriptedModel(
+                [
+                    ScriptedTurn(
+                        tool_calls=[
+                            ToolCallPart(
+                                tool_name="noop",
+                                args={},
+                                tool_call_id="tc-noop",
+                            )
+                        ]
+                    ),
+                    ScriptedTurn(text="Starting..."),
+                ]
+            )
             incog_job = RunJob(
                 id=run_id,
                 chat_id=CHAT_ID,
