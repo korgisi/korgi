@@ -13,6 +13,15 @@ from unittest.mock import AsyncMock, patch
 from pydantic import TypeAdapter, ValidationError
 
 from src.deps import RunDeps
+from src.domain.chat_run.models import (
+    RUN_ABORTED,
+    RUN_COMPLETED,
+    RUN_FAILED,
+    RUN_INTERRUPTED,
+    RUN_WAITING_INPUT,
+    TRIGGER_SCHEDULED,
+    TRIGGER_USER,
+)
 from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
 from src.tools.todo import (
     MAX_TODO_ITEMS,
@@ -23,6 +32,7 @@ from src.tools.todo import (
     todo_write,
 )
 from src.workflow.events import emit_todo_list
+from src.workflow.todo_lifecycle import settle_run_todos
 
 
 def _ctx(
@@ -312,6 +322,117 @@ class TestTodoEvent(unittest.IsolatedAsyncioTestCase):
                 "data": {"id": "todo:c9", "chatId": "c9", "todos": []},
             },
         )
+
+
+class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
+    async def test_scheduled_run_clears_todos_on_terminal_states_and_emits_empty(
+        self,
+    ) -> None:
+        for status in (RUN_COMPLETED, RUN_FAILED, RUN_ABORTED):
+            with self.subTest(status=status):
+                queue: asyncio.Queue[str | None] = asyncio.Queue()
+                clear_mock = AsyncMock(return_value=True)
+                reset_mock = AsyncMock()
+                with (
+                    patch.object(TodoRepository, "clear_for_chat", clear_mock),
+                    patch.object(
+                        TodoRepository, "reset_in_progress_for_chat", reset_mock
+                    ),
+                ):
+                    await settle_run_todos(
+                        chat_id="c1",
+                        run_id="r-sched",
+                        run_status=status,
+                        trigger=TRIGGER_SCHEDULED,
+                        tool_calls=[{"toolName": "todo_write"}],
+                        goal_active=False,
+                        incognito=False,
+                        event_queue=queue,
+                    )
+                clear_mock.assert_awaited_once_with("c1")
+                reset_mock.assert_not_awaited()
+                event = json.loads(await queue.get())
+                self.assertEqual(event["type"], "data-todo")
+                self.assertEqual(event["data"]["runId"], "r-sched")
+                self.assertEqual(event["data"]["todos"], [])
+
+    async def test_scheduled_run_without_todo_write_leaves_existing_todos_alone(
+        self,
+    ) -> None:
+        clear_mock = AsyncMock(return_value=True)
+        with patch.object(TodoRepository, "clear_for_chat", clear_mock):
+            await settle_run_todos(
+                chat_id="c1",
+                run_id="r-sched",
+                run_status=RUN_COMPLETED,
+                trigger=TRIGGER_SCHEDULED,
+                tool_calls=[{"toolName": "calculate"}],
+                goal_active=False,
+                incognito=False,
+                event_queue=None,
+            )
+        clear_mock.assert_not_awaited()
+
+    async def test_user_run_resets_in_progress_todos_and_emits_updated_list(
+        self,
+    ) -> None:
+        updated_rows = [
+            _row("t1", "Step 1", "pending", "high", 0),
+            _row("t2", "Step 2", "pending", "medium", 1),
+        ]
+        for status in (RUN_FAILED, RUN_ABORTED, RUN_COMPLETED):
+            with self.subTest(status=status):
+                queue: asyncio.Queue[str | None] = asyncio.Queue()
+                reset_mock = AsyncMock(return_value=updated_rows)
+                clear_mock = AsyncMock()
+                with (
+                    patch.object(
+                        TodoRepository, "reset_in_progress_for_chat", reset_mock
+                    ),
+                    patch.object(TodoRepository, "clear_for_chat", clear_mock),
+                ):
+                    await settle_run_todos(
+                        chat_id="c1",
+                        run_id="r-user",
+                        run_status=status,
+                        trigger=TRIGGER_USER,
+                        tool_calls=[{"toolName": "todo_write"}],
+                        goal_active=False,
+                        incognito=False,
+                        event_queue=queue,
+                    )
+                reset_mock.assert_awaited_once_with("c1")
+                clear_mock.assert_not_awaited()
+                event = json.loads(await queue.get())
+                self.assertEqual(event["type"], "data-todo")
+                self.assertEqual(
+                    [t["status"] for t in event["data"]["todos"]],
+                    ["pending", "pending"],
+                )
+
+    async def test_skips_non_terminal_goal_and_incognito_runs(self) -> None:
+        clear_mock = AsyncMock()
+        reset_mock = AsyncMock()
+        with (
+            patch.object(TodoRepository, "clear_for_chat", clear_mock),
+            patch.object(TodoRepository, "reset_in_progress_for_chat", reset_mock),
+        ):
+            for kwargs in (
+                {"run_status": RUN_WAITING_INPUT, "goal_active": False, "incognito": False},
+                {"run_status": RUN_INTERRUPTED, "goal_active": False, "incognito": False},
+                {"run_status": RUN_FAILED, "goal_active": True, "incognito": False},
+                {"run_status": RUN_FAILED, "goal_active": False, "incognito": True},
+            ):
+                await settle_run_todos(
+                    chat_id="c1",
+                    run_id="r1",
+                    trigger=TRIGGER_SCHEDULED,
+                    tool_calls=[{"toolName": "todo_write"}],
+                    event_queue=None,
+                    **kwargs,
+                )
+        clear_mock.assert_not_awaited()
+        reset_mock.assert_not_awaited()
 
 
 if __name__ == "__main__":

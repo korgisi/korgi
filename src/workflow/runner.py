@@ -113,6 +113,7 @@ from src.workflow.run_record import (
 )
 from src.workflow.state import SteeringMessage, WorkflowDeps
 from src.workflow.step_decision import PendingToolRequest
+from src.workflow.todo_lifecycle import settle_run_todos
 
 logger = logging.getLogger(__name__)
 
@@ -861,6 +862,16 @@ async def workflow_sse_source(
                     record, stored_requests = persisted_result
                     if stored_requests:
                         await emit_pending_requests(stored_requests)
+                    await settle_run_todos(
+                        chat_id=thread_id,
+                        run_id=run_id,
+                        run_status=record.status,
+                        trigger=trigger,
+                        tool_calls=tool_calls.values(),
+                        goal_active=goal_row is not None,
+                        incognito=incognito,
+                        event_queue=queue,
+                    )
                     await send_run_status(record.status, record.stop_reason)
                     if goal_row is not None:
                         updated_goal, _ = await settle_goal_segment(
@@ -931,6 +942,16 @@ async def workflow_sse_source(
                             goal_row.id,
                             run_id,
                         )
+                await settle_run_todos(
+                    chat_id=thread_id,
+                    run_id=run_id,
+                    run_status=RUN_FAILED,
+                    trigger=trigger,
+                    tool_calls=tool_calls.values(),
+                    goal_active=goal_row is not None,
+                    incognito=incognito,
+                    event_queue=queue,
+                )
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 await queue.put(
                     json.dumps({"type": "error", "errorText": RUN_PERSIST_FAILED_TEXT})
@@ -969,6 +990,20 @@ async def workflow_sse_source(
                         await emit_goal_status(
                             queue, goal=serialize_goal(updated_goal), run_id=run_id
                         )
+                await settle_run_todos(
+                    chat_id=thread_id,
+                    run_id=run_id,
+                    run_status=(
+                        failed_result[0].status
+                        if failed_result is not None
+                        else RUN_FAILED
+                    ),
+                    trigger=trigger,
+                    tool_calls=tool_calls.values(),
+                    goal_active=goal_row is not None,
+                    incognito=incognito,
+                    event_queue=queue,
+                )
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 # Stream a friendly explanation as `text-*` deltas. The
                 # failed run is stored without it.
@@ -1021,6 +1056,17 @@ async def workflow_sse_source(
                     # No client is left to tell; the run is already marked
                     # failed and the error logged by `persist_run`.
                     cancelled_result = None
+                if cancelled_result is not None:
+                    await settle_run_todos(
+                        chat_id=thread_id,
+                        run_id=run_id,
+                        run_status=cancelled_result[0].status,
+                        trigger=trigger,
+                        tool_calls=tool_calls.values(),
+                        goal_active=goal_row is not None,
+                        incognito=incognito,
+                        event_queue=None,
+                    )
                 if goal_row is not None and cancelled_result is not None:
                     cancelled_record, _ = cancelled_result
                     try:
@@ -1046,4 +1092,14 @@ async def workflow_sse_source(
             # watcher failed); never leave it `running`.
             await mark_run_failed(
                 run_id, "run ended before it was stored", user_message
+            )
+            await settle_run_todos(
+                chat_id=thread_id,
+                run_id=run_id,
+                run_status=RUN_FAILED,
+                trigger=trigger,
+                tool_calls=tool_calls.values(),
+                goal_active=goal_id is not None,
+                incognito=incognito,
+                event_queue=None,
             )

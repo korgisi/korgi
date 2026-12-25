@@ -31,10 +31,12 @@ from src.core.settings import Settings
 from src.db.models import Chat, Todo
 from src.deps import RunDeps
 from src.domain.chat.repository import ChatRepository
+from src.domain.chat_run.models import TRIGGER_SCHEDULED
 from src.domain.todo import TodoItemRecord, TodoRepository
 from src.runs.engine import RunEngine
 from src.tools.calculator import calculate
 from src.tools.todo import todo_read, todo_write
+from src.workflow.runner import workflow_sse_source
 
 
 def _parse_sse(text: str) -> list[dict | str]:
@@ -153,6 +155,32 @@ class TestTodoRepositoryDb(SharedDbTestCase):
                 await session.scalars(select(Todo).where(Todo.chat_id == "c1"))
             )
         self.assertEqual(remaining, [])
+
+    async def test_clear_and_reset_in_progress_for_chat(self) -> None:
+        await TodoRepository.replace_for_chat(
+            "c1",
+            [
+                TodoItemRecord(content="Active step", status="in_progress", priority="high"),
+                TodoItemRecord(content="Pending step", status="pending", priority="medium"),
+                TodoItemRecord(content="Done step", status="completed", priority="low"),
+            ],
+        )
+
+        updated = await TodoRepository.reset_in_progress_for_chat("c1")
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(
+            [row.status for row in updated],
+            ["pending", "pending", "completed"],
+        )
+
+        # Second call is a no-op when no items are in_progress.
+        self.assertIsNone(await TodoRepository.reset_in_progress_for_chat("c1"))
+
+        # Clearing removes all rows for the chat and returns False when already empty.
+        self.assertTrue(await TodoRepository.clear_for_chat("c1"))
+        self.assertEqual(await TodoRepository.list_for_chat("c1"), [])
+        self.assertFalse(await TodoRepository.clear_for_chat("c1"))
 
 
 class TestTodoEndToEndDb(SharedDbTestCase):
@@ -410,6 +438,176 @@ class TestTodoEndToEndDb(SharedDbTestCase):
             ["Calculate 14 * 9", "Add 74 to product", "Verify final total"],
         )
         self.assertTrue(all(t["status"] == "completed" for t in todos_after))
+
+    async def test_failed_user_turn_demotes_in_progress_todos(self) -> None:
+        model = _ScriptedModel(
+            [
+                _ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="todo_write",
+                            args={
+                                "todos": [
+                                    {
+                                        "content": "Fetch roles",
+                                        "status": "in_progress",
+                                        "priority": "high",
+                                    },
+                                    {
+                                        "content": "Send digest",
+                                        "status": "pending",
+                                        "priority": "high",
+                                    },
+                                ]
+                            },
+                            tool_call_id="tc-fail-todo-1",
+                        )
+                    ]
+                ),
+                _ScriptedTurn(error=RuntimeError("upstream model error")),
+            ]
+        )
+        agent = _todo_agent(model)
+
+        with (
+            agent.override(model=model),
+            patch("src.workflow.chat.chat_agent", return_value=agent),
+            patch("src.runs.admission.defer_chat_title", AsyncMock()),
+            patch("src.workflow.runner.stream_error_explanation", AsyncMock()),
+        ):
+            resp = await self.client.post(
+                "/api/v1/chats/chat-todo-fail/messages",
+                json=_msg_body("run-fail-1", "Run multi-step search."),
+            )
+            self.assertEqual(resp.status_code, 200)
+            frames = _parse_sse(resp.text)
+
+        await self._wait_settled()
+
+        todo_frames = [
+            frame
+            for frame in frames
+            if isinstance(frame, dict) and frame.get("type") == "data-todo"
+        ]
+        self.assertEqual(len(todo_frames), 2)
+        self.assertEqual(
+            [t["status"] for t in todo_frames[-1]["data"]["todos"]],
+            ["pending", "pending"],
+        )
+
+        reopen = await self.client.get("/api/v1/chats/chat-todo-fail")
+        self.assertEqual(reopen.status_code, 200)
+        self.assertEqual(
+            [t["status"] for t in reopen.json()["todos"]],
+            ["pending", "pending"],
+        )
+
+    async def test_scheduled_routine_clears_todos_on_failure_and_completion(
+        self,
+    ) -> None:
+        # 1. Failed routine run writes in-progress todos then errors mid-run.
+        failing_model = _ScriptedModel(
+            [
+                _ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="todo_write",
+                            args={
+                                "todos": [
+                                    {
+                                        "content": "Find UK-remote roles",
+                                        "status": "in_progress",
+                                        "priority": "high",
+                                    },
+                                    {
+                                        "content": "Send digest",
+                                        "status": "pending",
+                                        "priority": "high",
+                                    },
+                                ]
+                            },
+                            tool_call_id="tc-routine-fail-1",
+                        )
+                    ]
+                ),
+                _ScriptedTurn(error=RuntimeError("routine provider crash")),
+            ]
+        )
+        failing_agent = _todo_agent(failing_model)
+
+        with (
+            failing_agent.override(model=failing_model),
+            patch("src.workflow.chat.chat_agent", return_value=failing_agent),
+            patch("src.workflow.runner.stream_error_explanation", AsyncMock()),
+        ):
+            frames = [
+                json.loads(chunk) if chunk != "[DONE]" else chunk
+                async for chunk in workflow_sse_source(
+                    thread_id="c1",
+                    user_id="u1",
+                    prompt="Daily job digest",
+                    stream_id="routine-fail-1",
+                    trigger=TRIGGER_SCHEDULED,
+                )
+            ]
+
+        todo_frames = [
+            f for f in frames if isinstance(f, dict) and f.get("type") == "data-todo"
+        ]
+        self.assertEqual(len(todo_frames), 2)
+        self.assertEqual(todo_frames[-1]["data"]["todos"], [])
+        self.assertEqual(await TodoRepository.list_for_chat("c1"), [])
+
+        reopen_after_fail = await self.client.get("/api/v1/chats/c1")
+        self.assertEqual(reopen_after_fail.status_code, 200)
+        self.assertEqual(reopen_after_fail.json()["todos"], [])
+
+        # 2. Completed routine run also clears its todos so they never leak to the next turn.
+        completing_model = _ScriptedModel(
+            [
+                _ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="todo_write",
+                            args={
+                                "todos": [
+                                    {
+                                        "content": "Check feeds",
+                                        "status": "completed",
+                                        "priority": "medium",
+                                    }
+                                ]
+                            },
+                            tool_call_id="tc-routine-ok-1",
+                        )
+                    ]
+                ),
+                _ScriptedTurn(text="Digest complete."),
+            ]
+        )
+        completing_agent = _todo_agent(completing_model)
+
+        with (
+            completing_agent.override(model=completing_model),
+            patch("src.workflow.chat.chat_agent", return_value=completing_agent),
+        ):
+            ok_frames = [
+                json.loads(chunk) if chunk != "[DONE]" else chunk
+                async for chunk in workflow_sse_source(
+                    thread_id="c1",
+                    user_id="u1",
+                    prompt="Daily job digest",
+                    stream_id="routine-ok-1",
+                    trigger=TRIGGER_SCHEDULED,
+                )
+            ]
+
+        ok_todo_frames = [
+            f for f in ok_frames if isinstance(f, dict) and f.get("type") == "data-todo"
+        ]
+        self.assertEqual(len(ok_todo_frames), 2)
+        self.assertEqual(ok_todo_frames[-1]["data"]["todos"], [])
+        self.assertEqual(await TodoRepository.list_for_chat("c1"), [])
 
     async def test_openapi_documents_todos_on_chat_detail(self) -> None:
         resp = await self.client.get("/api/v1/openapi.json")

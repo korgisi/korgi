@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from src.db.engine import session_scope
 from src.db.models import Chat, Todo
-from src.domain.todo.models import TodoItemRecord
+from src.domain.todo.models import (
+    TODO_STATUS_IN_PROGRESS,
+    TODO_STATUS_PENDING,
+    TodoItemRecord,
+)
 from src.domain.todo.utils import assign_todo_ids
 
 
@@ -99,3 +103,37 @@ class TodoRepository:
             for row in result_rows:
                 await session.refresh(row)
             return result_rows
+
+    @staticmethod
+    async def clear_for_chat(chat_id: str) -> bool:
+        """Delete every todo row for `chat_id`. Returns True if any were removed."""
+        async with session_scope() as session:
+            result = await session.execute(
+                delete(Todo).where(Todo.chat_id == chat_id)
+            )
+            return bool(result.rowcount)
+
+    @staticmethod
+    async def reset_in_progress_for_chat(chat_id: str) -> list[Todo] | None:
+        """Demote any `in_progress` todo items for `chat_id` back to `pending`.
+
+        Returns the full ordered todo list when at least one row changed, or
+        `None` when no item was `in_progress`.
+        """
+        async with session_scope() as session:
+            result = await session.execute(
+                update(Todo)
+                .where(
+                    Todo.chat_id == chat_id,
+                    Todo.status == TODO_STATUS_IN_PROGRESS,
+                )
+                .values(status=TODO_STATUS_PENDING)
+            )
+            if not result.rowcount:
+                return None
+            rows = await session.scalars(
+                select(Todo)
+                .where(Todo.chat_id == chat_id)
+                .order_by(Todo.position, Todo.created_at, Todo.id)
+            )
+            return list(rows)
