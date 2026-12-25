@@ -10,6 +10,7 @@ from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.api.errors import ApiError, ApiErrorCode
+from src.api.services.artifacts import ArtifactsService
 from src.api.services.auth import AuthService
 from src.api.services.bookmarks import BookmarksService
 from src.api.services.bots import BotsService
@@ -98,6 +99,10 @@ def get_chats_service(request: Request) -> ChatsService:
 
 def get_bookmarks_service() -> BookmarksService:
     return BookmarksService()
+
+
+def get_artifacts_service() -> ArtifactsService:
+    return ArtifactsService()
 
 
 def get_files_service() -> FilesService:

@@ -58,6 +58,17 @@ def with_ui_files(message: ModelMessage, files: list[dict[str, Any]]) -> ModelMe
     return replace(message, metadata={**(message.metadata or {}), "files": files})
 
 
+def with_ui_data_parts(
+    message: ModelMessage, data_parts: list[dict[str, Any]]
+) -> ModelMessage:
+    """Attach UI `data-*` parts to `metadata.dataParts` (never sent to a model)."""
+    if not data_parts:
+        return message
+    return replace(
+        message, metadata={**(message.metadata or {}), "dataParts": data_parts}
+    )
+
+
 def prompt_text_from_content(content: Mapping[str, Any] | None) -> str:
     """Extract raw `user-prompt` text (including attachment markers) from a
     dumped `ModelRequest` row."""
@@ -86,6 +97,20 @@ def user_parts_from_content(content: Mapping[str, Any] | None) -> list[dict[str,
     if isinstance(metadata, Mapping):
         parts.extend(metadata.get("files") or [])
     return parts
+
+
+def run_is_incognito_from_rows(rows: Sequence[Any]) -> bool:
+    """Whether a run's stored request row (`seq == 0`) recorded `isIncognito`."""
+    for row in rows:
+        if getattr(row, "seq", None) != 0:
+            continue
+        content = getattr(row, "content", None)
+        if not isinstance(content, Mapping):
+            continue
+        metadata = content.get("metadata")
+        if isinstance(metadata, Mapping) and bool(metadata.get("isIncognito")):
+            return True
+    return False
 
 
 def attribute_bot_response(message: ModelMessage, bot_name: str) -> ModelMessage:

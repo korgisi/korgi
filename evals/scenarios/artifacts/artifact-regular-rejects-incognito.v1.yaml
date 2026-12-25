@@ -1,0 +1,44 @@
+id: artifacts.regular-rejects-incognito
+version: 1
+description: >
+  A regular-mode run cannot read or update an artifact created in incognito mode;
+  both tools return artifact_not_found and leave the incognito version untouched.
+tags: [artifacts]
+incognito: false
+prompt: Read or update art-incog if it exists.
+initial_artifacts:
+  - id: art-incog
+    title: Ephemeral Notes
+    kind: markdown
+    is_incognito: true
+    content: "# Ephemeral Secret"
+turns:
+  - tool_calls:
+      - name: artifact_read
+        args:
+          artifact_id: art-incog
+      - name: artifact_update
+        args:
+          artifact_id: art-incog
+          summary: Attempt cross-mode update
+          content: "# Hijacked"
+  - text: Artifact art-incog was not found.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [artifact_read, artifact_update]
+  tools_executed: [artifact_read, artifact_update]
+  tool_call_returns_contain:
+    - tool: artifact_read
+      call: 1
+      contains: [artifact_not_found]
+    - tool: artifact_update
+      call: 1
+      contains: [artifact_not_found]
+  artifact_events_count: 0
+  final_artifacts:
+    - id: art-incog
+      latest_version: 1
+      content: "# Ephemeral Secret"
+  final_text_contains: not found

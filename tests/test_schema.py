@@ -49,6 +49,8 @@ EXPECTED_TABLES = {
     "routine",
     "mcp_server",
     "mcp_tool_config",
+    "artifact",
+    "artifact_version",
 }
 
 

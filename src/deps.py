@@ -80,3 +80,7 @@ class RunDeps:
     """Callback invoked by `goal_complete` once todo and verifier gates pass."""
     client_capabilities: tuple[str, ...] = ()
     """Normalized `X-Korgi-Capabilities` tokens advertised by the caller."""
+    data_parts_collector: list[dict[str, Any]] = field(default_factory=list)
+    """Custom UI `data-*` parts (e.g. `data-artifact`) produced during the turn,
+    persisted into the assistant message's `metadata.dataParts` so reloaded chats
+    and bookmarks keep inline cards tied to the exact version created in that turn."""

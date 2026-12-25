@@ -42,7 +42,11 @@ from src.domain.chat_run.models import (
 )
 from src.domain.message.models import QueuedMessageRecord, QueueMode
 from src.domain.run_request.models import RunRequestRecord
-from src.workflow.history import dump_model_message, with_ui_files
+from src.workflow.history import (
+    dump_model_message,
+    with_ui_data_parts,
+    with_ui_files,
+)
 from src.workflow.payloads import extract_generated_files
 
 SCHEDULE_TOOL_NAME = "schedule_follow_up"
@@ -111,7 +115,11 @@ def user_file_keys(parts: list[dict] | None) -> tuple[str, ...]:
         if not isinstance(part, dict) or part.get("type") != "file":
             continue
         key = part.get("s3Key") or part.get("url")
-        if isinstance(key, str) and key and not key.startswith(("http", "blob:", "data:")):
+        if (
+            isinstance(key, str)
+            and key
+            and not key.startswith(("http", "blob:", "data:"))
+        ):
             keys.append(key)
     return tuple(dict.fromkeys(keys))
 
@@ -122,18 +130,27 @@ def build_user_message(
     prompt: str,
     parts: list[dict] | None,
     role: str = "user",
+    is_incognito: bool = False,
 ) -> MessageRecord:
     """
     The run's request row (seq 0): the prompt as a `ModelRequest`, the UI file
-    parts in `metadata.files`. A `data` row (scheduled trigger card) keeps
-    its UI parts in `metadata.dataParts` and is never replayed to a model.
+    parts in `metadata.files`, and `metadata.isIncognito` when the run started
+    in incognito mode so resumed continuations preserve effective run mode. A
+    `data` row (scheduled trigger card) keeps its UI parts in
+    `metadata.dataParts` and is never replayed to a model.
     """
     ui_parts = [part for part in parts or [] if isinstance(part, dict)]
+    meta_dict: dict[str, Any] = {}
     if role == "data":
-        metadata = {"dataParts": ui_parts} if ui_parts else None
+        if ui_parts:
+            meta_dict["dataParts"] = ui_parts
     else:
         files = [part for part in ui_parts if part.get("type") == "file"]
-        metadata = {"files": files} if files else None
+        if files:
+            meta_dict["files"] = files
+    if is_incognito:
+        meta_dict["isIncognito"] = True
+    metadata = meta_dict or None
     request = ModelRequest(parts=[UserPromptPart(content=prompt)], metadata=metadata)
     return MessageRecord(
         id=message_id,
@@ -290,6 +307,7 @@ def build_run_record(
     compacted_count: int = 0,
     step_identities: Mapping[int, tuple[str, str]] | None = None,
     pending_requests: Sequence[RunRequestRecord] = (),
+    data_parts: Sequence[dict[str, Any]] = (),
 ) -> RunRecord:
     """`completed_steps` are the messages after the prompt that were already
     stored at step boundaries; `step_text_offset` is how much of `final_text`
@@ -319,16 +337,20 @@ def build_run_record(
         files = [
             {"type": "file", **file} for file in extract_generated_files(tool_calls)
         ]
+        ui_data_parts = [part for part in data_parts if isinstance(part, dict)]
         last_response = max(
             (i for i, m in enumerate(replies) if isinstance(m, ModelResponse)),
             default=None,
         )
+        decorated_replies: list[Any] = []
+        for i, message in enumerate(replies):
+            if i == last_response:
+                message = with_ui_files(message, files)
+                message = with_ui_data_parts(message, ui_data_parts)
+            decorated_replies.append(message)
         assistant_messages = build_step_records(
             assistant_message_id=assistant_message_id,
-            messages=[
-                with_ui_files(message, files) if i == last_response else message
-                for i, message in enumerate(replies)
-            ],
+            messages=decorated_replies,
             compacted_count=compacted_count,
             step_identities=step_identities,
         )

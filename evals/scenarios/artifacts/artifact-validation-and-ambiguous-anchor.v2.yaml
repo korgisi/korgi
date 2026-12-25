@@ -1,0 +1,65 @@
+id: artifacts.validation-and-ambiguous-anchor
+version: 2
+description: >
+  Invalid SVG content is rejected with a structured error and repaired on retry;
+  an ambiguous patch anchor is rejected and repaired with surrounding context.
+tags: [artifacts]
+prompt: Create an SVG badge and then change the second circle to green.
+turns:
+  - tool_calls:
+      - name: artifact_create
+        args:
+          title: Status Dots
+          kind: svg
+          content: "not an svg"
+  - tool_calls:
+      - name: artifact_create
+        args:
+          title: Status Dots
+          kind: svg
+          summary: Two red dots
+          content: |
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+              <g id="first"><circle cx="10" cy="10" r="6" fill="red" /></g>
+              <g id="second"><circle cx="30" cy="10" r="6" fill="red" /></g>
+            </svg>
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Turn second dot green
+          edits:
+            - old_string: 'fill="red"'
+              new_string: 'fill="green"'
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Turn second dot green
+          edits:
+            - old_string: '<g id="second"><circle cx="30" cy="10" r="6" fill="red" /></g>'
+              new_string: '<g id="second"><circle cx="30" cy="10" r="6" fill="green" /></g>'
+  - text: Created the SVG and updated the second dot to green in v2.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 5
+  tool_calls: [artifact_create, artifact_create, artifact_update, artifact_update]
+  tool_call_returns_contain:
+    - tool: artifact_create
+      call: 1
+      contains: [invalid_svg]
+    - tool: artifact_update
+      call: 1
+      contains: [patch_anchor_ambiguous]
+  artifact_events_count: 2
+  final_artifacts:
+    - id: art-1
+      kind: svg
+      latest_version: 2
+      content: |
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">
+          <g id="first"><circle cx="10" cy="10" r="6" fill="red" /></g>
+          <g id="second"><circle cx="30" cy="10" r="6" fill="green" /></g>
+        </svg>
+  final_text_contains: green

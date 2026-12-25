@@ -2,6 +2,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints
 
+from src.api.schemas.artifacts import ArtifactSummary
 from src.api.schemas.base import ApiModel
 from src.api.schemas.goals import GoalDetail, GoalStatus
 from src.api.schemas.runs import PendingRunRequest
@@ -94,6 +95,7 @@ class ChatDetail(ChatSummary):
     pending_requests: list[PendingRunRequest] = Field(default_factory=list)
     answered_requests: list[PendingRunRequest] = Field(default_factory=list)
     todos: list[TodoItem] = Field(default_factory=list)
+    artifacts: list[ArtifactSummary] = Field(default_factory=list)
     active_goal: GoalDetail | None = Field(
         default=None,
         description="The chat's active, waiting, or paused goal, if any.",

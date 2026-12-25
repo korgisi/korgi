@@ -92,6 +92,7 @@ from src.workflow.goal_progress import serialize_goal
 from src.workflow.history import (
     prompt_text_from_content,
     rows_to_model_messages,
+    run_is_incognito_from_rows,
     user_parts_from_content,
 )
 from src.workflow.push_notifications import push_input_needed, push_reply_ready
@@ -361,9 +362,12 @@ class RunEngine:
         try:
             await self._faults.checkpoint(AFTER_RESUME_COMMIT, run_id)
             deferred_results: DeferredToolResults | None = None
+            run_rows = await MessageRepository.list_run_rows(run_id)
+            effective_incognito = bool(chat.is_incognito) or run_is_incognito_from_rows(
+                run_rows
+            )
             answered = await RunRequestRepository.list_answered(run_id)
             if answered:
-                run_rows = await MessageRepository.list_run_rows(run_id)
                 resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
                 deferred_results = build_deferred_tool_results(answered, resolved)
         except BaseException:
@@ -378,6 +382,7 @@ class RunEngine:
                 run,
                 chat_run,
                 chat,
+                incognito=effective_incognito,
                 timezone=timezone,
                 limits=limits,
                 deferred_tool_results=deferred_results,
@@ -497,6 +502,9 @@ class RunEngine:
                 break
 
             run_rows = await MessageRepository.list_run_rows(run_id)
+            effective_incognito = bool(chat.is_incognito) or run_is_incognito_from_rows(
+                run_rows
+            )
             resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
             deferred_results = build_deferred_tool_results(answered, resolved)
         except BaseException:
@@ -512,6 +520,7 @@ class RunEngine:
                 run,
                 chat_run,
                 chat,
+                incognito=effective_incognito,
                 timezone=timezone,
                 limits=limits,
                 deferred_tool_results=deferred_results,
@@ -827,6 +836,7 @@ class RunEngine:
             message_id=job.id,
             prompt=prompt,
             parts=user_parts,
+            is_incognito=bool(chat.is_incognito) or bool(job.is_incognito),
         )
         try:
             (
@@ -921,6 +931,11 @@ class RunEngine:
 
         try:
             run_rows = await MessageRepository.list_run_rows(waiting.id)
+            effective_incognito = (
+                bool(chat.is_incognito)
+                or bool(job.is_incognito)
+                or run_is_incognito_from_rows(run_rows)
+            )
             resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
             all_answered = await RunRequestRepository.list_answered(waiting.id)
             deferred_results = build_deferred_tool_results(all_answered, resolved)
@@ -936,6 +951,7 @@ class RunEngine:
                 run,
                 waiting,
                 chat,
+                incognito=effective_incognito,
                 timezone=job.timezone,
                 limits=job.limits,
                 deferred_tool_results=deferred_results,
@@ -1207,19 +1223,24 @@ class RunEngine:
         chat_run: ChatRun,
         chat: Chat,
         *,
+        incognito: bool | None = None,
         timezone: str | None,
         limits: RunLimits | None,
         initial_events: Sequence[str] = (),
         deferred_tool_results: DeferredToolResults | None = None,
         client_capabilities: Sequence[str] = (),
     ) -> None:
-        outcome = RunOutcome("failed", incognito=bool(chat.is_incognito))
+        effective_incognito = (
+            bool(chat.is_incognito) if incognito is None else bool(incognito)
+        )
+        outcome = RunOutcome("failed", incognito=effective_incognito)
         try:
             with run_span(run.id, run.kind):
                 outcome = await self._drive_resumed(
                     run,
                     chat_run,
                     chat,
+                    incognito=effective_incognito,
                     timezone=timezone,
                     limits=limits,
                     initial_events=initial_events,
@@ -1242,7 +1263,7 @@ class RunEngine:
                     messages=[],
                     kind=run.kind,
                     goal_id=run.goal_id,
-                    is_incognito=bool(chat.is_incognito),
+                    is_incognito=effective_incognito,
                 ),
                 outcome,
             )
@@ -1253,12 +1274,16 @@ class RunEngine:
         chat_run: ChatRun,
         chat: Chat,
         *,
+        incognito: bool | None = None,
         timezone: str | None,
         limits: RunLimits | None,
         initial_events: Sequence[str] = (),
         deferred_tool_results: DeferredToolResults | None = None,
         client_capabilities: Sequence[str] = (),
     ) -> RunOutcome:
+        effective_incognito = (
+            bool(chat.is_incognito) if incognito is None else bool(incognito)
+        )
         publish_run_status(run.user_id, run.chat_id, run.id, "running")
         goal_id = getattr(chat_run, "goal_id", None)
         if goal_id is not None:
@@ -1306,7 +1331,7 @@ class RunEngine:
             user_message_parts=None,
             user_message_role="user",
             assistant_message_id=None,
-            incognito=bool(chat.is_incognito),
+            incognito=effective_incognito,
             timezone=timezone,
             chat_model=model,
             trigger=chat_run.trigger,
@@ -1318,7 +1343,7 @@ class RunEngine:
             if not run.ready.is_set():
                 run.ready.set()
             run.broadcaster.publish(chunk)
-        return RunOutcome("completed", incognito=bool(chat.is_incognito))
+        return RunOutcome("completed", incognito=effective_incognito)
 
     async def _cancel_pending_bot_handoffs(
         self, run: ActiveRun, user_id: str, *, publish_chunks: bool

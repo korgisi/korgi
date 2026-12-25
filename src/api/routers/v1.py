@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 
 from src.api.dependencies import require_supported_app_version
 from src.api.routers import (
+    artifacts,
     auth,
     bookmarks,
     bots,
@@ -46,6 +47,7 @@ router.include_router(chats.router)
 router.include_router(goals.router)
 router.include_router(runs.router)
 router.include_router(bookmarks.router)
+router.include_router(artifacts.router)
 router.include_router(files.router)
 router.include_router(notifications.router)
 router.include_router(devices.router)

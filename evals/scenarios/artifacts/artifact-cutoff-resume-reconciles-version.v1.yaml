@@ -1,0 +1,51 @@
+id: artifacts.cutoff-resume-reconciles-version
+version: 1
+description: >
+  When the worker stops after artifact_create commits v1 and before the tool
+  return is checkpointed, resume reconciles the committed version by its
+  idempotency key, restores the turn's data-artifact card, and lets the model
+  continue without reporting the call as interrupted or duplicating v1.
+tags: [critical, artifacts, recovery]
+prompt: Create a release page and update its heading.
+fail_at_checkpoint: after_tool_before_store
+resume: true
+turns:
+  - tool_calls:
+      - name: artifact_create
+        args:
+          title: Release Page
+          kind: html
+          summary: Initial page
+          content: "<h1>Release v1</h1>"
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-1
+          summary: Polish heading
+          edits:
+            - old_string: "<h1>Release v1</h1>"
+              new_string: "<h1>Release Ready</h1>"
+  - text: Resumed cleanly and updated Release Page to v2.
+expect:
+  interrupted_error_contains: after_tool_before_store
+  persisted_kinds: [request, response]
+  resumed: true
+  interrupted_tool_returns: []
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [artifact_create, artifact_update]
+  tools_executed: [artifact_create, artifact_update]
+  tool_call_returns_contain:
+    - tool: artifact_create
+      call: 1
+      contains: [art-1]
+    - tool: artifact_update
+      call: 1
+      contains: ['"version":2']
+  data_parts_count: 1
+  final_artifacts:
+    - id: art-1
+      latest_version: 2
+      content: "<h1>Release Ready</h1>"
+  final_text_contains: v2
