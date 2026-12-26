@@ -26,7 +26,7 @@ from test_step_loop import _ScriptedModel, _ScriptedTurn
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
 from src.core.settings import Settings
-from src.db.models import Chat
+from src.db.models import Chat, ChatRun
 from src.deps import RunDeps
 from src.domain.chat_run.models import RUN_ABORTED, RUN_WAITING_INPUT, TRIGGER_SCHEDULED
 from src.domain.chat_run.repository import ChatRunRepository
@@ -404,6 +404,15 @@ class TestTodoSettlementEndToEndDb(SharedDbTestCase):
 
         # If a newer run already replaced the chat's todos, aborting an older
         # waiting run leaves the newer todos untouched.
+        async with self.Session() as session, session.begin():
+            session.add(
+                ChatRun(
+                    id="newer-run",
+                    chat_id="c2",
+                    user_id="u1",
+                    status="completed",
+                )
+            )
         await TodoRepository.replace_for_chat(
             "c2",
             [TodoItemRecord(content="Newer active item", status="in_progress")],
