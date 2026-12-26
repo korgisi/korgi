@@ -144,6 +144,7 @@ from src.workflow.subagents import (
     ChildRunReport,
     run_subagent,
 )
+from src.workflow.todo_lifecycle import settle_run_todos
 from src.workflow.tool_errors import ToolErrorRepair
 
 SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
@@ -716,6 +717,7 @@ class _ScenarioTodoStore:
                 SimpleNamespace(
                     id=str(item.get("id") or uuid.uuid4()),
                     chat_id=chat_id,
+                    run_id=item.get("run_id"),
                     content=str(item["content"]),
                     status=str(item.get("status", "pending")),
                     priority=str(item.get("priority", "medium")),
@@ -735,7 +737,11 @@ class _ScenarioTodoStore:
         return list(self._by_chat.get(chat_id, ()))
 
     async def replace_for_chat(
-        self, chat_id: str, items: Sequence[TodoItemRecord]
+        self,
+        chat_id: str,
+        items: Sequence[TodoItemRecord],
+        *,
+        run_id: str | None = None,
     ) -> list[Any]:
         self._check_fault("write")
         existing = self._by_chat.get(chat_id, [])
@@ -744,6 +750,7 @@ class _ScenarioTodoStore:
             SimpleNamespace(
                 id=row_id,
                 chat_id=chat_id,
+                run_id=run_id,
                 content=item.content,
                 status=item.status,
                 priority=item.priority,
@@ -753,6 +760,37 @@ class _ScenarioTodoStore:
         ]
         self._by_chat[chat_id] = rows
         return list(rows)
+
+    async def clear_for_chat(
+        self, chat_id: str, *, run_id: str | None = None
+    ) -> bool:
+        existing = self._by_chat.get(chat_id, [])
+        if run_id is None:
+            if not existing:
+                return False
+            self._by_chat[chat_id] = []
+            return True
+        kept = [row for row in existing if getattr(row, "run_id", None) != run_id]
+        if len(kept) == len(existing):
+            return False
+        self._by_chat[chat_id] = kept
+        return True
+
+    async def reset_in_progress_for_chat(
+        self, chat_id: str, *, run_id: str | None = None
+    ) -> list[Any] | None:
+        existing = self._by_chat.get(chat_id, [])
+        changed = False
+        for row in existing:
+            if row.status != "in_progress":
+                continue
+            if run_id is not None and getattr(row, "run_id", None) != run_id:
+                continue
+            row.status = "pending"
+            changed = True
+        if not changed:
+            return None
+        return list(existing)
 
     def snapshot(self, chat_id: str) -> list[dict[str, Any]]:
         return [
@@ -1408,6 +1446,16 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 TodoRepository, "replace_for_chat", todo_store.replace_for_chat
             )
         )
+        stack.enter_context(
+            patch.object(TodoRepository, "clear_for_chat", todo_store.clear_for_chat)
+        )
+        stack.enter_context(
+            patch.object(
+                TodoRepository,
+                "reset_in_progress_for_chat",
+                todo_store.reset_in_progress_for_chat,
+            )
+        )
         if scenario.memory_limit is not None:
             stack.enter_context(
                 patch("src.tools.memory.MAX_MEMORIES_PER_USER", scenario.memory_limit)
@@ -1711,6 +1759,30 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 result, error = await _run_pass(
                     agent, model_for(resumed_turns), deps, lambda: snapshot["stored"]
                 )
+
+        settled_status = (
+            "failed"
+            if error is not None
+            else (result.status if result is not None else "failed")
+        )
+        settled_trigger = (
+            TRIGGER_SCHEDULED if scenario.scheduled_trigger is not None else TRIGGER_USER
+        )
+        settled_tool_calls = (
+            list(current["deps"].tool_calls_collector.values())
+            if "deps" in current
+            else []
+        )
+        await settle_run_todos(
+            chat_id="scenario-thread",
+            run_id=run.run_id,
+            run_status=settled_status,
+            trigger=settled_trigger,
+            tool_calls=settled_tool_calls,
+            goal_active=scenario.goal_objective is not None,
+            incognito=scenario.incognito,
+            event_queue=queue,
+        )
 
     run.memories = [
         row.content for row in memory_store.rows if row.bot_id == scenario.bot_id
