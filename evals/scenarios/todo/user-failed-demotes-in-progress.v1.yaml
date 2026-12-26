@@ -1,0 +1,29 @@
+id: todo.user-failed-demotes-in-progress
+version: 1
+description: A user turn that writes an in_progress todo and fails mid-run demotes the in_progress item back to pending so no task stays stuck active.
+tags: [critical, todo]
+prompt: Research podcasts and build an outreach list.
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Find active AI podcasts
+              status: in_progress
+              priority: high
+            - content: Verify pitch routes
+              status: pending
+              priority: medium
+  - fault: "upstream model error"
+expect:
+  error_contains: "upstream model error"
+  model_calls: 2
+  tools_executed: [todo_write]
+  todo_events_count: 2
+  final_todos:
+    - content: Find active AI podcasts
+      status: pending
+      priority: high
+    - content: Verify pitch routes
+      status: pending
+      priority: medium

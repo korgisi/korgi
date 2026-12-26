@@ -113,6 +113,7 @@ from src.workflow.run_record import (
 )
 from src.workflow.state import SteeringMessage, WorkflowDeps
 from src.workflow.step_decision import PendingToolRequest
+from src.workflow.todo_lifecycle import settle_run_todos
 
 logger = logging.getLogger(__name__)
 
@@ -426,6 +427,25 @@ async def workflow_sse_source(
     last_emitted_status: tuple[str, str | None] | None = None
 
     persisted = False
+    persisted_status: str | None = None
+    todos_settled = False
+
+    async def _settle_todos_once(
+        run_status: str, *, event_queue: Any = None
+    ) -> None:
+        nonlocal todos_settled
+        if todos_settled:
+            return
+        todos_settled = await settle_run_todos(
+            chat_id=thread_id,
+            run_id=run_id,
+            run_status=run_status,
+            trigger=trigger,
+            tool_calls=tool_calls.values(),
+            goal_active=goal_row is not None,
+            incognito=incognito,
+            event_queue=event_queue,
+        )
 
     def _cancelled_finish_reason() -> str:
         return (
@@ -615,7 +635,7 @@ async def workflow_sse_source(
             that transaction fails the run is marked `failed` in a separate
             one and `RunPersistError` is raised so the caller can surface it.
             """
-            nonlocal persisted
+            nonlocal persisted, persisted_status
             if persisted:
                 return None
             persisted = True
@@ -653,12 +673,14 @@ async def workflow_sse_source(
                     stream_id,
                 )
                 record_span_error(e)
+                persisted_status = RUN_FAILED
                 await mark_run_failed(
                     run_id,
                     f"persist failed: {type(e).__name__}: {e}",
                     user_message,
                 )
                 raise RunPersistError(run_id) from e
+            persisted_status = record.status
             logger.info(
                 "Saved chat run run_id=%s stream_id=%s status=%s stop_reason=%s",
                 run_id,
@@ -683,7 +705,7 @@ async def workflow_sse_source(
             consumer is still draining at this point, so they only delay
             briefly until the buffer has room.
             """
-            nonlocal finish_reason, stop_reason, workflow_error, tool_metadata
+            nonlocal finish_reason, persisted_status, stop_reason, tool_metadata, workflow_error
             try:
                 await queue.put(
                     json.dumps({"type": "start", "messageId": model_msg_id})
@@ -859,8 +881,10 @@ async def workflow_sse_source(
                 persisted_result = await persist_run()
                 if persisted_result is not None:
                     record, stored_requests = persisted_result
+                    persisted_status = record.status
                     if stored_requests:
                         await emit_pending_requests(stored_requests)
+                    await _settle_todos_once(record.status, event_queue=queue)
                     await send_run_status(record.status, record.stop_reason)
                     if goal_row is not None:
                         updated_goal, _ = await settle_goal_segment(
@@ -931,6 +955,8 @@ async def workflow_sse_source(
                             goal_row.id,
                             run_id,
                         )
+                persisted_status = RUN_FAILED
+                await _settle_todos_once(RUN_FAILED, event_queue=queue)
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 await queue.put(
                     json.dumps({"type": "error", "errorText": RUN_PERSIST_FAILED_TEXT})
@@ -969,6 +995,12 @@ async def workflow_sse_source(
                         await emit_goal_status(
                             queue, goal=serialize_goal(updated_goal), run_id=run_id
                         )
+                persisted_status = (
+                    failed_result[0].status
+                    if failed_result is not None
+                    else RUN_FAILED
+                )
+                await _settle_todos_once(persisted_status, event_queue=queue)
                 await send_run_status(RUN_FAILED, STOP_ERROR)
                 # Stream a friendly explanation as `text-*` deltas. The
                 # failed run is stored without it.
@@ -1021,6 +1053,11 @@ async def workflow_sse_source(
                     # No client is left to tell; the run is already marked
                     # failed and the error logged by `persist_run`.
                     cancelled_result = None
+                persisted_status = (
+                    cancelled_result[0].status
+                    if cancelled_result is not None
+                    else RUN_FAILED
+                )
                 if goal_row is not None and cancelled_result is not None:
                     cancelled_record, _ = cancelled_result
                     try:
@@ -1040,6 +1077,8 @@ async def workflow_sse_source(
                             goal_row.id,
                             run_id,
                         )
+            if not todos_settled and persisted_status is not None:
+                await _settle_todos_once(persisted_status, event_queue=None)
     finally:
         if not persisted:
             # The run ended before it could be finalised (e.g. the abort
@@ -1047,3 +1086,6 @@ async def workflow_sse_source(
             await mark_run_failed(
                 run_id, "run ended before it was stored", user_message
             )
+            persisted_status = RUN_FAILED
+        if not todos_settled and persisted_status is not None:
+            await _settle_todos_once(persisted_status, event_queue=None)

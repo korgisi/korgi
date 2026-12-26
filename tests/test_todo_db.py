@@ -154,6 +154,49 @@ class TestTodoRepositoryDb(SharedDbTestCase):
             )
         self.assertEqual(remaining, [])
 
+    async def test_clear_and_reset_in_progress_for_chat(self) -> None:
+        await TodoRepository.replace_for_chat(
+            "c1",
+            [
+                TodoItemRecord(content="Active step", status="in_progress", priority="high"),
+                TodoItemRecord(content="Pending step", status="pending", priority="medium"),
+                TodoItemRecord(content="Done step", status="completed", priority="low"),
+            ],
+        )
+
+        updated = await TodoRepository.reset_in_progress_for_chat("c1")
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(
+            [row.status for row in updated],
+            ["pending", "pending", "completed"],
+        )
+
+        # Second call is a no-op when no items are in_progress.
+        self.assertIsNone(await TodoRepository.reset_in_progress_for_chat("c1"))
+
+        # Clearing removes all rows for the chat and returns False when already empty.
+        self.assertTrue(await TodoRepository.clear_for_chat("c1"))
+        self.assertEqual(await TodoRepository.list_for_chat("c1"), [])
+        self.assertFalse(await TodoRepository.clear_for_chat("c1"))
+
+    async def test_run_id_scoping_prevents_older_run_from_mutating_newer_todos(
+        self,
+    ) -> None:
+        await TodoRepository.replace_for_chat(
+            "c1",
+            [TodoItemRecord(content="Newer active task", status="in_progress")],
+            run_id=None,
+        )
+        # Clearing or resetting with a different run_id leaves newer rows untouched.
+        self.assertFalse(await TodoRepository.clear_for_chat("c1", run_id="other-run"))
+        self.assertIsNone(
+            await TodoRepository.reset_in_progress_for_chat("c1", run_id="other-run")
+        )
+        remaining = await TodoRepository.list_for_chat("c1")
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0].status, "in_progress")
+
 
 class TestTodoEndToEndDb(SharedDbTestCase):
     async def asyncSetUp(self) -> None:

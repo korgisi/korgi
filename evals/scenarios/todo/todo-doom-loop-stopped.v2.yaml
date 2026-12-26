@@ -1,6 +1,6 @@
 id: todo.doom-loop-stopped
-version: 1
-description: Repeating identical todo_write calls three times in a row triggers the doom-loop guard before the third call runs.
+version: 2
+description: Repeating identical todo_write calls three times in a row triggers the doom-loop guard before the third call runs, and terminal settlement demotes the in_progress item back to pending.
 tags: [todo]
 prompt: Keep updating the plan.
 turns:
@@ -31,8 +31,8 @@ expect:
   model_calls: 3
   tool_calls: [todo_write, todo_write, todo_write]
   tools_executed: [todo_write, todo_write]
-  todo_events_count: 2
+  todo_events_count: 3
   final_todos:
     - content: Wait for build
-      status: in_progress
+      status: pending
       priority: medium
