@@ -1,0 +1,26 @@
+id: todo.routine-failed-clears-todos
+version: 1
+description: A scheduled routine run that writes todos and fails mid-run clears its todos and emits an empty data-todo update so they do not bleed into subsequent turns.
+tags: [critical, todo, routines]
+scheduled_trigger:
+  kind: routine
+  title: Daily job digest
+prompt: Find new roles and send today's digest.
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Find UK-remote roles
+              status: in_progress
+              priority: high
+            - content: Send digest
+              status: pending
+              priority: high
+  - fault: "provider connection reset"
+expect:
+  error_contains: "provider connection reset"
+  model_calls: 2
+  tools_executed: [todo_write]
+  todo_events_count: 2
+  final_todos: []

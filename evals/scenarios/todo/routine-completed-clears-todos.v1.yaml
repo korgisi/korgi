@@ -1,0 +1,25 @@
+id: todo.routine-completed-clears-todos
+version: 1
+description: A scheduled routine run that writes todos and completes clears its todos and emits an empty data-todo update on completion.
+tags: [critical, todo, routines]
+scheduled_trigger:
+  kind: routine
+  title: Daily job digest
+prompt: Check today's listings and summarize them.
+turns:
+  - tool_calls:
+      - name: todo_write
+        args:
+          todos:
+            - content: Check listings
+              status: completed
+              priority: medium
+  - text: "Daily digest complete."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [todo_write]
+  todo_events_count: 2
+  final_todos: []
+  final_text_contains: "Daily digest complete."

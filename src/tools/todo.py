@@ -156,7 +156,9 @@ async def todo_write(
         for item in todos
     ]
     try:
-        rows = await TodoRepository.replace_for_chat(chat_id, records)
+        rows = await TodoRepository.replace_for_chat(
+            chat_id, records, run_id=ctx.deps.run_id
+        )
     except Exception:
         logger.exception("[todo_write] failed to store todos chat_id=%s", chat_id)
         return TodoError(

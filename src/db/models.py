@@ -761,6 +761,9 @@ class Todo(TimestampsMixin, Base):
     chat_id: Mapped[str] = mapped_column(
         Text, ForeignKey("chat.id", ondelete="CASCADE"), nullable=False
     )
+    run_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("chat_run.id", ondelete="SET NULL"), nullable=True
+    )
     content: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(
         String, nullable=False, server_default="pending"

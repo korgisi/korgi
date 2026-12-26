@@ -34,7 +34,14 @@ _TERMINAL_RUN_STATUSES = frozenset({RUN_COMPLETED, RUN_FAILED, RUN_ABORTED})
 
 
 def _run_wrote_todos(tool_calls: Iterable[Mapping[str, Any]]) -> bool:
-    return any(call.get("toolName") == "todo_write" for call in tool_calls)
+    for call in tool_calls:
+        if call.get("toolName") != "todo_write":
+            continue
+        output = call.get("output")
+        if isinstance(output, Mapping) and output.get("success") is False:
+            continue
+        return True
+    return False
 
 
 def _serialize_todo_rows(rows: Iterable[Any]) -> list[dict[str, object]]:
@@ -69,7 +76,7 @@ async def settle_run_todos(
 
     try:
         if trigger == TRIGGER_SCHEDULED:
-            cleared = await TodoRepository.clear_for_chat(chat_id)
+            cleared = await TodoRepository.clear_for_chat(chat_id, run_id=run_id)
             if cleared and event_queue is not None:
                 await emit_todo_list(
                     event_queue,
@@ -79,7 +86,9 @@ async def settle_run_todos(
                 )
             return
 
-        updated_rows = await TodoRepository.reset_in_progress_for_chat(chat_id)
+        updated_rows = await TodoRepository.reset_in_progress_for_chat(
+            chat_id, run_id=run_id
+        )
         if updated_rows is not None and event_queue is not None:
             await emit_todo_list(
                 event_queue,

@@ -148,6 +148,7 @@ class TestTodoTools(unittest.IsolatedAsyncioTestCase):
                 ),
                 TodoItemRecord(content="Step 3", status="cancelled", priority="low"),
             ],
+            run_id="r1",
         )
 
         event = json.loads(await queue.get())
@@ -349,7 +350,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                         incognito=False,
                         event_queue=queue,
                     )
-                clear_mock.assert_awaited_once_with("c1")
+                clear_mock.assert_awaited_once_with("c1", run_id="r-sched")
                 reset_mock.assert_not_awaited()
                 event = json.loads(await queue.get())
                 self.assertEqual(event["type"], "data-todo")
@@ -372,6 +373,31 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                 event_queue=None,
             )
         clear_mock.assert_not_awaited()
+
+    async def test_failed_todo_write_does_not_trigger_settlement(self) -> None:
+        clear_mock = AsyncMock(return_value=True)
+        reset_mock = AsyncMock(return_value=[])
+        with (
+            patch.object(TodoRepository, "clear_for_chat", clear_mock),
+            patch.object(TodoRepository, "reset_in_progress_for_chat", reset_mock),
+        ):
+            await settle_run_todos(
+                chat_id="c1",
+                run_id="r-failed-write",
+                run_status=RUN_COMPLETED,
+                trigger=TRIGGER_SCHEDULED,
+                tool_calls=[
+                    {
+                        "toolName": "todo_write",
+                        "output": {"success": False, "error": "todo_save_failed"},
+                    }
+                ],
+                goal_active=False,
+                incognito=False,
+                event_queue=None,
+            )
+        clear_mock.assert_not_awaited()
+        reset_mock.assert_not_awaited()
 
     async def test_user_run_resets_in_progress_todos_and_emits_updated_list(
         self,
@@ -401,7 +427,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                         incognito=False,
                         event_queue=queue,
                     )
-                reset_mock.assert_awaited_once_with("c1")
+                reset_mock.assert_awaited_once_with("c1", run_id="r-user")
                 clear_mock.assert_not_awaited()
                 event = json.loads(await queue.get())
                 self.assertEqual(event["type"], "data-todo")

@@ -182,6 +182,23 @@ class TestTodoRepositoryDb(SharedDbTestCase):
         self.assertEqual(await TodoRepository.list_for_chat("c1"), [])
         self.assertFalse(await TodoRepository.clear_for_chat("c1"))
 
+    async def test_run_id_scoping_prevents_older_run_from_mutating_newer_todos(
+        self,
+    ) -> None:
+        await TodoRepository.replace_for_chat(
+            "c1",
+            [TodoItemRecord(content="Newer active task", status="in_progress")],
+            run_id=None,
+        )
+        # Clearing or resetting with a different run_id leaves newer rows untouched.
+        self.assertFalse(await TodoRepository.clear_for_chat("c1", run_id="other-run"))
+        self.assertIsNone(
+            await TodoRepository.reset_in_progress_for_chat("c1", run_id="other-run")
+        )
+        remaining = await TodoRepository.list_for_chat("c1")
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0].status, "in_progress")
+
 
 class TestTodoEndToEndDb(SharedDbTestCase):
     async def asyncSetUp(self) -> None:
@@ -464,7 +481,7 @@ class TestTodoEndToEndDb(SharedDbTestCase):
                         )
                     ]
                 ),
-                _ScriptedTurn(error=RuntimeError("upstream model error")),
+                _ScriptedTurn(fault="upstream model error"),
             ]
         )
         agent = _todo_agent(model)
@@ -530,7 +547,7 @@ class TestTodoEndToEndDb(SharedDbTestCase):
                         )
                     ]
                 ),
-                _ScriptedTurn(error=RuntimeError("routine provider crash")),
+                _ScriptedTurn(fault="routine provider crash"),
             ]
         )
         failing_agent = _todo_agent(failing_model)
@@ -547,6 +564,7 @@ class TestTodoEndToEndDb(SharedDbTestCase):
                     user_id="u1",
                     prompt="Daily job digest",
                     stream_id="routine-fail-1",
+                    user_message_parts=None,
                     trigger=TRIGGER_SCHEDULED,
                 )
             ]
@@ -598,6 +616,7 @@ class TestTodoEndToEndDb(SharedDbTestCase):
                     user_id="u1",
                     prompt="Daily job digest",
                     stream_id="routine-ok-1",
+                    user_message_parts=None,
                     trigger=TRIGGER_SCHEDULED,
                 )
             ]
