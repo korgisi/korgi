@@ -436,7 +436,7 @@ async def workflow_sse_source(
         nonlocal todos_settled
         if todos_settled:
             return
-        await settle_run_todos(
+        todos_settled = await settle_run_todos(
             chat_id=thread_id,
             run_id=run_id,
             run_status=run_status,
@@ -446,7 +446,6 @@ async def workflow_sse_source(
             incognito=incognito,
             event_queue=event_queue,
         )
-        todos_settled = True
 
     def _cancelled_finish_reason() -> str:
         return (
@@ -636,7 +635,7 @@ async def workflow_sse_source(
             that transaction fails the run is marked `failed` in a separate
             one and `RunPersistError` is raised so the caller can surface it.
             """
-            nonlocal persisted
+            nonlocal persisted, persisted_status
             if persisted:
                 return None
             persisted = True
@@ -674,12 +673,14 @@ async def workflow_sse_source(
                     stream_id,
                 )
                 record_span_error(e)
+                persisted_status = RUN_FAILED
                 await mark_run_failed(
                     run_id,
                     f"persist failed: {type(e).__name__}: {e}",
                     user_message,
                 )
                 raise RunPersistError(run_id) from e
+            persisted_status = record.status
             logger.info(
                 "Saved chat run run_id=%s stream_id=%s status=%s stop_reason=%s",
                 run_id,
@@ -704,7 +705,7 @@ async def workflow_sse_source(
             consumer is still draining at this point, so they only delay
             briefly until the buffer has room.
             """
-            nonlocal finish_reason, stop_reason, workflow_error, tool_metadata
+            nonlocal finish_reason, persisted_status, stop_reason, tool_metadata, workflow_error
             try:
                 await queue.put(
                     json.dumps({"type": "start", "messageId": model_msg_id})

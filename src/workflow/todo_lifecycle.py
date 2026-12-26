@@ -67,35 +67,28 @@ async def settle_run_todos(
     goal_active: bool,
     incognito: bool,
     event_queue: Any = None,
-) -> None:
-    """Clear routine todos or demote stuck `in_progress` todos on terminal runs."""
-    if incognito or goal_active or run_status not in _TERMINAL_RUN_STATUSES:
-        return
-    if not chat_id or not _run_wrote_todos(tool_calls):
-        return
+) -> bool:
+    """Clear routine todos or demote stuck `in_progress` todos on terminal runs.
 
+    Returns `True` when no settlement is needed or the database mutation
+    committed, and `False` when the database mutation failed.
+    """
+    if incognito or goal_active or run_status not in _TERMINAL_RUN_STATUSES:
+        return True
+    if not chat_id or not _run_wrote_todos(tool_calls):
+        return True
+
+    emitted_todos: list[dict[str, object]] | None = None
     try:
         if trigger == TRIGGER_SCHEDULED:
-            cleared = await TodoRepository.clear_for_chat(chat_id, run_id=run_id)
-            if cleared and event_queue is not None:
-                await emit_todo_list(
-                    event_queue,
-                    chat_id=chat_id,
-                    run_id=run_id,
-                    todos=[],
-                )
-            return
-
-        updated_rows = await TodoRepository.reset_in_progress_for_chat(
-            chat_id, run_id=run_id
-        )
-        if updated_rows is not None and event_queue is not None:
-            await emit_todo_list(
-                event_queue,
-                chat_id=chat_id,
-                run_id=run_id,
-                todos=_serialize_todo_rows(updated_rows),
+            if await TodoRepository.clear_for_chat(chat_id, run_id=run_id):
+                emitted_todos = []
+        else:
+            updated_rows = await TodoRepository.reset_in_progress_for_chat(
+                chat_id, run_id=run_id
             )
+            if updated_rows is not None:
+                emitted_todos = _serialize_todo_rows(updated_rows)
     except Exception:
         logger.warning(
             "Failed to settle todos for chat_id=%s run_id=%s status=%s",
@@ -104,3 +97,21 @@ async def settle_run_todos(
             run_status,
             exc_info=True,
         )
+        return False
+
+    if emitted_todos is not None and event_queue is not None:
+        try:
+            await emit_todo_list(
+                event_queue,
+                chat_id=chat_id,
+                run_id=run_id,
+                todos=emitted_todos,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to emit settled todos for chat_id=%s run_id=%s",
+                chat_id,
+                run_id,
+                exc_info=True,
+            )
+    return True

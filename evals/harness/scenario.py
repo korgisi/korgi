@@ -139,12 +139,12 @@ from src.workflow.run_requests import (
 )
 from src.workflow.state import WorkflowDeps
 from src.workflow.step_decision import StepLoopResult
-from src.workflow.todo_lifecycle import settle_run_todos
 from src.workflow.subagents import (
     SUBAGENT_SPECS,
     ChildRunReport,
     run_subagent,
 )
+from src.workflow.todo_lifecycle import settle_run_todos
 from src.workflow.tool_errors import ToolErrorRepair
 
 SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
@@ -1779,7 +1779,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             run_status=settled_status,
             trigger=settled_trigger,
             tool_calls=settled_tool_calls,
-            goal_active=bool(scenario.goal_objective),
+            goal_active=scenario.goal_objective is not None,
             incognito=scenario.incognito,
             event_queue=queue,
         )

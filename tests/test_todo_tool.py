@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import Any, get_type_hints
 from unittest.mock import AsyncMock, patch
 
 from pydantic import TypeAdapter, ValidationError
+from pydantic_ai.messages import ModelResponse, TextPart
 
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
@@ -32,6 +34,7 @@ from src.tools.todo import (
     todo_write,
 )
 from src.workflow.events import emit_todo_list
+from src.workflow.runner import workflow_sse_source
 from src.workflow.todo_lifecycle import settle_run_todos
 
 
@@ -340,7 +343,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                         TodoRepository, "reset_in_progress_for_chat", reset_mock
                     ),
                 ):
-                    await settle_run_todos(
+                    settled = await settle_run_todos(
                         chat_id="c1",
                         run_id="r-sched",
                         run_status=status,
@@ -350,6 +353,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                         incognito=False,
                         event_queue=queue,
                     )
+                self.assertTrue(settled)
                 clear_mock.assert_awaited_once_with("c1", run_id="r-sched")
                 reset_mock.assert_not_awaited()
                 event = json.loads(await queue.get())
@@ -417,7 +421,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                     ),
                     patch.object(TodoRepository, "clear_for_chat", clear_mock),
                 ):
-                    await settle_run_todos(
+                    settled = await settle_run_todos(
                         chat_id="c1",
                         run_id="r-user",
                         run_status=status,
@@ -427,6 +431,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                         incognito=False,
                         event_queue=queue,
                     )
+                self.assertTrue(settled)
                 reset_mock.assert_awaited_once_with("c1", run_id="r-user")
                 clear_mock.assert_not_awaited()
                 event = json.loads(await queue.get())
@@ -449,7 +454,7 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                 {"run_status": RUN_FAILED, "goal_active": True, "incognito": False},
                 {"run_status": RUN_FAILED, "goal_active": False, "incognito": True},
             ):
-                await settle_run_todos(
+                settled = await settle_run_todos(
                     chat_id="c1",
                     run_id="r1",
                     trigger=TRIGGER_SCHEDULED,
@@ -457,8 +462,132 @@ class TestSettleRunTodos(unittest.IsolatedAsyncioTestCase):
                     event_queue=None,
                     **kwargs,
                 )
+                self.assertTrue(settled)
         clear_mock.assert_not_awaited()
         reset_mock.assert_not_awaited()
+
+    async def test_returns_false_on_db_error_and_true_on_emit_error(self) -> None:
+        with patch.object(
+            TodoRepository,
+            "clear_for_chat",
+            AsyncMock(side_effect=RuntimeError("db down")),
+        ):
+            self.assertFalse(
+                await settle_run_todos(
+                    chat_id="c1",
+                    run_id="r-err",
+                    run_status=RUN_COMPLETED,
+                    trigger=TRIGGER_SCHEDULED,
+                    tool_calls=[{"toolName": "todo_write"}],
+                    goal_active=False,
+                    incognito=False,
+                    event_queue=asyncio.Queue(),
+                )
+            )
+
+        with (
+            patch.object(
+                TodoRepository, "clear_for_chat", AsyncMock(return_value=True)
+            ),
+            patch(
+                "src.workflow.todo_lifecycle.emit_todo_list",
+                AsyncMock(side_effect=RuntimeError("queue broken")),
+            ),
+        ):
+            self.assertTrue(
+                await settle_run_todos(
+                    chat_id="c1",
+                    run_id="r-emit-err",
+                    run_status=RUN_COMPLETED,
+                    trigger=TRIGGER_SCHEDULED,
+                    tool_calls=[{"toolName": "todo_write"}],
+                    goal_active=False,
+                    incognito=False,
+                    event_queue=asyncio.Queue(),
+                )
+            )
+
+
+class TestRunnerTodoSettlementFallback(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    async def _fake_turn(deps: Any) -> None:
+        deps.new_messages.append(ModelResponse(parts=[TextPart(content="Done.")]))
+
+    @contextmanager
+    def _runner_patches(self, settle: Any) -> Any:
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "src.workflow.runner.MessageRepository.list_history_rows",
+                    AsyncMock(return_value=[]),
+                )
+            )
+            stack.enter_context(
+                patch("src.workflow.runner.ChatRunRepository.start", AsyncMock())
+            )
+            stack.enter_context(
+                patch(
+                    "src.workflow.runner.ChatRunRepository.save",
+                    AsyncMock(return_value=[]),
+                )
+            )
+            stack.enter_context(
+                patch("src.workflow.runner.run_chat_turn", side_effect=self._fake_turn)
+            )
+            stack.enter_context(patch("src.workflow.runner.settle_run_todos", settle))
+            yield
+
+    async def test_finally_retries_when_initial_db_settlement_fails(self) -> None:
+        settle_mock = AsyncMock(side_effect=[False, True])
+        with self._runner_patches(settle_mock):
+            _ = [
+                chunk
+                async for chunk in workflow_sse_source(
+                    stream_id="r-retry",
+                    prompt="Digest",
+                    thread_id="c1",
+                    user_id="",
+                    user_message_parts=None,
+                    trigger=TRIGGER_SCHEDULED,
+                    toolsets=[],
+                )
+            ]
+
+        self.assertEqual(settle_mock.await_count, 2)
+        self.assertIsNotNone(settle_mock.await_args_list[0].kwargs["event_queue"])
+        self.assertIsNone(settle_mock.await_args_list[1].kwargs["event_queue"])
+        self.assertEqual(
+            settle_mock.await_args_list[1].kwargs["run_status"], RUN_COMPLETED
+        )
+
+    async def test_finally_settles_todos_when_cancelled_mid_settlement(self) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[tuple[str, bool]] = []
+
+        async def _fake_settle(**kwargs: Any) -> bool:
+            calls.append((kwargs["run_status"], kwargs["event_queue"] is not None))
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            return True
+
+        with self._runner_patches(AsyncMock(side_effect=_fake_settle)):
+            stream = workflow_sse_source(
+                stream_id="r-cancel-mid-settle",
+                prompt="Digest",
+                thread_id="c1",
+                user_id="",
+                user_message_parts=None,
+                trigger=TRIGGER_SCHEDULED,
+                toolsets=[],
+            )
+            first = await anext(stream)
+            self.assertIn('"start"', first)
+            await entered.wait()
+            await stream.aclose()
+
+        self.assertEqual(calls, [(RUN_COMPLETED, True), (RUN_COMPLETED, False)])
 
 
 if __name__ == "__main__":

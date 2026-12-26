@@ -9,6 +9,7 @@ from sqlalchemy import (
     Numeric,
     cast,
     column,
+    delete,
     distinct,
     exists,
     func,
@@ -21,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
 from src.db.engine import session_scope
-from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob
+from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob, Todo
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_FAILED,
@@ -31,6 +32,7 @@ from src.domain.chat_run.models import (
     STOP_ERROR,
     STOP_TIMEOUT,
     STOP_USER_ABORT,
+    TRIGGER_SCHEDULED,
     ChatBusyError,
     DuplicateMessageIdError,
     MessageRecord,
@@ -50,6 +52,7 @@ from src.domain.run_request.models import (
     REQUEST_STATUS_CANCELLED,
     REQUEST_STATUS_PENDING,
 )
+from src.domain.todo.models import TODO_STATUS_IN_PROGRESS, TODO_STATUS_PENDING
 
 DELIVERED_MESSAGE_FILTER = Message.queue_status.is_(None) | (
     Message.queue_status == QUEUE_STATUS_DELIVERED
@@ -160,24 +163,32 @@ class ChatRunRepository:
 
     @staticmethod
     async def abort_waiting_run(run_id: str) -> bool:
-        """Abort a `waiting_input` run by `run_id` and cancel its pending
-        `run_request` rows so the chat's active-run slot is released."""
+        """Abort a `waiting_input` run by `run_id`, cancel its pending
+        `run_request` rows, and settle any todos owned by the run so the chat's
+        active-run slot is released cleanly."""
         now = datetime.now(UTC).replace(tzinfo=None)
         async with session_scope() as session:
-            aborted_id = await session.scalar(
-                update(ChatRun)
-                .where(
-                    ChatRun.id == run_id,
-                    ChatRun.status == RUN_WAITING_INPUT,
+            aborted = (
+                await session.execute(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.id == run_id,
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_TIMEOUT,
+                        completed_at=now,
+                    )
+                    .returning(
+                        ChatRun.id,
+                        ChatRun.chat_id,
+                        ChatRun.trigger,
+                        ChatRun.goal_id,
+                    )
                 )
-                .values(
-                    status=RUN_ABORTED,
-                    stop_reason=STOP_TIMEOUT,
-                    completed_at=now,
-                )
-                .returning(ChatRun.id)
-            )
-            if aborted_id is None:
+            ).one_or_none()
+            if aborted is None:
                 return False
             await session.execute(
                 update(RunRequest)
@@ -187,6 +198,24 @@ class ChatRunRepository:
                 )
                 .values(status=REQUEST_STATUS_CANCELLED)
             )
+            if aborted.goal_id is None:
+                if aborted.trigger == TRIGGER_SCHEDULED:
+                    await session.execute(
+                        delete(Todo).where(
+                            Todo.chat_id == aborted.chat_id,
+                            Todo.run_id == run_id,
+                        )
+                    )
+                else:
+                    await session.execute(
+                        update(Todo)
+                        .where(
+                            Todo.chat_id == aborted.chat_id,
+                            Todo.run_id == run_id,
+                            Todo.status == TODO_STATUS_IN_PROGRESS,
+                        )
+                        .values(status=TODO_STATUS_PENDING)
+                    )
             return True
 
     @staticmethod
