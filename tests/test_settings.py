@@ -255,6 +255,19 @@ class TestSettings(unittest.TestCase):
         self.assertEqual(settings.openrouter_api_key.get_secret_value(), "sk-or-abc")
         self.assertNotIn("sk-or-abc", repr(settings))
 
+    def test_openrouter_attribution_enabled_defaults_true_and_can_opt_out(self) -> None:
+        self.assertTrue(make(database_url="x").openrouter_attribution_enabled)
+        self.assertTrue(
+            make(
+                database_url="x", openrouter_attribution_enabled="  "
+            ).openrouter_attribution_enabled
+        )
+        self.assertFalse(
+            make(
+                database_url="x", openrouter_attribution_enabled="false"
+            ).openrouter_attribution_enabled
+        )
+
     def test_secret_key_is_required_and_validated(self) -> None:
         for bad in (None, "", "   ", "too-short", "a" * 31, "a" * 20 + "\n" + "b" * 20):
             with (

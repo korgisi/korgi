@@ -130,9 +130,14 @@ async def check_storage(settings: Settings, *, timeout: float = 4.0) -> CheckRes
         )
 
 
-async def check_openrouter(api_key: str, *, timeout: float = 5.0) -> CheckResult:
+async def check_openrouter(
+    api_key: str,
+    *,
+    timeout: float = 5.0,
+    attribution_enabled: bool | None = None,
+) -> CheckResult:
     started = time.monotonic()
-    client = OpenRouterClient(api_key)
+    client = OpenRouterClient(api_key, attribution_enabled=attribution_enabled)
     try:
         await asyncio.wait_for(client.check_key(), timeout=timeout)
         elapsed_ms = int((time.monotonic() - started) * 1000)

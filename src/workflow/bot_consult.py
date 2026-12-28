@@ -20,9 +20,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
-from pydantic_ai.settings import ModelSettings
 
-from src.core.chat_model import default_chat_model, to_openrouter_model
+from src.core.chat_model import (
+    default_chat_model,
+    openrouter_model_settings,
+    to_openrouter_model,
+)
 from src.core.run_limits import default_child_run_limits
 from src.deps import RunDeps
 from src.domain.bot.repository import BotRepository
@@ -102,7 +105,7 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
             prepare_tools=hide_incognito_tools,
             capabilities=[ToolErrorRepair()],
             instructions=prompts.BOT_CONSULT,
-            model_settings=ModelSettings(parallel_tool_calls=True),
+            model_settings=openrouter_model_settings(parallel_tool_calls=True),
         )
         agent.instructions(_current_datetime_with_timezone_prompt)
         agent.instructions(_context_instructions)

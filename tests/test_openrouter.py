@@ -7,9 +7,14 @@ import unittest
 import httpx
 
 from src.core.openrouter import (
+    OPENROUTER_APP_CATEGORIES,
+    OPENROUTER_APP_TITLE,
+    OPENROUTER_APP_URL,
     OpenRouterClient,
     OpenRouterError,
     OpenRouterKeyRejectedError,
+    configure_openrouter_attribution,
+    openrouter_attribution_headers,
     parse_model,
     price_per_million,
 )
@@ -119,6 +124,15 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.id for m in models], ["~x-ai/grok-latest", "openrouter/auto"])
         self.assertEqual(upstream.requests[0].url.path, "/api/v1/models")
         self.assertEqual(upstream.requests[0].headers["authorization"], "Bearer sk-or-test")
+        self.assertEqual(upstream.requests[0].headers["http-referer"], OPENROUTER_APP_URL)
+        self.assertEqual(
+            upstream.requests[0].headers["x-openrouter-title"], OPENROUTER_APP_TITLE
+        )
+        self.assertEqual(
+            upstream.requests[0].headers["x-openrouter-categories"],
+            OPENROUTER_APP_CATEGORIES,
+        )
+        self.assertNotIn("x-openrouter-app-visibility", upstream.requests[0].headers)
 
     async def test_serves_the_cache_until_the_ttl_ends(self) -> None:
         upstream = Upstream(models_response(GROK))
@@ -219,6 +233,53 @@ class TestCheckKey(unittest.IsolatedAsyncioTestCase):
                 await client.check_key()
             self.assertNotIsInstance(caught.exception, OpenRouterKeyRejectedError)
             await client.aclose()
+
+
+class TestAttributionHeaders(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        configure_openrouter_attribution(True)
+
+    def test_defaults_include_public_attribution_headers(self) -> None:
+        self.assertEqual(
+            openrouter_attribution_headers(),
+            {
+                "HTTP-Referer": OPENROUTER_APP_URL,
+                "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
+                "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
+            },
+        )
+        self.assertNotIn(
+            "X-OpenRouter-App-Visibility", openrouter_attribution_headers()
+        )
+
+    def test_opt_out_returns_empty_headers(self) -> None:
+        configure_openrouter_attribution(False)
+        self.assertEqual(openrouter_attribution_headers(), {})
+        self.assertEqual(
+            openrouter_attribution_headers(enabled=True),
+            {
+                "HTTP-Referer": OPENROUTER_APP_URL,
+                "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
+                "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
+            },
+        )
+
+    async def test_client_omits_attribution_headers_when_disabled(self) -> None:
+        upstream = Upstream(httpx.Response(200, json={"data": {}}))
+        client = OpenRouterClient(
+            "sk-or-test",
+            transport=httpx.MockTransport(upstream),
+            attribution_enabled=False,
+        )
+        self.addAsyncCleanup(client.aclose)
+
+        await client.check_key()
+
+        headers = upstream.requests[0].headers
+        self.assertEqual(headers["authorization"], "Bearer sk-or-test")
+        self.assertNotIn("http-referer", headers)
+        self.assertNotIn("x-openrouter-title", headers)
+        self.assertNotIn("x-openrouter-categories", headers)
 
 
 if __name__ == "__main__":

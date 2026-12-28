@@ -7,6 +7,14 @@ and error explanations use the small model. `main` applies `DEFAULT_MODEL` and
 `SMALL_MODEL` once at startup with `configure_models`.
 """
 
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic_ai.settings import ModelSettings
+
+from src.core.openrouter import openrouter_attribution_headers
+
 DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
 
@@ -35,3 +43,13 @@ def small_model() -> str:
 def chat_model_id(model_id: str | None) -> str:
     """`model_id` without surrounding whitespace, or the default when empty."""
     return (model_id or "").strip() or _default_model_id
+
+
+def openrouter_model_settings(**overrides: Any) -> ModelSettings:
+    """Build `ModelSettings` carrying OpenRouter attribution headers when enabled."""
+    settings: dict[str, Any] = dict(overrides)
+    headers = openrouter_attribution_headers()
+    if headers:
+        existing = dict(settings.get("extra_headers") or {})
+        settings["extra_headers"] = {**headers, **existing}
+    return ModelSettings(**settings)

@@ -17,7 +17,11 @@ from src.api.openapi import OPENAPI_URL, build_openapi
 from src.api.routers import health, v1
 from src.core.login_throttle import LoginThrottle
 from src.core.observability import setup_telemetry, shutdown_telemetry
-from src.core.openrouter import OpenRouterClient, configure_openrouter
+from src.core.openrouter import (
+    OpenRouterClient,
+    configure_openrouter,
+    configure_openrouter_attribution,
+)
 from src.core.push import close_push_client, configure_push_relay
 from src.core.realtime import UserEventHub, user_events
 from src.core.run_limits import configure_goal_limits, configure_run_limits
@@ -51,7 +55,8 @@ def create_app(
     run_engine = run_engine or RunEngine()
     events = events or user_events
     openrouter = openrouter or OpenRouterClient(
-        settings.openrouter_api_key.get_secret_value()
+        settings.openrouter_api_key.get_secret_value(),
+        attribution_enabled=settings.openrouter_attribution_enabled,
     )
     secrets = SecretStore(settings.secret_key.get_secret_value())
     mcp_pool = mcp_pool or McpConnectionPool()
@@ -70,6 +75,7 @@ def create_app(
         configure_secrets(settings.secret_key.get_secret_value())
         configure_run_limits(settings.run_limits)
         configure_goal_limits(settings.goal_limits)
+        configure_openrouter_attribution(settings.openrouter_attribution_enabled)
         configure_openrouter(openrouter)
         configure_mcp_pool(mcp_pool)
         configure_push_relay(

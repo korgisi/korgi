@@ -21,6 +21,7 @@ from src.core.openrouter import (
     OpenRouterClient,
     OpenRouterError,
     OpenRouterKeyRejectedError,
+    configure_openrouter_attribution,
 )
 from src.core.push import configure_push_relay
 from src.core.run_limits import (
@@ -56,12 +57,14 @@ def load_settings() -> Settings:
         sys.exit("Invalid configuration:\n" + "\n".join(lines))
 
 
-def verify_openrouter_key(api_key: str) -> None:
+def verify_openrouter_key(
+    api_key: str, *, attribution_enabled: bool | None = None
+) -> None:
     """Exit when OpenRouter refuses the key. An OpenRouter that cannot be
     reached only logs: the server still starts and answers once it is back."""
 
     async def check() -> None:
-        client = OpenRouterClient(api_key)
+        client = OpenRouterClient(api_key, attribution_enabled=attribution_enabled)
         try:
             await client.check_key()
         finally:
@@ -81,6 +84,7 @@ def main() -> None:
     configure_models(
         default_model=settings.default_model, small_model=settings.small_model
     )
+    configure_openrouter_attribution(settings.openrouter_attribution_enabled)
     configure_run_limits(settings.run_limits)
     configure_child_run_limits(settings.child_run_limits)
     configure_goal_limits(settings.goal_limits)
@@ -91,7 +95,10 @@ def main() -> None:
         if settings.push_relay_secret is not None
         else None,
     )
-    verify_openrouter_key(settings.openrouter_api_key.get_secret_value())
+    verify_openrouter_key(
+        settings.openrouter_api_key.get_secret_value(),
+        attribution_enabled=settings.openrouter_attribution_enabled,
+    )
     configure_storage(S3Storage.from_settings(settings))
     upgrade_to_head()
     run_engine = RunEngine()

@@ -180,7 +180,10 @@ async def run_doctor(
         db_check, storage_check, openrouter_check, server_check = await asyncio.gather(
             check_database(settings.database_url),
             check_storage(settings),
-            check_openrouter(settings.openrouter_api_key.get_secret_value()),
+            check_openrouter(
+                settings.openrouter_api_key.get_secret_value(),
+                attribution_enabled=settings.openrouter_attribution_enabled,
+            ),
             check_local_server(settings.port),
         )
         for item in (db_check, storage_check, openrouter_check, server_check):

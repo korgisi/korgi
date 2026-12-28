@@ -18,6 +18,9 @@ import httpx
 logger = logging.getLogger(__name__)
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_APP_URL = "https://korgi.si"
+OPENROUTER_APP_TITLE = "Korgi"
+OPENROUTER_APP_CATEGORIES = "personal-agent"
 MODELS_TTL_SECONDS = 3600
 MODELS_RETRY_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 15.0
@@ -92,12 +95,14 @@ class OpenRouterClient:
         transport: httpx.AsyncBaseTransport | None = None,
         models_ttl: float = MODELS_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        attribution_enabled: bool | None = None,
     ) -> None:
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._transport = transport
         self._models_ttl = models_ttl
         self._clock = clock
+        self._attribution_enabled = attribution_enabled
         self._http: httpx.AsyncClient | None = None
         self._models: list[ModelInfo] | None = None
         self._context_lengths: dict[str, int] = {}
@@ -106,9 +111,13 @@ class OpenRouterClient:
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
+            headers = {
+                "Authorization": f"Bearer {self._api_key}",
+                **openrouter_attribution_headers(enabled=self._attribution_enabled),
+            }
             self._http = httpx.AsyncClient(
                 base_url=self._base_url,
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers=headers,
                 timeout=REQUEST_TIMEOUT_SECONDS,
                 transport=self._transport,
             )
@@ -180,6 +189,29 @@ class OpenRouterClient:
 
 
 _openrouter: OpenRouterClient | None = None
+_attribution_enabled: bool = True
+
+
+def configure_openrouter_attribution(enabled: bool) -> None:
+    global _attribution_enabled
+    _attribution_enabled = enabled
+
+
+def openrouter_attribution_headers(*, enabled: bool | None = None) -> dict[str, str]:
+    """HTTP headers identifying Korgi to OpenRouter for Logs and public rankings.
+
+    Returns an empty dict when attribution is disabled via
+    `OPENROUTER_ATTRIBUTION_ENABLED=false`. Intentionally omits
+    `X-OpenRouter-App-Visibility: hidden` so the app registers publicly.
+    """
+    active = _attribution_enabled if enabled is None else enabled
+    if not active:
+        return {}
+    return {
+        "HTTP-Referer": OPENROUTER_APP_URL,
+        "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
+        "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
+    }
 
 
 def configure_openrouter(client: OpenRouterClient | None) -> None:
