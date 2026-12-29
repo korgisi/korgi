@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -31,9 +32,26 @@ UNTRUSTED_TAG = "untrusted_data"
 MAX_MCP_INSTRUCTIONS_CHARS = 2_000
 MAX_MCP_TOOL_DESCRIPTION_CHARS = 1_000
 
-_UNTRUSTED_TAG_RE = re.compile(r"<(?=\s*/?\s*untrusted_data\b)", re.IGNORECASE)
+_OPEN_ANGLE = r"<\uff1c\ufe64\u2039\u27e8\u3008"
+_CLOSE_ANGLE = r">\uff1e\ufe65\u203a\u27e9\u3009"
+_SLASH = r"/\uff0f\u2044\u2215"
+
+_UNTRUSTED_TAG_RE = re.compile(
+    rf"[{_OPEN_ANGLE}]"
+    rf"(?P<slash>\s*[{_SLASH}]?\s*)"
+    rf"(?P<name>untrusted[_-]?data\b)"
+    rf"(?P<rest>[^{_CLOSE_ANGLE}]*)"
+    rf"(?P<close>[{_CLOSE_ANGLE}])?",
+    re.IGNORECASE,
+)
+_FULLWIDTH_SLASH_RE = re.compile(rf"[{_SLASH}]")
 _ATTR_STRIP_RE = re.compile(r'["\'<>\r\n\t]+')
 _MULTIMODAL_TYPES = (BinaryContent, ImageUrl, AudioUrl, DocumentUrl, VideoUrl)
+
+
+def new_boundary_id() -> str:
+    """Return a short unpredictable per-block boundary identifier."""
+    return secrets.token_hex(4)
 
 
 def _sanitize_attr(value: str, *, max_len: int = 120) -> str:
@@ -44,11 +62,19 @@ def _sanitize_attr(value: str, *, max_len: int = 120) -> str:
     return cleaned
 
 
+def _replace_untrusted_tag(match: re.Match[str]) -> str:
+    slash = _FULLWIDTH_SLASH_RE.sub("/", match.group("slash"))
+    name = match.group("name")
+    rest = match.group("rest") or ""
+    close = "&gt;" if match.group("close") is not None else ""
+    return f"&lt;{slash}{name}{rest}{close}"
+
+
 def escape_untrusted_delimiters(text: str) -> str:
-    """Neutralize any `<untrusted_data` or `</untrusted_data` sequences."""
+    """Neutralize ASCII and fullwidth/lookalike `<untrusted_data` tag sequences."""
     if not text:
         return ""
-    return _UNTRUSTED_TAG_RE.sub("&lt;", text)
+    return _UNTRUSTED_TAG_RE.sub(_replace_untrusted_tag, text)
 
 
 def truncate_text(text: str, max_chars: int) -> str:
@@ -65,17 +91,21 @@ def frame_untrusted_text(
     source: str,
     label: str | None = None,
     max_chars: int | None = None,
+    boundary_id: str | None = None,
 ) -> str:
-    """Wrap `text` in `<untrusted_data>` tags with delimiter escaping and optional cap."""
+    """Wrap `text` in `<untrusted_data id="...">` tags with escaping and optional cap."""
     body = text if max_chars is None else truncate_text(text, max_chars)
     escaped = escape_untrusted_delimiters(body)
+    bid = _sanitize_attr(boundary_id) if boundary_id else new_boundary_id()
+    if not bid:
+        bid = new_boundary_id()
     safe_source = _sanitize_attr(source) or "external"
-    attrs = f'source="{safe_source}"'
+    attrs = f'id="{bid}" source="{safe_source}"'
     if label:
         safe_label = _sanitize_attr(label)
         if safe_label:
             attrs = f'{attrs} label="{safe_label}"'
-    return f"<{UNTRUSTED_TAG} {attrs}>\n{escaped}\n</{UNTRUSTED_TAG}>"
+    return f'<{UNTRUSTED_TAG} {attrs}>\n{escaped}\n</{UNTRUSTED_TAG} id="{bid}">'
 
 
 def _contains_multimodal(value: Any) -> bool:
@@ -158,6 +188,7 @@ def frame_mcp_instructions(
     *,
     server_slug: str,
     max_chars: int = MAX_MCP_INSTRUCTIONS_CHARS,
+    boundary_id: str | None = None,
 ) -> str | None:
     """Cap and frame MCP server `get_instructions` separately from system rules."""
     if raw_instructions is None:
@@ -190,6 +221,7 @@ def frame_mcp_instructions(
         source="mcp_instructions",
         label=server_slug,
         max_chars=max_chars,
+        boundary_id=boundary_id,
     )
     safe_slug = _sanitize_attr(server_slug) or "mcp"
     return (

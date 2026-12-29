@@ -24,6 +24,7 @@ from src.core.untrusted import (
     frame_mcp_instructions,
     frame_mcp_tool_description,
     frame_untrusted_value,
+    new_boundary_id,
 )
 from src.mcp.helpers import format_mcp_error
 from src.mcp.oauth import find_needs_auth_error
@@ -62,6 +63,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         default_factory=asyncio.Lock, init=False, repr=False
     )
     _prepared_tools: dict[str, ToolsetTool[Any]] | None = field(
+        default=None, init=False, repr=False
+    )
+    _instructions_boundary: str | None = field(
         default=None, init=False, repr=False
     )
 
@@ -115,6 +119,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             if self._enter_count > 0:
                 return None
             self._prepared_tools = None
+            self._instructions_boundary = None
             try:
                 return await self.wrapped.__aexit__(*args)
             except Exception as exc:
@@ -359,7 +364,13 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 format_mcp_error(exc, secrets=self._current_secrets()),
             )
             return None
-        return frame_mcp_instructions(raw_instructions, server_slug=self.slug)
+        if self._instructions_boundary is None:
+            self._instructions_boundary = new_boundary_id()
+        return frame_mcp_instructions(
+            raw_instructions,
+            server_slug=self.slug,
+            boundary_id=self._instructions_boundary,
+        )
 
     async def for_run(self, ctx: RunContext[Any]) -> AbstractToolset[Any]:
         return self

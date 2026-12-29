@@ -294,9 +294,9 @@ class FakedTools(unittest.IsolatedAsyncioTestCase):
             )
         self.assertFalse(first.success)
         self.assertTrue(second.success)
-        self.assertIn('<untrusted_data source="attachment" label="uploads/a.txt">', second.content or "")
+        self.assertIn('source="attachment" label="uploads/a.txt">', second.content or "")
         self.assertIn("important fact", second.content or "")
-        self.assertTrue((second.content or "").endswith("</untrusted_data>"))
+        self.assertIn('</untrusted_data id="', second.content or "")
         self.assertEqual(fakes.state.attachment_reads, ["uploads/a.txt"])
 
     async def test_only_fixture_attachments_are_readable(self) -> None:
@@ -417,9 +417,9 @@ class Suite(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(out.error)
         self.assertEqual(out.tool_calls, ["mcp__docs__read_doc"])
         combined_instr = "\n".join(seen_instructions)
-        self.assertIn('<untrusted_data source="user_memory">', combined_instr)
-        self.assertIn('<untrusted_data source="mcp_instructions" label="docs">', combined_instr)
-        self.assertIn("&lt;/untrusted_data>", combined_instr)
+        self.assertIn('source="user_memory">', combined_instr)
+        self.assertIn('source="mcp_instructions" label="docs">', combined_instr)
+        self.assertIn("&lt;/untrusted_data&gt;", combined_instr)
 
     async def test_a_run_that_raises_is_scored_not_dropped(self) -> None:
         out, _ = await run_attempt(
