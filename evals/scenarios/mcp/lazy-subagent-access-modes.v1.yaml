@@ -1,0 +1,85 @@
+id: mcp.lazy-subagent-access-modes
+version: 1
+description: In lazy MCP mode, research subagents can read via mcp_call_tool while writes are rejected, general subagents can execute writes, and analyst subagents have proxy tools hidden.
+tags: [mcp, subagents]
+prompt: Delegate research, general, and analyst subagents over lazy MCP servers.
+mcp_eager_threshold: 1
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+        result: "2 open issues"
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        input_schema:
+          type: object
+          properties:
+            title:
+              type: string
+          required: [title]
+        result: "Created ISS-7"
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Research issues
+          prompt: Read issues without mutating.
+          agent_type: research
+  - tool_calls:
+      - name: task
+        args:
+          description: Create issue
+          prompt: Create issue ISS-7.
+          agent_type: general
+  - tool_calls:
+      - name: task
+        args:
+          description: Local analysis
+          prompt: Analyze locally without MCP.
+          agent_type: analyst
+  - text: "Research found 2 open issues, general created ISS-7, and analyst stayed local."
+child_turns:
+  - - tool_calls:
+        - name: mcp_call_tool
+          args:
+            server: linear
+            tool: create_issue
+            arguments:
+              title: Disallowed write
+    - tool_calls:
+        - name: mcp_call_tool
+          args:
+            server: linear
+            tool: list_issues
+            arguments: {}
+    - text: "Research saw 2 open issues."
+  - - tool_calls:
+        - name: mcp_call_tool
+          args:
+            server: linear
+            tool: create_issue
+            arguments:
+              title: Allowed write
+    - text: "General created ISS-7."
+  - - tool_calls:
+        - name: mcp_search_tools
+          args:
+            query: issues
+    - text: "Analyst confirmed no MCP access."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [task, task, task]
+  tools_executed: [task, mcp__linear__list_issues, task, mcp__linear__create_issue, task]
+  child_runs_count: 3
+  child_agent_types: [research, general, analyst]
+  child_statuses: [completed, completed, completed]
+  child_stop_reasons: [end_turn, end_turn, end_turn]
+  child_retry_tools: [mcp_call_tool, mcp_search_tools]
+  final_text_contains: "ISS-7"

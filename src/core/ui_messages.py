@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from src.db.models import Bookmark, ChatRun, Message
+from src.mcp.discovery import unwrap_mcp_call
 from src.workflow.history import starts_ui_message, user_parts_from_content
 
 FINISH_REASON_BY_STATUS = {
@@ -112,10 +113,14 @@ def turn_tool_calls(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
             kind = part.get("part_kind")
             call_id = str(part.get("tool_call_id") or "")
             if kind == "tool-call":
+                raw_name = str(part.get("tool_name") or "unknown")
+                display_name, display_input = unwrap_mcp_call(
+                    raw_name, _parse_args(part.get("args"))
+                )
                 call = {
                     "toolCallId": call_id,
-                    "toolName": str(part.get("tool_name") or "unknown"),
-                    "input": _parse_args(part.get("args")),
+                    "toolName": display_name,
+                    "input": display_input if isinstance(display_input, dict) else {},
                 }
                 calls.append(call)
                 by_id[call_id] = call
