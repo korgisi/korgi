@@ -516,6 +516,73 @@ class TestMcpToolSchemaTtlCache(unittest.IsolatedAsyncioTestCase):
         assert cached is not None
         self.assertEqual(cached.status, "failed")
 
+    async def test_concurrent_invalidation_during_inflight_refresh_forces_refetch(
+        self,
+    ) -> None:
+        from test_mcp import FakeMcpClient
+
+        class SnapshotGatedClient(FakeMcpClient):
+            list_calls = 0
+
+            async def list_tools(self) -> list[Any]:
+                self.list_calls += 1
+                saved = list(self.tools)
+                if self.list_started is not None:
+                    self.list_started.set()
+                if self.list_gate is not None:
+                    await self.list_gate.wait()
+                current, self.tools = self.tools, saved
+                try:
+                    return await FakeMcpClient(slug=self.slug, tools=saved).list_tools()
+                finally:
+                    self.tools = current
+
+        clock = _FakeClock()
+        client = SnapshotGatedClient(
+            slug="linear", tools=[("list_issues", "List issues", True)]
+        )
+        pool = McpConnectionPool(
+            client_factory=lambda _srv, _hdrs: client,
+            tools_cache_ttl=900.0,
+            clock=clock,
+        )
+        self.addAsyncCleanup(pool.close_all)
+        server = _make_http_server()
+
+        first = await pool.ensure_connected(server)
+        self.assertEqual([t.name for t in first.tools], ["list_issues"])
+        self.assertEqual(client.list_calls, 1)
+
+        # Expire TTL so caller 1 enters `_fetch_client_tools` under the server lock.
+        clock.now += 950.0
+        client.list_started = asyncio.Event()
+        client.list_gate = asyncio.Event()
+        refresh_task = asyncio.create_task(pool.ensure_connected(server))
+        await asyncio.wait_for(client.list_started.wait(), timeout=1.0)
+
+        # Mutate upstream tools and invalidate while caller 1's stale fetch is in flight.
+        client.tools = [
+            ("create_issue", "Create issue", False),
+            ("list_issues", "List issues", True),
+        ]
+        pool.invalidate_tools_cache(server.id)
+        queued_caller = asyncio.create_task(pool.ensure_connected(server))
+        await asyncio.sleep(0)
+
+        gate = client.list_gate
+        client.list_gate = None
+        client.list_started = None
+        gate.set()
+        stale_res = await refresh_task
+        post_update = await queued_caller
+
+        self.assertEqual([t.name for t in stale_res.tools], ["list_issues"])
+        self.assertEqual(client.list_calls, 3)
+        self.assertEqual(
+            [t.name for t in post_update.tools], ["create_issue", "list_issues"]
+        )
+        self.assertIsNotNone(post_update.tools_fetched_at)
+
 
 if __name__ == "__main__":
     unittest.main()

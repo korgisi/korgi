@@ -447,6 +447,60 @@ class TestOpenRouterHttp2PoolAndLifespan(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(resource_warnings, [])
 
+    async def test_lifespan_startup_failure_cancels_prewarm_and_closes_client(
+        self,
+    ) -> None:
+        gate = asyncio.Event()
+        started = asyncio.Event()
+        captured_clients: list[httpx.AsyncClient] = []
+
+        class HangingModelsTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(
+                self, request: httpx.Request
+            ) -> httpx.Response:
+                started.set()
+                await gate.wait()
+                return httpx.Response(200, json={"data": []})
+
+        openrouter = OpenRouterClient(
+            "sk-or-test",
+            transport=HangingModelsTransport(),
+        )
+
+        async def failing_startup() -> None:
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            captured_clients.append(openrouter.http_client)
+            raise RuntimeError("startup hook failed")
+
+        scheduler = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        app = create_app(
+            _make_settings(),
+            engine=create_async_engine("sqlite+aiosqlite://"),
+            scheduler=scheduler,
+            run_engine=MagicMock(recover=AsyncMock(), shutdown=AsyncMock()),
+            openrouter=openrouter,
+            on_startup=failing_startup,
+        )
+
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", ResourceWarning)
+            with self.assertRaisesRegex(RuntimeError, "startup hook failed"):
+                async with app.router.lifespan_context(app):
+                    pass
+
+            self.assertEqual(len(captured_clients), 1)
+            self.assertTrue(captured_clients[0].is_closed)
+            self.assertIsNone(openrouter._prewarm_task)
+            self.assertIsNone(openrouter._fetch_task)
+            self.assertIsNone(get_openrouter())
+            self.assertIsNone(get_openrouter_provider())
+            scheduler.stop.assert_not_awaited()
+
+        resource_warnings = [
+            w for w in caught_warnings if issubclass(w.category, ResourceWarning)
+        ]
+        self.assertEqual(resource_warnings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

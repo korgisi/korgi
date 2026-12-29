@@ -79,33 +79,38 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         setup_telemetry(fastapi_app)
-        configure_secrets(settings.secret_key.get_secret_value())
-        configure_run_limits(settings.run_limits)
-        configure_goal_limits(settings.goal_limits)
-        configure_compaction_limits(settings.compaction_limits)
-        configure_openrouter_attribution(settings.openrouter_attribution_enabled)
-        configure_reasoning_effort(settings.openrouter_reasoning_effort)
-        configure_openrouter(openrouter)
-        if isinstance(openrouter, OpenRouterClient):
-            openrouter.start_prewarm()
-        configure_mcp_pool(mcp_pool)
-        configure_push_relay(
-            settings.push_relay_url,
-            settings.push_relay_secret.get_secret_value()
-            if settings.push_relay_secret is not None
-            else None,
-        )
-        if on_startup is not None:
-            await on_startup()
-        await run_engine.recover()
-        if queue is not None:
-            await queue.open_async()
-        await scheduler.start()
+        queue_opened = False
+        scheduler_started = False
         try:
+            configure_secrets(settings.secret_key.get_secret_value())
+            configure_run_limits(settings.run_limits)
+            configure_goal_limits(settings.goal_limits)
+            configure_compaction_limits(settings.compaction_limits)
+            configure_openrouter_attribution(settings.openrouter_attribution_enabled)
+            configure_reasoning_effort(settings.openrouter_reasoning_effort)
+            configure_openrouter(openrouter)
+            if isinstance(openrouter, OpenRouterClient):
+                openrouter.start_prewarm()
+            configure_mcp_pool(mcp_pool)
+            configure_push_relay(
+                settings.push_relay_url,
+                settings.push_relay_secret.get_secret_value()
+                if settings.push_relay_secret is not None
+                else None,
+            )
+            if on_startup is not None:
+                await on_startup()
+            await run_engine.recover()
+            if queue is not None:
+                await queue.open_async()
+                queue_opened = True
+            await scheduler.start()
+            scheduler_started = True
             yield
         finally:
-            await scheduler.stop()
-            if queue is not None:
+            if scheduler_started:
+                await scheduler.stop()
+            if queue is not None and queue_opened:
                 await queue.close_async()
             await run_engine.shutdown()
             await mcp_pool.close_all()

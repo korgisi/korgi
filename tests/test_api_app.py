@@ -3,14 +3,16 @@
 import unittest
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from auth_fakes import ADMIN_SETTINGS
+from fastapi.testclient import TestClient
+import httpx
 from openrouter_fakes import OPENROUTER_SETTINGS
 from secret_fakes import SECRET_SETTINGS
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
+from src.core.openrouter import OpenRouterClient
 from src.core.scheduler import Scheduler
 from src.core.settings import Settings
 from src.runs.engine import RunEngine
@@ -33,6 +35,13 @@ def make_client(
     engine: AsyncEngine | None = None,
     **kwargs: object,
 ) -> TestClient:
+    if "openrouter" not in kwargs:
+        kwargs["openrouter"] = OpenRouterClient(
+            "sk-or-test",
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"data": []})
+            ),
+        )
     app = create_app(
         settings or make_settings(),
         engine=engine or create_async_engine("sqlite+aiosqlite://"),

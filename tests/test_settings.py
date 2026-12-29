@@ -53,11 +53,15 @@ class TestSettings(unittest.TestCase):
 
     def test_openrouter_reasoning_effort_validation(self) -> None:
         self.assertEqual(
-            make(database_url="postgres://db/app", openrouter_reasoning_effort="  HIGH ").openrouter_reasoning_effort,
+            make(
+                database_url="postgres://db/app", openrouter_reasoning_effort="  HIGH "
+            ).openrouter_reasoning_effort,
             "high",
         )
         self.assertEqual(
-            make(database_url="postgres://db/app", openrouter_reasoning_effort="   ").openrouter_reasoning_effort,
+            make(
+                database_url="postgres://db/app", openrouter_reasoning_effort="   "
+            ).openrouter_reasoning_effort,
             "medium",
         )
         with self.assertRaises(ValidationError):
@@ -499,17 +503,21 @@ class TestSettings(unittest.TestCase):
                 make(database_url="x", **bad)
 
     def test_mcp_tools_ttl_seconds_defaults_and_overrides(self) -> None:
-        self.assertEqual(make(database_url="x").mcp_tools_ttl_seconds, 900)
-        self.assertEqual(
-            make(database_url="x", mcp_tools_ttl_seconds=" ").mcp_tools_ttl_seconds,
-            900,
-        )
-        self.assertEqual(
-            make(database_url="x", mcp_tools_ttl_seconds="120").mcp_tools_ttl_seconds,
-            120,
-        )
-        with self.assertRaises(ValidationError):
-            make(database_url="x", mcp_tools_ttl_seconds=-1)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MCP_TOOLS_TTL_SECONDS", None)
+            self.assertEqual(make(database_url="x").mcp_tools_ttl_seconds, 900)
+            self.assertEqual(
+                make(database_url="x", mcp_tools_ttl_seconds=" ").mcp_tools_ttl_seconds,
+                900,
+            )
+            self.assertEqual(
+                make(
+                    database_url="x", mcp_tools_ttl_seconds="120"
+                ).mcp_tools_ttl_seconds,
+                120,
+            )
+            with self.assertRaises(ValidationError):
+                make(database_url="x", mcp_tools_ttl_seconds=-1)
 
 
 if __name__ == "__main__":
