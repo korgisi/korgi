@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-from src.core.chat_model import openrouter_model, small_model
+from src.core.chat_model import agent_run_model, small_model
 from src.core.realtime import publish_chat_updated
 from src.domain.chat.repository import ChatRepository
 from src.workflow.agents import chat_title_agent
@@ -43,9 +43,10 @@ async def generate_chat_title(*, chat_id: str, user_id: str, text: str) -> None:
     if not text:
         return
     try:
-        result = await chat_title_agent().run(
+        agent = chat_title_agent()
+        result = await agent.run(
             f"Message: {text[:MAX_PROMPT_CHARS]}",
-            model=openrouter_model(small_model()),
+            model=agent_run_model(agent, small_model()),
         )
         title = clean_title(result.output)
         if not title:

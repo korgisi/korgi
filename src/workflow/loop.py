@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 
-from src.core.chat_model import openrouter_model
+from src.core.chat_model import agent_run_model
 from src.core.run_limits import default_run_limits
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
@@ -46,6 +46,7 @@ from src.domain.chat_run.models import (
     STOP_USER_ABORT,
 )
 from src.workflow.compaction import (
+    bound_tool_outputs,
     compact_messages,
     context_threshold_tokens,
     effective_prune_protect_tokens,
@@ -207,9 +208,14 @@ async def run_step_loop(
         usage_model_name, override=deps.context_length
     )
     protect_tokens = effective_prune_protect_tokens(
-        context_length, deps.prune_protect_tokens
+        context_length,
+        deps.prune_protect_tokens,
+        max_context_tokens=deps.max_context_tokens,
     )
-    threshold = context_threshold_tokens(context_length)
+    threshold = context_threshold_tokens(
+        context_length,
+        max_context_tokens=deps.max_context_tokens,
+    )
     last_step_tokens = 0
     compacted_since_last_step = False
 
@@ -296,6 +302,7 @@ async def run_step_loop(
                     initial_history = [summary_msg]
                     compacted_since_last_step = True
 
+    agent = agent_factory()
     prior_in, prior_out, prior_cr, prior_cw = usage_totals(deps.usage_collector)
     iter_kwargs: dict[str, Any] = {
         "usage": RunUsage(
@@ -310,7 +317,9 @@ async def run_step_loop(
         ),
     }
     if usage_model_name:
-        iter_kwargs["model"] = openrouter_model(usage_model_name)
+        resolved_model = agent_run_model(agent, usage_model_name)
+        if resolved_model is not None:
+            iter_kwargs["model"] = resolved_model
     if deps.deferred_tool_results is not None:
         iter_kwargs["deferred_tool_results"] = deps.deferred_tool_results
     if deps.toolsets:
@@ -322,7 +331,7 @@ async def run_step_loop(
 
     consecutive_goal_nudges = 0
 
-    async with agent_factory().iter(
+    async with agent.iter(
         None if deps.resuming else prompt,
         message_history=initial_history or None,
         deps=RunDeps(
@@ -591,7 +600,11 @@ async def run_step_loop(
                         reason=STOP_TIMEOUT,
                     )
                     if skipped is not None:
-                        completed_steps.append(skipped)
+                        bounded_skipped, _ = bound_tool_outputs(
+                            skipped,
+                            max_chars=deps.tool_output_max_chars,
+                        )
+                        completed_steps.append(bounded_skipped)
                         await persist_now()
                     return await stop_with_notice(STOP_TIMEOUT, TIMEOUT_NOTICE)
                 except UnexpectedModelBehavior:
@@ -606,7 +619,11 @@ async def run_step_loop(
                         reason=STOP_ERROR,
                     )
                     if skipped is not None:
-                        completed_steps.append(skipped)
+                        bounded_skipped, _ = bound_tool_outputs(
+                            skipped,
+                            max_chars=deps.tool_output_max_chars,
+                        )
+                        completed_steps.append(bounded_skipped)
                         await persist_now()
                     return await stop_with_notice(STOP_ERROR, TOOL_FAILURES_NOTICE)
 
@@ -617,6 +634,12 @@ async def run_step_loop(
                         if len(history_after) > history_len_before and isinstance(
                             history_after[-1], ModelRequest
                         ):
+                            bounded_request, truncated_count = bound_tool_outputs(
+                                history_after[-1],
+                                max_chars=deps.tool_output_max_chars,
+                            )
+                            if truncated_count:
+                                history_after[-1] = bounded_request
                             completed_steps.append(history_after[-1])
                             await persist_now()
                         pending_requests = extract_pending_requests(end_output)
@@ -646,6 +669,17 @@ async def run_step_loop(
 
                 if Agent.is_model_request_node(next_node):
                     await deps.faults.checkpoint(AFTER_TOOL_BEFORE_STORE, deps.run_id)
+                    bounded_request, truncated_count = bound_tool_outputs(
+                        next_node.request,
+                        max_chars=deps.tool_output_max_chars,
+                    )
+                    if truncated_count:
+                        next_node = ModelRequestNode(request=bounded_request)
+                        logger.info(
+                            "Truncated %d oversized tool output(s) for run_id=%s",
+                            truncated_count,
+                            deps.run_id,
+                        )
                     completed_steps.append(next_node.request)
                     await persist_now()
                     if deferred_trailing_user_requests:
@@ -672,6 +706,7 @@ async def run_step_loop(
                         ),
                         estimated_history_tokens=estimate_messages_tokens(full_context),
                         context_length=context_length,
+                        max_context_tokens=deps.max_context_tokens,
                     )
                     needs_compaction = False
                     if over_threshold:

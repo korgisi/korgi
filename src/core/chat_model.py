@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic_ai.models import Model
 from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.settings import ModelSettings
@@ -55,6 +56,14 @@ def openrouter_model(
     if active_provider is not None and "/" in bare:
         return OpenRouterModel(bare, provider=active_provider)
     return to_openrouter_model(bare)
+
+
+def agent_run_model(agent: Any, model_id: str) -> OpenRouterModel | str | None:
+    """Resolve `model_id` through the shared OpenRouter provider unless `agent`
+    already carries a concrete `Model` instance (e.g. `ScriptedModel` in scenarios)."""
+    if isinstance(getattr(agent, "model", None), Model):
+        return None
+    return openrouter_model(model_id)
 
 
 def default_chat_model() -> str:

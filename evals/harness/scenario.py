@@ -214,6 +214,11 @@ class Scenario:
     routine_limit: int | None = None
     client_capabilities: list[str] = field(default_factory=list)
     scheduled_trigger: dict[str, Any] | None = None
+    context_length: int | None = None
+    max_context_tokens: int | None = None
+    prune_protect_tokens: int | None = None
+    tool_output_max_chars: int | None = None
+    compaction_summary: str | None = None
     fail_at_checkpoint: str | None = None
 
     @property
@@ -270,6 +275,7 @@ class ScenarioRun:
     goal_verified: bool = False
     goal_completion_summary: str | None = None
     goal_verifier_calls: int = 0
+    compaction_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -374,6 +380,31 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 client_capabilities=[
                     str(item) for item in raw.get("client_capabilities", [])
                 ],
+                context_length=(
+                    int(raw["context_length"])
+                    if raw.get("context_length") is not None
+                    else None
+                ),
+                max_context_tokens=(
+                    int(raw["max_context_tokens"])
+                    if raw.get("max_context_tokens") is not None
+                    else None
+                ),
+                prune_protect_tokens=(
+                    int(raw["prune_protect_tokens"])
+                    if raw.get("prune_protect_tokens") is not None
+                    else None
+                ),
+                tool_output_max_chars=(
+                    int(raw["tool_output_max_chars"])
+                    if raw.get("tool_output_max_chars") is not None
+                    else None
+                ),
+                compaction_summary=(
+                    str(raw["compaction_summary"])
+                    if raw.get("compaction_summary") is not None
+                    else None
+                ),
                 fail_at_checkpoint=(
                     str(raw["fail_at_checkpoint"])
                     if raw.get("fail_at_checkpoint") is not None
@@ -1067,6 +1098,10 @@ def _deps(
         goal_active=goal_active,
         goal_verifier=goal_verifier,
         client_capabilities=tuple(scenario.client_capabilities),
+        context_length=scenario.context_length,
+        max_context_tokens=scenario.max_context_tokens,
+        prune_protect_tokens=scenario.prune_protect_tokens,
+        tool_output_max_chars=scenario.tool_output_max_chars,
         faults=(
             FailAt(scenario.fail_at_checkpoint)
             if scenario.fail_at_checkpoint and not resuming
@@ -1548,6 +1583,24 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             stack.enter_context(
                 patch("src.tools.memory.MAX_MEMORIES_PER_USER", scenario.memory_limit)
             )
+        compaction_summary = (
+            scenario.compaction_summary
+            if scenario.compaction_summary is not None
+            else "Compacted conversation summary."
+        )
+
+        def _scenario_compaction_agent() -> Agent[None, str]:
+            return Agent(
+                ScriptedModel([ScriptedTurn(text=compaction_summary)]),
+                name="compaction",
+            )
+
+        stack.enter_context(
+            patch(
+                "src.workflow.compaction.compaction_agent",
+                side_effect=_scenario_compaction_agent,
+            )
+        )
         async def _reconcile_cutoff_artifacts(
             messages_to_check: Sequence[ModelMessage],
             *,
@@ -1916,6 +1969,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     todo_events: list[dict[str, Any]] = []
     artifact_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
+    compaction_events: list[dict[str, Any]] = []
     while not queue.empty():
         item = queue.get_nowait()
         if item is not None:
@@ -1927,10 +1981,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 artifact_events.append(parsed["data"])
             elif parsed.get("type") == "data-bot-call":
                 bot_call_events.append(parsed["data"])
+            elif parsed.get("type") == "data-compaction":
+                compaction_events.append(parsed["data"])
     run.stream_types = stream
     run.todo_events = todo_events
     run.artifact_events = artifact_events
     run.bot_call_events = bot_call_events
+    run.compaction_events = compaction_events
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
@@ -2088,6 +2145,16 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         compare("final_todos", actual_todos)
     if "todo_events_count" in expect:
         compare("todo_events_count", len(run.todo_events))
+    if "compaction_events_count" in expect:
+        compare(
+            "compaction_events_count",
+            sum(1 for ev in run.compaction_events if ev.get("status") == "end"),
+        )
+    if "compaction_statuses" in expect:
+        compare(
+            "compaction_statuses",
+            [ev.get("status") for ev in run.compaction_events],
+        )
     if "artifact_events_count" in expect:
         compare("artifact_events_count", len(run.artifact_events))
     if "data_parts_count" in expect:

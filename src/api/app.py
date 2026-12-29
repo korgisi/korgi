@@ -24,7 +24,11 @@ from src.core.openrouter import (
 )
 from src.core.push import close_push_client, configure_push_relay
 from src.core.realtime import UserEventHub, user_events
-from src.core.run_limits import configure_goal_limits, configure_run_limits
+from src.core.run_limits import (
+    configure_compaction_limits,
+    configure_goal_limits,
+    configure_run_limits,
+)
 from src.core.scheduler import Scheduler
 from src.core.secrets import SecretStore, configure_secrets
 from src.core.settings import Settings
@@ -77,6 +81,7 @@ def create_app(
         configure_secrets(settings.secret_key.get_secret_value())
         configure_run_limits(settings.run_limits)
         configure_goal_limits(settings.goal_limits)
+        configure_compaction_limits(settings.compaction_limits)
         configure_openrouter_attribution(settings.openrouter_attribution_enabled)
         configure_openrouter(openrouter)
         if isinstance(openrouter, OpenRouterClient):

@@ -96,8 +96,12 @@ class WorkflowDeps:
     context_length: int | None = None
     """Optional override for the model's context length in tokens; None looks
     up the OpenRouter models cache (with a default fallback)."""
+    max_context_tokens: int | None = None
+    """Optional override for the active context compaction cap in tokens."""
     prune_protect_tokens: int | None = None
     """Optional override for how many recent tool-output tokens pruning keeps."""
+    tool_output_max_chars: int | None = None
+    """Optional override for the per-tool-return truncation limit in chars."""
     limits: RunLimits | None = None
     """Per-run step/token/cost/wall-clock limits; None falls back to config defaults."""
     child_limits: RunLimits | None = None

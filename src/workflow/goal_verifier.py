@@ -21,7 +21,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
-from src.core.chat_model import openrouter_model, small_model
+from src.core.chat_model import agent_run_model, small_model
 from src.workflow.payloads import build_agent_call_usage
 
 logger = logging.getLogger(__name__)
@@ -124,7 +124,8 @@ async def verify_goal_completion(
         f"Proposed completion summary:\n{summary.strip()}\n\n"
         f"Recorded evidence:\n{evidence}"
     )
-    result = await goal_verifier_agent().run(prompt, model=openrouter_model(model_name))
+    agent = goal_verifier_agent()
+    result = await agent.run(prompt, model=agent_run_model(agent, model_name))
     if usage_collector is not None:
         usage_collector.append(
             build_agent_call_usage(
