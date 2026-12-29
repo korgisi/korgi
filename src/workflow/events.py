@@ -19,28 +19,14 @@ Contract:
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
-import time
-import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Literal
+from collections.abc import AsyncIterator, Sequence
 
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
-    ModelMessage,
-    ModelResponse,
-    PartDeltaEvent,
-    PartEndEvent,
-    PartStartEvent,
     RetryPromptPart,
-    TextPart,
-    TextPartDelta,
-    ThinkingPart,
-    ThinkingPartDelta,
     ToolReturnPart,
 )
 
@@ -448,192 +434,6 @@ def jsonable_tool_output(part: ToolReturnPart | RetryPromptPart) -> object:
     return items
 
 
-async def emit_text_notice(
-    notice: str,
-    *,
-    final_text_collector: list[str],
-    on_text_start: Callable[[str], Awaitable[None]] | None = None,
-    on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
-    on_text_end: Callable[[str], Awaitable[None]] | None = None,
-) -> str:
-    """Stream a readable notice to the client and return the rendered text."""
-    has_prior_text = bool("".join(final_text_collector).strip())
-    rendered = f"\n\n{notice}" if has_prior_text else notice
-    if on_text_delta is not None:
-        text_id = str(uuid.uuid4())
-        if on_text_start is not None:
-            await on_text_start(text_id)
-        await on_text_delta(text_id, rendered)
-        if on_text_end is not None:
-            await on_text_end(text_id)
-    else:
-        final_text_collector.append(rendered)
-    return rendered
-
-
-def collect_response_text(messages: Sequence[ModelMessage]) -> str:
-    """Concatenate `TextPart`s across `ModelResponse` steps with paragraph breaks."""
-    result = ""
-    for msg in messages:
-        if not isinstance(msg, ModelResponse):
-            continue
-        chunk = "".join(
-            part.content
-            for part in msg.parts
-            if isinstance(part, TextPart) and part.content
-        )
-        if not chunk:
-            continue
-        if not result:
-            result = chunk
-        elif not result.strip() or not chunk.strip():
-            result += chunk
-        else:
-            result = f"{result.rstrip()}\n\n{chunk.lstrip('\n')}"
-    return result
-
-
-DEFAULT_STREAM_DEBOUNCE_SECONDS = 0.012
-
-
-@dataclass
-class _StreamingPartState:
-    kind: Literal["text", "reasoning"]
-    part_id: str
-    started: bool = False
-    ended: bool = False
-    pending: list[str] = field(default_factory=list)
-    last_flush: float = 0.0
-
-
-async def stream_model_text(
-    node,
-    run_ctx,
-    *,
-    abort_event,
-    on_text_start: Callable[[str], Awaitable[None]] | None = None,
-    on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
-    on_text_end: Callable[[str], Awaitable[None]] | None = None,
-    on_reasoning_start: Callable[[str], Awaitable[None]] | None = None,
-    on_reasoning_delta: Callable[[str, str], Awaitable[None]] | None = None,
-    on_reasoning_end: Callable[[str], Awaitable[None]] | None = None,
-    collected: list[str] | None = None,
-    debounce_by: float = DEFAULT_STREAM_DEBOUNCE_SECONDS,
-    clock: Callable[[], float] = time.monotonic,
-) -> list[str]:
-    """Stream text and reasoning deltas from a `ModelRequestNode`, emitting start/delta/end."""
-    parts = collected if collected is not None else []
-    if on_text_delta is None and on_reasoning_delta is None:
-        return parts
-
-    active: dict[int, _StreamingPartState] = {}
-
-    async def flush_part(state: _StreamingPartState) -> None:
-        if not state.pending:
-            return
-        chunk = "".join(state.pending)
-        state.pending.clear()
-        if not chunk:
-            return
-        if state.kind == "text":
-            if on_text_delta is None:
-                return
-            if not state.started:
-                if on_text_start is not None:
-                    await on_text_start(state.part_id)
-                state.started = True
-            await on_text_delta(state.part_id, chunk)
-        else:
-            if on_reasoning_delta is None:
-                return
-            if not state.started:
-                if on_reasoning_start is not None:
-                    await on_reasoning_start(state.part_id)
-                state.started = True
-            await on_reasoning_delta(state.part_id, chunk)
-        state.last_flush = clock()
-
-    async def end_part(state: _StreamingPartState) -> None:
-        if state.ended:
-            return
-        state.ended = True
-        if not state.started:
-            return
-        if state.kind == "text":
-            if on_text_end is not None:
-                await on_text_end(state.part_id)
-        elif on_reasoning_end is not None:
-            await on_reasoning_end(state.part_id)
-
-    async def queue_delta(state: _StreamingPartState, delta: str) -> None:
-        if abort_event.is_set():
-            raise asyncio.CancelledError
-        if not delta:
-            return
-        if state.kind == "text":
-            parts.append(delta)
-        state.pending.append(delta)
-        if not state.started or debounce_by <= 0 or (clock() - state.last_flush) >= debounce_by:
-            await flush_part(state)
-
-    async with node.stream(run_ctx) as request_stream:
-        try:
-            async for event in request_stream:
-                if isinstance(event, PartStartEvent):
-                    if isinstance(event.part, TextPart) and on_text_delta is not None:
-                        state = _StreamingPartState(kind="text", part_id=str(uuid.uuid4()))
-                        active[event.index] = state
-                        if event.part.content:
-                            await queue_delta(state, event.part.content)
-                    elif (
-                        isinstance(event.part, ThinkingPart)
-                        and on_reasoning_delta is not None
-                    ):
-                        state = _StreamingPartState(
-                            kind="reasoning", part_id=str(uuid.uuid4())
-                        )
-                        active[event.index] = state
-                        if event.part.content:
-                            await queue_delta(state, event.part.content)
-                elif isinstance(event, PartDeltaEvent):
-                    if isinstance(event.delta, TextPartDelta) and on_text_delta is not None:
-                        state = active.get(event.index)
-                        if state is None:
-                            state = _StreamingPartState(
-                                kind="text", part_id=str(uuid.uuid4())
-                            )
-                            active[event.index] = state
-                        if event.delta.content_delta:
-                            await queue_delta(state, event.delta.content_delta)
-                    elif (
-                        isinstance(event.delta, ThinkingPartDelta)
-                        and on_reasoning_delta is not None
-                    ):
-                        state = active.get(event.index)
-                        if state is None:
-                            state = _StreamingPartState(
-                                kind="reasoning", part_id=str(uuid.uuid4())
-                            )
-                            active[event.index] = state
-                        if event.delta.content_delta:
-                            await queue_delta(state, event.delta.content_delta)
-                elif isinstance(event, PartEndEvent):
-                    state = active.get(event.index)
-                    if state is not None and not state.ended:
-                        await flush_part(state)
-                        await end_part(state)
-
-            for state in active.values():
-                if not state.ended:
-                    await flush_part(state)
-                    await end_part(state)
-        finally:
-            for state in active.values():
-                if not state.ended:
-                    await end_part(state)
-    return parts
-
-
 async def stream_tool_events(
     node,  # noqa: ANN001 — CallToolsNode has a generic deps/output type
     run_ctx,  # noqa: ANN001 — agent run context with generic deps/output
@@ -695,5 +495,3 @@ async def stream_tool_events(
                         }
                     )
                 )
-
-

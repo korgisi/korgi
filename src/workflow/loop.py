@@ -3,7 +3,8 @@ persistence, explicit post-step decisions, and limit enforcement.
 
 Step-decision policy lives in `src.workflow.step_decision`, crash-safe resume
 and tool-recovery helpers live in `src.workflow.resume`, usage helpers live in
-`src.workflow.payloads`, and stream/text helpers live in `src.workflow.events`.
+`src.workflow.payloads`, custom UI event helpers live in `src.workflow.events`,
+and model text/reasoning stream helpers live in `src.workflow.streaming`.
 """
 
 from __future__ import annotations
@@ -57,10 +58,7 @@ from src.workflow.compaction import (
     response_context_tokens,
 )
 from src.workflow.events import (
-    collect_response_text,
     emit_compaction,
-    emit_text_notice,
-    stream_model_text,
     stream_tool_events,
 )
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
@@ -87,6 +85,11 @@ from src.workflow.step_decision import (
     check_tool_execution_limits,
     classify_usage_limit_error,
     decide_next_step,
+)
+from src.workflow.streaming import (
+    collect_response_text,
+    emit_text_notice,
+    stream_model_text,
 )
 from src.workflow.tool_guards import repeats_identical_tool_call
 

@@ -31,10 +31,10 @@ from src.domain.chat_run.models import (
     STOP_USER_ABORT,
 )
 from src.tools.task import SubagentType, TaskResult
-from src.workflow.events import collect_response_text
 from src.workflow.loop import run_step_loop
 from src.workflow.state import WorkflowDeps
 from src.workflow.step_decision import StepLoopResult
+from src.workflow.streaming import collect_response_text
 from src.workflow.subagent_lifecycle import (
     PERSIST_FINALIZE_ERROR,
     ChildRunLifecycle,
