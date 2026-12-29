@@ -106,6 +106,14 @@ class TestWorkflowAgents(unittest.TestCase):
 
         self.assertEqual(compaction_kwargs["name"], "compaction")
         self.assertEqual(compaction_kwargs["system_prompt"], prompts.COMPACTION)
+        self.assertEqual(
+            compaction_kwargs["model_settings"]["extra_headers"]["HTTP-Referer"],
+            "https://korgi.si",
+        )
+        self.assertEqual(
+            compaction_kwargs["model_settings"]["extra_headers"]["X-OpenRouter-Title"],
+            "Korgi",
+        )
 
     def test_removed_features_are_gone_from_the_prompt(self) -> None:
         for removed in ("blueprint", "docx", "send_email", "web_search", "web_extract"):

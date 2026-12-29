@@ -35,6 +35,7 @@ from typing import Annotated
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext
 
+from src.core.chat_model import openrouter_model_settings
 from src.core.mime import (
     is_text_mime,
     multimodal_wrapper_for,
@@ -95,7 +96,9 @@ def _get_retrieval_agent() -> Agent:
             "%s instantiating retrieval agent model=%s", _LOG_PREFIX, RETRIEVAL_MODEL
         )
         _retrieval_agent = Agent(
-            RETRIEVAL_MODEL, system_prompt=_RETRIEVAL_SYSTEM_PROMPT
+            RETRIEVAL_MODEL,
+            system_prompt=_RETRIEVAL_SYSTEM_PROMPT,
+            model_settings=openrouter_model_settings(),
         )
     return _retrieval_agent
 

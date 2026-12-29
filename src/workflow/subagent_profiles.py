@@ -9,11 +9,10 @@ from typing import Any, Literal, Self
 
 from pydantic_ai import Agent, DeferredToolRequests, ModelRetry, RunContext
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 
-from src.core.chat_model import default_chat_model
+from src.core.chat_model import default_chat_model, openrouter_model_settings
 from src.deps import RunDeps
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
@@ -188,7 +187,7 @@ def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolR
         prepare_tools=hide_incognito_tools,
         capabilities=[ToolErrorRepair()],
         instructions=spec.instructions,
-        model_settings=ModelSettings(parallel_tool_calls=True),
+        model_settings=openrouter_model_settings(parallel_tool_calls=True),
     )
     agent.instructions(_current_datetime_with_timezone_prompt)
     return agent

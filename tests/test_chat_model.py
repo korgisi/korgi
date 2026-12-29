@@ -8,8 +8,15 @@ from src.core.chat_model import (
     chat_model_id,
     configure_models,
     default_chat_model,
+    openrouter_model_settings,
     small_model,
     to_openrouter_model,
+)
+from src.core.openrouter import (
+    OPENROUTER_APP_CATEGORIES,
+    OPENROUTER_APP_TITLE,
+    OPENROUTER_APP_URL,
+    configure_openrouter_attribution,
 )
 
 
@@ -56,6 +63,29 @@ class TestChatModelId(unittest.TestCase):
     def test_omitted_falls_back_to_default(self) -> None:
         for model_id in (None, "", "  "):
             self.assertEqual(chat_model_id(model_id), DEFAULT_CHAT_MODEL_ID)
+
+
+class TestOpenrouterModelSettings(unittest.TestCase):
+    def tearDown(self) -> None:
+        configure_openrouter_attribution(True)
+
+    def test_includes_attribution_headers_by_default(self) -> None:
+        settings = openrouter_model_settings(parallel_tool_calls=True)
+        self.assertTrue(settings["parallel_tool_calls"])
+        self.assertEqual(
+            settings["extra_headers"],
+            {
+                "HTTP-Referer": OPENROUTER_APP_URL,
+                "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
+                "X-OpenRouter-Categories": OPENROUTER_APP_CATEGORIES,
+            },
+        )
+
+    def test_omits_extra_headers_when_attribution_disabled(self) -> None:
+        configure_openrouter_attribution(False)
+        settings = openrouter_model_settings(parallel_tool_calls=True)
+        self.assertTrue(settings["parallel_tool_calls"])
+        self.assertNotIn("extra_headers", settings)
 
 
 if __name__ == "__main__":

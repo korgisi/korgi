@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     s3_public_endpoint: str | None = None
     s3_force_path_style: bool = False
     openrouter_api_key: SecretStr
+    openrouter_attribution_enabled: bool = True
     secret_key: SecretStr
     default_model: str = Field(default=DEFAULT_CHAT_MODEL_ID, min_length=1)
     small_model: str = Field(default=DEFAULT_SMALL_MODEL_ID, min_length=1)
@@ -150,6 +151,13 @@ class Settings(BaseSettings):
     def _check_openrouter_api_key(cls, value: SecretStr) -> SecretStr:
         if not value.get_secret_value():
             raise ValueError("must not be empty")
+        return value
+
+    @field_validator("openrouter_attribution_enabled", mode="before")
+    @classmethod
+    def _blank_openrouter_attribution_is_true(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return True
         return value
 
     @field_validator("secret_key", mode="before")

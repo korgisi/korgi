@@ -21,11 +21,14 @@ from datetime import UTC, datetime
 from functools import cache
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_skills import SkillsCapability
 
-from src.core.chat_model import default_chat_model, small_model
+from src.core.chat_model import (
+    default_chat_model,
+    openrouter_model_settings,
+    small_model,
+)
 from src.core.config import SKILLS_DIR
 from src.core.openui import supports_openui
 from src.deps import RunDeps
@@ -114,7 +117,7 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
         # concurrently, so this cuts whole model round trips (the dominant
         # cost of a turn) rather than just tool wall-time. Providers that
         # don't support the flag ignore it.
-        model_settings=ModelSettings(parallel_tool_calls=True),
+        model_settings=openrouter_model_settings(parallel_tool_calls=True),
     )
     agent.instructions(_current_datetime_with_timezone_prompt)
     agent.instructions(_context_instructions)
@@ -129,6 +132,7 @@ def compaction_agent() -> Agent[None, str]:
         small_model(),
         name="compaction",
         system_prompt=prompts.COMPACTION,
+        model_settings=openrouter_model_settings(),
     )
 
 
@@ -147,6 +151,7 @@ def error_explanation_agent() -> Agent[None, str]:
         small_model(),
         name="error_explanation",
         system_prompt=prompts.ERROR_EXPLANATION,
+        model_settings=openrouter_model_settings(),
     )
 
 
@@ -157,6 +162,7 @@ def chat_title_agent() -> Agent[None, str]:
         small_model(),
         name="chat_title",
         system_prompt=prompts.CHAT_TITLE,
+        model_settings=openrouter_model_settings(),
     )
 
 
@@ -168,4 +174,5 @@ def goal_verifier_agent() -> Agent[None, GoalVerification]:
         name="goal_verifier",
         output_type=GoalVerification,
         system_prompt=prompts.GOAL_VERIFIER,
+        model_settings=openrouter_model_settings(),
     )
