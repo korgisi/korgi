@@ -441,6 +441,19 @@ class TestSettings(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 make(database_url="x", **bad)
 
+    def test_mcp_tools_ttl_seconds_defaults_and_overrides(self) -> None:
+        self.assertEqual(make(database_url="x").mcp_tools_ttl_seconds, 900)
+        self.assertEqual(
+            make(database_url="x", mcp_tools_ttl_seconds=" ").mcp_tools_ttl_seconds,
+            900,
+        )
+        self.assertEqual(
+            make(database_url="x", mcp_tools_ttl_seconds="120").mcp_tools_ttl_seconds,
+            120,
+        )
+        with self.assertRaises(ValidationError):
+            make(database_url="x", mcp_tools_ttl_seconds=-1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 import httpx
@@ -54,7 +55,9 @@ class Upstream:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        response = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        response = (
+            self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        )
         if isinstance(response, Exception):
             raise response
         return response
@@ -121,10 +124,16 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
 
         models = await client.list_models()
 
-        self.assertEqual([m.id for m in models], ["~x-ai/grok-latest", "openrouter/auto"])
+        self.assertEqual(
+            [m.id for m in models], ["~x-ai/grok-latest", "openrouter/auto"]
+        )
         self.assertEqual(upstream.requests[0].url.path, "/api/v1/models")
-        self.assertEqual(upstream.requests[0].headers["authorization"], "Bearer sk-or-test")
-        self.assertEqual(upstream.requests[0].headers["http-referer"], OPENROUTER_APP_URL)
+        self.assertEqual(
+            upstream.requests[0].headers["authorization"], "Bearer sk-or-test"
+        )
+        self.assertEqual(
+            upstream.requests[0].headers["http-referer"], OPENROUTER_APP_URL
+        )
         self.assertEqual(
             upstream.requests[0].headers["x-openrouter-title"], OPENROUTER_APP_TITLE
         )
@@ -135,19 +144,27 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("x-openrouter-app-visibility", upstream.requests[0].headers)
 
     async def test_serves_the_cache_until_the_ttl_ends(self) -> None:
-        upstream = Upstream(models_response(GROK))
+        updated_grok = {**GROK, "name": "xAI: Grok v2"}
+        upstream = Upstream(models_response(GROK), models_response(updated_grok))
         clock = FakeClock()
         client = make_client(upstream, clock)
         self.addAsyncCleanup(client.aclose)
 
-        await client.list_models()
+        first = await client.list_models()
+        self.assertEqual([m.name for m in first], ["xAI: Grok"])
         clock.now += 99
         await client.list_models()
         self.assertEqual(len(upstream.requests), 1)
 
+        # Past TTL: returns the stale cached value immediately and refreshes in the background.
         clock.now += 2
-        await client.list_models()
+        stale = await client.list_models()
+        self.assertEqual([m.name for m in stale], ["xAI: Grok"])
+        assert client._fetch_task is not None
+        await client._fetch_task
         self.assertEqual(len(upstream.requests), 2)
+        refreshed = await client.list_models()
+        self.assertEqual([m.name for m in refreshed], ["xAI: Grok v2"])
 
     async def test_serves_the_last_list_when_a_refresh_fails(self) -> None:
         upstream = Upstream(models_response(GROK), httpx.Response(503))
@@ -158,13 +175,81 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
 
         clock.now += 101
         models = await client.list_models()
+        assert client._fetch_task is not None
+        await client._fetch_task
 
         self.assertEqual([m.id for m in models], ["~x-ai/grok-latest"])
         self.assertEqual(len(upstream.requests), 2)
-        # Retried soon, not after the full TTL.
-        clock.now += 61
+        # Backed off for MODELS_RETRY_SECONDS (60s), so calling at +30s does not retry yet.
+        clock.now += 30
         await client.list_models()
+        self.assertIsNone(client._fetch_task)
+        self.assertEqual(len(upstream.requests), 2)
+        # Retried once the 60s retry window passes, not after the full TTL.
+        clock.now += 31
+        await client.list_models()
+        assert client._fetch_task is not None
+        await client._fetch_task
         self.assertEqual(len(upstream.requests), 3)
+
+    async def test_expired_ttl_does_not_block_on_slow_upstream_and_deduplicates(
+        self,
+    ) -> None:
+        refresh_started = asyncio.Event()
+        refresh_gate = asyncio.Event()
+        calls = 0
+        updated_grok = {**GROK, "context_length": 1_000_000}
+
+        class GatedTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(
+                self, request: httpx.Request
+            ) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return models_response(GROK)
+                refresh_started.set()
+                await refresh_gate.wait()
+                return models_response(updated_grok)
+
+        clock = FakeClock()
+        client = OpenRouterClient(
+            "sk-or-test",
+            transport=GatedTransport(),
+            models_ttl=100,
+            clock=clock,
+        )
+        self.addAsyncCleanup(client.aclose)
+
+        self.assertEqual(await client.context_length_for("~x-ai/grok-latest"), 500000)
+        self.assertEqual(calls, 1)
+
+        # Expire TTL while the upstream /models endpoint is blocked behind refresh_gate.
+        clock.now += 150
+        stale_len = await asyncio.wait_for(
+            client.context_length_for("~x-ai/grok-latest"),
+            timeout=0.1,
+        )
+        self.assertEqual(stale_len, 500000)
+        concurrent_lists = await asyncio.wait_for(
+            asyncio.gather(*(client.list_models() for _ in range(8))),
+            timeout=0.1,
+        )
+        for items in concurrent_lists:
+            self.assertEqual(items[0].context_length, 500000)
+
+        await asyncio.wait_for(refresh_started.wait(), timeout=1.0)
+        # Only one deduplicated background refresh was started despite 9 stale reads.
+        self.assertEqual(calls, 2)
+        self.assertFalse(refresh_gate.is_set())
+
+        refresh_gate.set()
+        if client._fetch_task is not None:
+            await client._fetch_task
+        self.assertEqual(
+            await client.context_length_for("~x-ai/grok-latest"), 1_000_000
+        )
+        self.assertEqual(calls, 2)
 
     async def test_raises_when_there_is_no_list_yet(self) -> None:
         for response in (
@@ -198,15 +283,21 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
             await client.context_length_for("openrouter:~x-ai/grok-latest"), 500000
         )
         self.assertEqual(
-            await client.context_length_for("openrouter:~x-ai/grok-latest:nitro"), 500000
+            await client.context_length_for("openrouter:~x-ai/grok-latest:nitro"),
+            500000,
         )
         self.assertIsNone(await client.context_length_for("a/b"))
         self.assertIsNone(await client.context_length_for("unknown/model"))
         self.assertEqual(len(upstream.requests), 1)
 
-        # Cached map refreshes when the TTL expires.
+        # Past TTL: serves cached context length immediately and updates once SWR finishes.
         clock.now += 101
-        self.assertEqual(await client.context_length_for("~x-ai/grok-latest"), 1_000_000)
+        self.assertEqual(await client.context_length_for("~x-ai/grok-latest"), 500000)
+        assert client._fetch_task is not None
+        await client._fetch_task
+        self.assertEqual(
+            await client.context_length_for("~x-ai/grok-latest"), 1_000_000
+        )
         self.assertIsNone(await client.context_length_for("openrouter/auto"))
         self.assertEqual(len(upstream.requests), 2)
 

@@ -20,7 +20,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from src.core.chat_model import small_model
+from src.core.chat_model import openrouter_model, small_model
 from src.core.openrouter import OpenRouterError, get_openrouter
 from src.core.toon import encode_toon
 from src.workflow.agents import compaction_agent
@@ -46,9 +46,7 @@ COMPACTION_TRANSCRIPT_MAX_CHARS = 120_000
 COMPACTION_TOOL_RESULT_MAX_CHARS = 4_000
 
 COMPACTION_SUMMARY_PREFIX = "Summary of the conversation so far:\n\n"
-COMPACTION_CONTINUATION_SUFFIX = (
-    "\n\nContinue helping the user from this summary."
-)
+COMPACTION_CONTINUATION_SUFFIX = "\n\nContinue helping the user from this summary."
 
 
 @dataclass(frozen=True)
@@ -146,7 +144,9 @@ def needs_context_management(
         if last_step_tokens > 0
         else estimated_history_tokens
     )
-    return current_tokens >= context_threshold_tokens(context_length, ratio), current_tokens
+    return current_tokens >= context_threshold_tokens(
+        context_length, ratio
+    ), current_tokens
 
 
 def effective_prune_protect_tokens(
@@ -176,9 +176,7 @@ def prune_tool_outputs(
     marker_tokens = estimate_text_tokens(PRUNED_TOOL_OUTPUT_MARKER)
     last_request_index = (
         len(messages) - 1
-        if protect_last_request
-        and messages
-        and isinstance(messages[-1], ModelRequest)
+        if protect_last_request and messages and isinstance(messages[-1], ModelRequest)
         else -1
     )
 
@@ -367,13 +365,14 @@ async def compact_messages(
     if not transcript:
         return None
     prompt = f"Conversation to summarize:\n\n{transcript}"
-    result = await compaction_agent().run(prompt)
+    model_name = small_model()
+    result = await compaction_agent().run(prompt, model=openrouter_model(model_name))
     summary = (result.output or "").strip()
     if not summary:
         return None
     usage = build_agent_call_usage(
         agent_name="compaction",
-        model_name=small_model(),
+        model_name=model_name,
         result=result,
     )
     return CompactionResult(

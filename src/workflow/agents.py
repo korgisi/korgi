@@ -26,6 +26,7 @@ from pydantic_ai_skills import SkillsCapability
 
 from src.core.chat_model import (
     default_chat_model,
+    openrouter_model,
     openrouter_model_settings,
     small_model,
 )
@@ -110,7 +111,7 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
     from src.tools import CHAT_TOOLS  # deferred
 
     agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
-        default_chat_model(),
+        openrouter_model(default_chat_model()),
         name="chat",
         retries=3,
         output_retries=3,
@@ -118,6 +119,7 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
         output_type=[str, DeferredToolRequests],
         tools=CHAT_TOOLS,
         prepare_tools=hide_incognito_tools,
+        defer_model_check=True,
         capabilities=[
             SkillsCapability(directories=[str(SKILLS_DIR)]),
             ToolErrorRepair(),
@@ -143,10 +145,11 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
 def compaction_agent() -> Agent[None, str]:
     """Summarises a conversation when context usage crosses the threshold."""
     return Agent(
-        small_model(),
+        openrouter_model(small_model()),
         name="compaction",
         system_prompt=prompts.COMPACTION,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )
 
 
@@ -162,10 +165,11 @@ def error_explanation_agent() -> Agent[None, str]:
     something has already gone wrong.
     """
     return Agent(
-        small_model(),
+        openrouter_model(small_model()),
         name="error_explanation",
         system_prompt=prompts.ERROR_EXPLANATION,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )
 
 
@@ -173,10 +177,11 @@ def error_explanation_agent() -> Agent[None, str]:
 def chat_title_agent() -> Agent[None, str]:
     """Short title for a new chat from its first message."""
     return Agent(
-        small_model(),
+        openrouter_model(small_model()),
         name="chat_title",
         system_prompt=prompts.CHAT_TITLE,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )
 
 
@@ -184,9 +189,10 @@ def chat_title_agent() -> Agent[None, str]:
 def goal_verifier_agent() -> Agent[None, GoalVerification]:
     """Structured verifier that checks whether a goal objective is complete."""
     return Agent(
-        small_model(),
+        openrouter_model(small_model()),
         name="goal_verifier",
         output_type=GoalVerification,
         system_prompt=prompts.GOAL_VERIFIER,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )

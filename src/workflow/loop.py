@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 
+from src.core.chat_model import openrouter_model
 from src.core.run_limits import default_run_limits
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
@@ -309,7 +310,7 @@ async def run_step_loop(
         ),
     }
     if usage_model_name:
-        iter_kwargs["model"] = usage_model_name
+        iter_kwargs["model"] = openrouter_model(usage_model_name)
     if deps.deferred_tool_results is not None:
         iter_kwargs["deferred_tool_results"] = deps.deferred_tool_results
     if deps.toolsets:

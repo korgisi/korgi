@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.settings import ModelSettings
 
-from src.core.openrouter import openrouter_attribution_headers
+from src.core.openrouter import get_openrouter_provider, openrouter_attribution_headers
 
 DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
@@ -28,8 +30,30 @@ def configure_models(*, default_model: str, small_model: str) -> None:
     _small_model_id = small_model
 
 
+def bare_openrouter_model_id(model_id: str) -> str:
+    """Strip any leading `openrouter:` prefix and surrounding whitespace."""
+    return model_id.strip().removeprefix("openrouter:").strip()
+
+
 def to_openrouter_model(model_id: str) -> str:
     return model_id if model_id.startswith("openrouter:") else f"openrouter:{model_id}"
+
+
+def openrouter_model(
+    model_id: str,
+    *,
+    provider: OpenRouterProvider | None = None,
+) -> OpenRouterModel | str:
+    """Construct an `OpenRouterModel` bound to the shared HTTP/2
+    `OpenRouterProvider` when configured, falling back to the prefixed model
+    identifier in standalone unit tests without a lifespan provider."""
+    bare = bare_openrouter_model_id(model_id)
+    if not bare:
+        return model_id
+    active_provider = provider if provider is not None else get_openrouter_provider()
+    if active_provider is not None and "/" in bare:
+        return OpenRouterModel(bare, provider=active_provider)
+    return to_openrouter_model(bare)
 
 
 def default_chat_model() -> str:

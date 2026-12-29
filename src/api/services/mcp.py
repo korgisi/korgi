@@ -290,6 +290,7 @@ class McpServersService:
                 updated, PoolSnapshot(status=MCP_STATUS_NEEDS_AUTH), updated.tools or ()
             )
 
+        self._pool.invalidate_tools(server_id)
         snapshot, tools = await self._connect_and_sync(updated)
         return mcp_server_response(updated, snapshot, tools)
 

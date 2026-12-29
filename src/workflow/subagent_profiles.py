@@ -12,7 +12,11 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 
-from src.core.chat_model import default_chat_model, openrouter_model_settings
+from src.core.chat_model import (
+    default_chat_model,
+    openrouter_model,
+    openrouter_model_settings,
+)
 from src.deps import RunDeps
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
@@ -149,9 +153,7 @@ class BorrowedToolset(WrapperToolset[Any]):
         tool: ToolsetTool[Any],
     ) -> Any:
         if self.read_only_only and not _is_read_only_metadata(tool.tool_def.metadata):
-            raise ModelRetry(
-                f"Tool '{name}' is not available to read-only sub-agents."
-            )
+            raise ModelRetry(f"Tool '{name}' is not available to read-only sub-agents.")
         return await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
@@ -179,11 +181,13 @@ def filter_child_toolsets(
 
 
 @cache
-def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolRequests]:
+def subagent_for(
+    agent_type: SubagentType,
+) -> Agent[RunDeps, str | DeferredToolRequests]:
     """Lazily-instantiated singleton pydantic-ai Agent for each sub-agent type."""
     spec = SUBAGENT_SPECS[agent_type]
     agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
-        default_chat_model(),
+        openrouter_model(default_chat_model()),
         name=f"subagent:{agent_type}",
         retries=3,
         output_retries=3,
@@ -191,6 +195,7 @@ def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolR
         output_type=[str, DeferredToolRequests],
         tools=list(spec.builtin_tools),
         prepare_tools=hide_incognito_tools,
+        defer_model_check=True,
         capabilities=[ToolErrorRepair()],
         instructions=spec.instructions,
         model_settings=openrouter_model_settings(parallel_tool_calls=True),

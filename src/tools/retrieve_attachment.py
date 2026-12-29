@@ -35,14 +35,15 @@ from typing import Annotated
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext
 
-from src.core.chat_model import openrouter_model_settings
+from src.core.chat_model import openrouter_model, openrouter_model_settings
+from src.core.file_access import key_is_readable
 from src.core.mime import (
+    OCTET_STREAM,
     is_text_mime,
     multimodal_wrapper_for,
     resolve_mime_type,
-    OCTET_STREAM,
 )
-from src.core.file_access import key_is_readable
+from src.core.openrouter import get_openrouter_provider
 from src.core.storage import get_storage
 from src.core.text import decode_text_bytes
 from src.deps import RunDeps
@@ -87,19 +88,23 @@ _RETRIEVAL_SYSTEM_PROMPT = (
 # construction time, so we delay instantiation until the tool is actually
 # called rather than break app startup when the key isn't set.
 _retrieval_agent: Agent | None = None
+_retrieval_agent_provider: object | None = None
 
 
 def _get_retrieval_agent() -> Agent:
-    global _retrieval_agent
-    if _retrieval_agent is None:
+    global _retrieval_agent, _retrieval_agent_provider
+    current_provider = get_openrouter_provider()
+    if _retrieval_agent is None or _retrieval_agent_provider is not current_provider:
         logger.info(
             "%s instantiating retrieval agent model=%s", _LOG_PREFIX, RETRIEVAL_MODEL
         )
         _retrieval_agent = Agent(
-            RETRIEVAL_MODEL,
+            openrouter_model(RETRIEVAL_MODEL, provider=current_provider),
             system_prompt=_RETRIEVAL_SYSTEM_PROMPT,
             model_settings=openrouter_model_settings(),
+            defer_model_check=True,
         )
+        _retrieval_agent_provider = current_provider
     return _retrieval_agent
 
 

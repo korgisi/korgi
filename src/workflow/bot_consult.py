@@ -23,6 +23,7 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext
 
 from src.core.chat_model import (
     default_chat_model,
+    openrouter_model,
     openrouter_model_settings,
     to_openrouter_model,
 )
@@ -99,7 +100,7 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
     global _bot_consult_agent_singleton
     if _bot_consult_agent_singleton is None:
         agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
-            default_chat_model(),
+            openrouter_model(default_chat_model()),
             name="bot_consult",
             retries=3,
             output_retries=3,
@@ -107,6 +108,7 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
             output_type=[str, DeferredToolRequests],
             tools=list(BOT_CONSULT_TOOLS),
             prepare_tools=hide_incognito_tools,
+            defer_model_check=True,
             capabilities=[ToolErrorRepair()],
             instructions=prompts.BOT_CONSULT,
             model_settings=openrouter_model_settings(parallel_tool_calls=True),

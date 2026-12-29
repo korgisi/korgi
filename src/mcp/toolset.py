@@ -52,9 +52,15 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
     cached_raw_tools: tuple[Any, ...] | None = None
+    cached_tools: dict[str, ToolsetTool[Any]] | None = field(
+        default=None, repr=False
+    )
     _enter_count: int = field(default=0, init=False, repr=False)
     _enter_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
+    )
+    _prepared_tools: dict[str, ToolsetTool[Any]] | None = field(
+        default=None, init=False, repr=False
     )
 
     @property
@@ -71,6 +77,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         return self.secrets_provider()
 
     def _report_error(self, action: str, exc: BaseException) -> tuple[str, bool]:
+        self.cached_raw_tools = None
+        self.cached_tools = None
+        self._prepared_tools = None
         needs_auth = find_needs_auth_error(exc)
         source_exc = needs_auth if needs_auth is not None else exc
         message = format_mcp_error(source_exc, secrets=self._current_secrets())
@@ -106,6 +115,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             self._enter_count -= 1
             if self._enter_count > 0:
                 return None
+            self._prepared_tools = None
             try:
                 return await self.wrapped.__aexit__(*args)
             except Exception as exc:
@@ -132,26 +142,38 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             if self.max_retries is not None
             else default_run_limits().max_steps
         )
-        raw_annotations = getattr(raw_tool, "annotations", None) if raw_tool is not None else None
+        raw_annotations = (
+            getattr(raw_tool, "annotations", None) if raw_tool is not None else None
+        )
         annotations_dict = (
             raw_annotations.model_dump()
             if hasattr(raw_annotations, "model_dump")
             else ({"readOnlyHint": read_only} if read_only else None)
         )
-        output_schema = getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
+        output_schema = (
+            getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
+        )
         tool_def = ToolDefinition(
             name=namespaced_name,
             description=description,
-            parameters_json_schema=dict(input_schema) if input_schema else {"type": "object", "properties": {}},
+            parameters_json_schema=(
+                dict(input_schema)
+                if input_schema
+                else {"type": "object", "properties": {}}
+            ),
             metadata={
-                "meta": getattr(raw_tool, "meta", None) if raw_tool is not None else None,
+                "meta": getattr(raw_tool, "meta", None)
+                if raw_tool is not None
+                else None,
                 "annotations": annotations_dict,
                 "output_schema": output_schema or None,
                 "mcp": True,
                 "readOnlyHint": read_only,
             },
             return_schema=output_schema or None,
-            include_return_schema=bool(getattr(self.wrapped, "include_return_schema", False)),
+            include_return_schema=bool(
+                getattr(self.wrapped, "include_return_schema", False)
+            ),
         )
         tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
         if callable(tool_for_def):
@@ -170,6 +192,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         if not self._entered:
             return {}
+        if self._prepared_tools is not None:
+            return self._prepared_tools
         prefix = f"mcp__{self.slug}__"
         tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
         if self.cached_raw_tools is not None and callable(tool_for_def):
@@ -187,6 +211,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     read_only=read_only,
                     raw_tool=mcp_tool,
                 )
+        elif self.cached_tools is not None:
+            raw_tools = self.cached_tools
         else:
             try:
                 raw_tools = await self.wrapped.get_tools(ctx)
@@ -225,6 +251,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             for key in list(self.tool_metadata):
                 if key.startswith(prefix) and key not in active_names:
                     del self.tool_metadata[key]
+        self._prepared_tools = filtered
         return filtered
 
     async def call_tool(

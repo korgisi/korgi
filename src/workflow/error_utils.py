@@ -14,6 +14,7 @@ import uuid
 
 from pydantic_ai.exceptions import ModelHTTPError
 
+from src.core.chat_model import openrouter_model, small_model
 from src.core.observability import record_span_error
 from src.workflow.agents import error_explanation_agent
 
@@ -125,7 +126,9 @@ async def stream_error_explanation(
     try:
         category = categorise_error(error)
         explainer_prompt = f"User message: {prompt}\n\nError category: {category}"
-        async with error_explanation_agent().run_stream(explainer_prompt) as result:
+        async with error_explanation_agent().run_stream(
+            explainer_prompt, model=openrouter_model(small_model())
+        ) as result:
             async for delta in result.stream_text(delta=True, debounce_by=0.01):
                 await queue.put(
                     json.dumps({"type": "text-delta", "id": text_id, "delta": delta})

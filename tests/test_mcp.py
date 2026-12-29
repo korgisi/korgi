@@ -647,11 +647,10 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         assert cached is not None
         self.assertEqual(cached.status, MCP_STATUS_CONNECTED)
 
-        # Live tool metadata updates both after cache invalidation/expiry
-        # before `plan_resume` runs AND when `get_tools` sees a changed tool list.
+        # Within the tool-cache TTL, warm runs reuse cached tool metadata
+        # without re-querying `list_tools()`, and pick up mutations once invalidated.
         client = snap2.client
         client.tools = [("search", "Mutated search", False)]
-        pool.invalidate_tools_cache("srv-swap")
         with (
             patch(
                 "src.mcp.pool.McpServerRepository.list_enabled_for_user",
@@ -662,6 +661,12 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=[]),
             ),
         ):
+            warm_ctx = await pool.load_run_toolsets("user-1")
+            self.assertEqual(
+                warm_ctx.tool_metadata,
+                {"mcp__tavily__search": {"mcp": True, "readOnlyHint": True}},
+            )
+            pool.invalidate_tools_cache("srv-swap")
             run_ctx = await pool.load_run_toolsets("user-1")
         self.assertEqual(
             run_ctx.tool_metadata,

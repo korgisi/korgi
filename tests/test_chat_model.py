@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import unittest
 
+import httpx
+from pydantic_ai.models.openrouter import OpenRouterModel
+
 from src.core.chat_model import (
     DEFAULT_CHAT_MODEL_ID,
     DEFAULT_SMALL_MODEL_ID,
+    bare_openrouter_model_id,
     chat_model_id,
     configure_models,
     default_chat_model,
+    openrouter_model,
     openrouter_model_settings,
     small_model,
     to_openrouter_model,
@@ -16,7 +21,10 @@ from src.core.openrouter import (
     OPENROUTER_APP_CATEGORIES,
     OPENROUTER_APP_TITLE,
     OPENROUTER_APP_URL,
+    OpenRouterClient,
+    configure_openrouter,
     configure_openrouter_attribution,
+    configure_openrouter_provider,
 )
 
 
@@ -33,6 +41,46 @@ class TestToOpenrouterModel(unittest.TestCase):
             "openrouter:moonshotai/kimi-k3",
         )
 
+    def test_bare_openrouter_model_id_strips_prefix_and_whitespace(self) -> None:
+        self.assertEqual(
+            bare_openrouter_model_id("  openrouter:moonshotai/kimi-k3  "),
+            "moonshotai/kimi-k3",
+        )
+        self.assertEqual(
+            bare_openrouter_model_id("~deepseek/deepseek-flash-latest"),
+            "~deepseek/deepseek-flash-latest",
+        )
+
+
+class TestSharedOpenrouterModel(unittest.IsolatedAsyncioTestCase):
+    async def asyncTearDown(self) -> None:
+        configure_openrouter_provider(None)
+        configure_openrouter(None)
+
+    async def test_constructs_openrouter_models_sharing_configured_provider(
+        self,
+    ) -> None:
+        client = OpenRouterClient(
+            "sk-or-test",
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"data": []})
+            ),
+        )
+        self.addAsyncCleanup(client.aclose)
+        configure_openrouter(client)
+
+        m1 = openrouter_model("openrouter:anthropic/claude-sonnet-4.5")
+        m2 = openrouter_model("moonshotai/kimi-k3.2-flash")
+        self.assertIsInstance(m1, OpenRouterModel)
+        self.assertIsInstance(m2, OpenRouterModel)
+        assert isinstance(m1, OpenRouterModel) and isinstance(m2, OpenRouterModel)
+        self.assertEqual(m1.model_name, "anthropic/claude-sonnet-4.5")
+        self.assertEqual(m2.model_name, "moonshotai/kimi-k3.2-flash")
+        self.assertIs(m1._provider, client.provider)
+        self.assertIs(m2._provider, client.provider)
+        self.assertIs(m1.client, m2.client)
+        self.assertIs(m1.client._client, client.http_client)
+
 
 class TestConfiguredModels(unittest.TestCase):
     def tearDown(self) -> None:
@@ -41,7 +89,9 @@ class TestConfiguredModels(unittest.TestCase):
         )
 
     def test_built_in_defaults(self) -> None:
-        self.assertEqual(default_chat_model(), to_openrouter_model(DEFAULT_CHAT_MODEL_ID))
+        self.assertEqual(
+            default_chat_model(), to_openrouter_model(DEFAULT_CHAT_MODEL_ID)
+        )
         self.assertEqual(small_model(), to_openrouter_model(DEFAULT_SMALL_MODEL_ID))
 
     def test_configured_models_replace_the_defaults(self) -> None:

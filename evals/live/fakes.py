@@ -15,7 +15,7 @@ from pydantic_ai import Agent
 
 from evals.live.config import RETRIEVAL_EVAL_MODEL
 from evals.live.models import Fixtures
-from src.core.chat_model import to_openrouter_model
+from src.core.chat_model import openrouter_model
 
 
 class FakeStorage:
@@ -104,7 +104,7 @@ class LiveFakes:
                 model = (
                     self._retrieval_model
                     if self._retrieval_model is not None
-                    else to_openrouter_model(RETRIEVAL_EVAL_MODEL)
+                    else openrouter_model(RETRIEVAL_EVAL_MODEL)
                 )
                 retrieval_agent_cache.append(
                     Agent(
