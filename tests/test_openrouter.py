@@ -255,12 +255,56 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
         for response in (
             httpx.Response(500),
             httpx.Response(200, json={"unexpected": True}),
+            httpx.Response(200, json={"data": None}),
+            httpx.Response(200, json={"data": "error"}),
             httpx.ConnectError("down"),
         ):
             client = make_client(Upstream(response))
             with self.assertRaises(OpenRouterError):
                 await client.list_models()
             await client.aclose()
+
+    async def test_malformed_swr_refresh_preserves_cached_catalog_and_backs_off(
+        self,
+    ) -> None:
+        upstream = Upstream(
+            models_response(GROK),
+            httpx.Response(200, json={"data": None}),
+            httpx.Response(200, json={"data": "error"}),
+        )
+        clock = FakeClock()
+        client = make_client(upstream, clock)
+        self.addAsyncCleanup(client.aclose)
+
+        self.assertEqual(
+            [m.id for m in await client.list_models()], ["~x-ai/grok-latest"]
+        )
+
+        # Expired TTL + `{"data": null}` keeps the cached catalog and backs off 60s.
+        clock.now += 101
+        stale = await client.list_models()
+        assert client._fetch_task is not None
+        await client._fetch_task
+        self.assertEqual([m.id for m in stale], ["~x-ai/grok-latest"])
+        self.assertEqual(
+            [m.id for m in await client.list_models()], ["~x-ai/grok-latest"]
+        )
+        self.assertEqual(len(upstream.requests), 2)
+
+        clock.now += 30
+        await client.list_models()
+        self.assertIsNone(client._fetch_task)
+        self.assertEqual(len(upstream.requests), 2)
+
+        # Past the 60s retry window, `{"data": "error"}` also keeps the catalog intact.
+        clock.now += 31
+        await client.list_models()
+        assert client._fetch_task is not None
+        await client._fetch_task
+        self.assertEqual(
+            [m.id for m in await client.list_models()], ["~x-ai/grok-latest"]
+        )
+        self.assertEqual(len(upstream.requests), 3)
 
     async def test_a_rejected_key_is_reported_as_such(self) -> None:
         client = make_client(Upstream(httpx.Response(401, json={"error": {}})))
@@ -281,6 +325,10 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await client.context_length_for("~x-ai/grok-latest"), 500000)
         self.assertEqual(
             await client.context_length_for("openrouter:~x-ai/grok-latest"), 500000
+        )
+        self.assertEqual(
+            await client.context_length_for("  openrouter:~x-ai/grok-latest  "),
+            500000,
         )
         self.assertEqual(
             await client.context_length_for("openrouter:~x-ai/grok-latest:nitro"),

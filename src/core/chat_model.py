@@ -15,7 +15,11 @@ from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.settings import ModelSettings
 
-from src.core.openrouter import get_openrouter_provider, openrouter_attribution_headers
+from src.core.openrouter import (
+    bare_openrouter_model_id,
+    get_openrouter_provider,
+    openrouter_attribution_headers,
+)
 
 DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
@@ -28,11 +32,6 @@ def configure_models(*, default_model: str, small_model: str) -> None:
     global _default_model_id, _small_model_id
     _default_model_id = default_model
     _small_model_id = small_model
-
-
-def bare_openrouter_model_id(model_id: str) -> str:
-    """Strip any leading `openrouter:` prefix and surrounding whitespace."""
-    return model_id.strip().removeprefix("openrouter:").strip()
 
 
 def to_openrouter_model(model_id: str) -> str:
@@ -51,6 +50,8 @@ def openrouter_model(
     if not bare:
         return model_id
     active_provider = provider if provider is not None else get_openrouter_provider()
+    # `OpenRouterProvider.model_profile` splits on `/` (`provider/model`) and
+    # raises `ValueError` eagerly in `OpenRouterModel.__init__` without one.
     if active_provider is not None and "/" in bare:
         return OpenRouterModel(bare, provider=active_provider)
     return to_openrouter_model(bare)

@@ -23,7 +23,6 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext
 
 from src.core.chat_model import (
     default_chat_model,
-    openrouter_model,
     openrouter_model_settings,
     to_openrouter_model,
 )
@@ -100,7 +99,7 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
     global _bot_consult_agent_singleton
     if _bot_consult_agent_singleton is None:
         agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
-            openrouter_model(default_chat_model()),
+            default_chat_model(),
             name="bot_consult",
             retries=3,
             output_retries=3,
@@ -429,7 +428,9 @@ async def run_bot_consult(
             )
 
         if stop_reason == STOP_END_TURN:
-            answer = result.output.strip() or collect_response_text(result.messages).strip()
+            answer = (
+                result.output.strip() or collect_response_text(result.messages).strip()
+            )
             await lifecycle.emit_status("completed", STOP_END_TURN, answer=answer)
             lifecycle.report(
                 status="completed",

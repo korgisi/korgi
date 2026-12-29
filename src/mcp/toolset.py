@@ -52,9 +52,6 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
     cached_raw_tools: tuple[Any, ...] | None = None
-    cached_tools: dict[str, ToolsetTool[Any]] | None = field(
-        default=None, repr=False
-    )
     _enter_count: int = field(default=0, init=False, repr=False)
     _enter_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
@@ -77,9 +74,6 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         return self.secrets_provider()
 
     def _report_error(self, action: str, exc: BaseException) -> tuple[str, bool]:
-        self.cached_raw_tools = None
-        self.cached_tools = None
-        self._prepared_tools = None
         needs_auth = find_needs_auth_error(exc)
         source_exc = needs_auth if needs_auth is not None else exc
         message = format_mcp_error(source_exc, secrets=self._current_secrets())
@@ -195,8 +189,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         if self._prepared_tools is not None:
             return self._prepared_tools
         prefix = f"mcp__{self.slug}__"
-        tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
-        if self.cached_raw_tools is not None and callable(tool_for_def):
+        if self.cached_raw_tools is not None:
             raw_tools: dict[str, ToolsetTool[Any]] = {}
             for mcp_tool in self.cached_raw_tools:
                 tool_name = str(mcp_tool.name)
@@ -211,8 +204,6 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     read_only=read_only,
                     raw_tool=mcp_tool,
                 )
-        elif self.cached_tools is not None:
-            raw_tools = self.cached_tools
         else:
             try:
                 raw_tools = await self.wrapped.get_tools(ctx)

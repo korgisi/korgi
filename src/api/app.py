@@ -21,7 +21,6 @@ from src.core.openrouter import (
     OpenRouterClient,
     configure_openrouter,
     configure_openrouter_attribution,
-    configure_openrouter_provider,
 )
 from src.core.push import close_push_client, configure_push_relay
 from src.core.realtime import UserEventHub, user_events
@@ -61,7 +60,7 @@ def create_app(
     )
     secrets = SecretStore(settings.secret_key.get_secret_value())
     mcp_pool = mcp_pool or McpConnectionPool(
-        tools_ttl=settings.mcp_tools_ttl_seconds,
+        tools_cache_ttl=settings.mcp_tools_ttl_seconds,
     )
     mcp_oauth = mcp_oauth or McpOAuthManager(
         logo_uri=settings.mcp_oauth_logo_uri,
@@ -80,16 +79,8 @@ def create_app(
         configure_goal_limits(settings.goal_limits)
         configure_openrouter_attribution(settings.openrouter_attribution_enabled)
         configure_openrouter(openrouter)
-        fallback_openrouter: OpenRouterClient | None = None
         if isinstance(openrouter, OpenRouterClient):
-            configure_openrouter_provider(openrouter.provider)
             openrouter.start_prewarm()
-        else:
-            fallback_openrouter = OpenRouterClient(
-                settings.openrouter_api_key.get_secret_value(),
-                attribution_enabled=settings.openrouter_attribution_enabled,
-            )
-            configure_openrouter_provider(fallback_openrouter.provider)
         configure_mcp_pool(mcp_pool)
         configure_push_relay(
             settings.push_relay_url,
@@ -114,11 +105,8 @@ def create_app(
             configure_mcp_pool(None)
             configure_push_relay(None, None)
             await close_push_client()
-            configure_openrouter_provider(None)
             configure_openrouter(None)
             configure_secrets(None)
-            if fallback_openrouter is not None:
-                await fallback_openrouter.aclose()
             await openrouter.aclose()
             await mcp_catalog.aclose()
             await engine.dispose()

@@ -27,6 +27,7 @@ OPENROUTER_APP_TITLE = "Korgi"
 OPENROUTER_APP_CATEGORIES = "personal-agent"
 OPENROUTER_MAX_CONNECTIONS = 100
 OPENROUTER_MAX_KEEPALIVE_CONNECTIONS = 20
+OPENROUTER_KEEPALIVE_EXPIRY_SECONDS = 45.0
 OPENROUTER_PROVIDER_TIMEOUT_SECONDS = 600.0
 OPENROUTER_CONNECT_TIMEOUT_SECONDS = 5.0
 MODELS_TTL_SECONDS = 3600
@@ -94,6 +95,11 @@ def raise_for_status(response: httpx.Response) -> None:
         raise OpenRouterError(f"OpenRouter answered {response.status_code}")
 
 
+def bare_openrouter_model_id(model_id: str) -> str:
+    """Strip any leading `openrouter:` prefix and surrounding whitespace."""
+    return model_id.strip().removeprefix("openrouter:").strip()
+
+
 def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     if not task.cancelled():
         _ = task.exception()
@@ -102,12 +108,19 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
 def build_openrouter_http_client(
     *, transport: httpx.AsyncBaseTransport | None = None
 ) -> httpx.AsyncClient:
-    """Create the shared HTTP/2 connection pool used for OpenRouter traffic."""
+    """Create the shared HTTP/2 connection pool used for OpenRouter traffic.
+
+    `keepalive_expiry` is raised above httpx's 5s default so connections survive
+    normal user reading/typing pauses and multi-step tool executions, while
+    staying safely below upstream CDN HTTP/2 idle timeouts (since httpcore does
+    not probe idle HTTP/2 sockets for server-initiated disconnects before reuse).
+    """
     return httpx.AsyncClient(
         http2=True,
         limits=httpx.Limits(
             max_connections=OPENROUTER_MAX_CONNECTIONS,
             max_keepalive_connections=OPENROUTER_MAX_KEEPALIVE_CONNECTIONS,
+            keepalive_expiry=OPENROUTER_KEEPALIVE_EXPIRY_SECONDS,
         ),
         timeout=httpx.Timeout(
             OPENROUTER_PROVIDER_TIMEOUT_SECONDS,
@@ -236,10 +249,16 @@ class OpenRouterClient:
     async def _refresh_models(self) -> list[ModelInfo]:
         try:
             models = await self._fetch_models()
-        except OpenRouterError:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             if self._models is None:
-                raise
-            logger.warning("OpenRouter model refresh failed; serving the cached list")
+                if isinstance(exc, OpenRouterError):
+                    raise
+                raise OpenRouterError(f"OpenRouter model fetch failed: {exc}") from exc
+            logger.warning(
+                "OpenRouter model refresh failed; serving the cached list: %s", exc
+            )
             self._models_fetched_at = (
                 self._clock() - self._models_ttl + MODELS_RETRY_SECONDS
             )
@@ -279,12 +298,14 @@ class OpenRouterClient:
             data = response.json()["data"]
         except (ValueError, KeyError, TypeError) as error:
             raise OpenRouterError("OpenRouter sent an unreadable model list") from error
+        if not isinstance(data, list):
+            raise OpenRouterError("OpenRouter sent an unreadable model list")
         models = (parse_model(raw) for raw in data if isinstance(raw, dict))
         return [model for model in models if model is not None]
 
     async def context_length_for(self, model_id: str) -> int | None:
         """Context window size of `model_id` from the cached OpenRouter model list."""
-        bare = model_id.removeprefix("openrouter:").strip()
+        bare = bare_openrouter_model_id(model_id)
         if not bare:
             return None
         await self.list_models()
@@ -295,7 +316,6 @@ class OpenRouterClient:
 
 
 _openrouter: OpenRouterClient | None = None
-_openrouter_provider: OpenRouterProvider | None = None
 _attribution_enabled: bool = True
 
 
@@ -330,14 +350,7 @@ def get_openrouter() -> OpenRouterClient | None:
     return _openrouter
 
 
-def configure_openrouter_provider(provider: OpenRouterProvider | None) -> None:
-    global _openrouter_provider
-    _openrouter_provider = provider
-
-
 def get_openrouter_provider() -> OpenRouterProvider | None:
-    if _openrouter_provider is not None:
-        return _openrouter_provider
     if isinstance(_openrouter, OpenRouterClient):
         return _openrouter.provider
     return None

@@ -13,13 +13,13 @@ import httpx
 from auth_fakes import ADMIN_SETTINGS
 from openrouter_fakes import OPENROUTER_SETTINGS
 from pydantic_ai.messages import ModelRequest, UserPromptPart
-from pydantic_ai.models.openrouter import OpenRouterModel
 from secret_fakes import SECRET_SETTINGS
 from sqlalchemy.ext.asyncio import create_async_engine
 from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
 from src.core.openrouter import (
+    OPENROUTER_KEEPALIVE_EXPIRY_SECONDS,
     OPENROUTER_MAX_CONNECTIONS,
     OPENROUTER_MAX_KEEPALIVE_CONNECTIONS,
     OpenRouterClient,
@@ -180,6 +180,10 @@ class TestOpenRouterHttp2PoolAndLifespan(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 pool._max_keepalive_connections,
                 OPENROUTER_MAX_KEEPALIVE_CONNECTIONS,
+            )
+            self.assertEqual(
+                pool._keepalive_expiry,
+                OPENROUTER_KEEPALIVE_EXPIRY_SECONDS,
             )
         finally:
             await http_client.aclose()
@@ -349,7 +353,9 @@ class TestOpenRouterHttp2PoolAndLifespan(unittest.IsolatedAsyncioTestCase):
 
                 self.assertIs(openrouter.provider, shared_provider)
                 self.assertIs(openrouter.http_client, shared_http_client)
-                self.assertIsInstance(agents.chat_agent().model, OpenRouterModel)
+                # Cached Agent singletons hold lazy model strings rather than
+                # pinning a lifespan-specific HTTP client in `@cache`.
+                self.assertIsInstance(agents.chat_agent().model, str)
                 # Zero extra /models fetches occurred during any of the runs above.
                 total_models_calls = sum(
                     1 for _, path, _ in seen_requests if path.endswith("/models")
@@ -374,6 +380,28 @@ class TestOpenRouterHttp2PoolAndLifespan(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(shared_http_client.is_closed)
             self.assertIsNone(get_openrouter())
             self.assertIsNone(get_openrouter_provider())
+
+            # A second lifespan reuses the cached Agent singletons without
+            # hitting the closed HTTP client from the first lifespan.
+            second_openrouter = OpenRouterClient(
+                "sk-or-test",
+                transport=FakeOpenRouterTransport(),
+            )
+            second_app = create_app(
+                _make_settings(),
+                engine=create_async_engine("sqlite+aiosqlite://"),
+                run_engine=MagicMock(recover=AsyncMock(), shutdown=AsyncMock()),
+                openrouter=second_openrouter,
+            )
+            async with second_app.router.lifespan_context(second_app):
+                second_http_client = second_openrouter.http_client
+                if second_openrouter._prewarm_task is not None:
+                    await second_openrouter._prewarm_task
+                compacted_again = await compact_messages(
+                    [ModelRequest(parts=[UserPromptPart(content="Second lifespan")])]
+                )
+                self.assertIsNotNone(compacted_again)
+            self.assertTrue(second_http_client.is_closed)
 
         resource_warnings = [
             w for w in caught_warnings if issubclass(w.category, ResourceWarning)

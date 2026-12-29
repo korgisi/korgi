@@ -24,7 +24,6 @@ from src.core.openrouter import (
     OpenRouterClient,
     configure_openrouter,
     configure_openrouter_attribution,
-    configure_openrouter_provider,
 )
 
 
@@ -54,7 +53,6 @@ class TestToOpenrouterModel(unittest.TestCase):
 
 class TestSharedOpenrouterModel(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
-        configure_openrouter_provider(None)
         configure_openrouter(None)
 
     async def test_constructs_openrouter_models_sharing_configured_provider(
@@ -80,6 +78,8 @@ class TestSharedOpenrouterModel(unittest.IsolatedAsyncioTestCase):
         self.assertIs(m2._provider, client.provider)
         self.assertIs(m1.client, m2.client)
         self.assertIs(m1.client._client, client.http_client)
+        # Non-slashed placeholder model names fall back cleanly without raising ValueError.
+        self.assertEqual(openrouter_model("fake-model"), "openrouter:fake-model")
 
 
 class TestConfiguredModels(unittest.TestCase):

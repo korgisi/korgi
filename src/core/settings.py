@@ -35,7 +35,7 @@ from src.core.urls import (
     validate_https_metadata_url,
 )
 from src.mcp.catalog import DEFAULT_MCP_CATALOG_TTL_SECONDS
-from src.mcp.pool import DEFAULT_MCP_TOOLS_TTL_SECONDS
+from src.mcp.pool import DEFAULT_TOOLS_CACHE_TTL_SECONDS
 
 LogLevel = Literal["critical", "error", "warning", "info", "debug"]
 
@@ -95,7 +95,7 @@ class Settings(BaseSettings):
     )
     mcp_catalog_url: str | None = Field(default=DEFAULT_MCP_CATALOG_URL)
     mcp_catalog_ttl_seconds: int = Field(default=DEFAULT_MCP_CATALOG_TTL_SECONDS, ge=60)
-    mcp_tools_ttl_seconds: int = Field(default=DEFAULT_MCP_TOOLS_TTL_SECONDS, ge=0)
+    mcp_tools_ttl_seconds: int = Field(default=DEFAULT_TOOLS_CACHE_TTL_SECONDS, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -309,7 +309,7 @@ class Settings(BaseSettings):
     @classmethod
     def _blank_mcp_tools_ttl_is_default(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
-            return DEFAULT_MCP_TOOLS_TTL_SECONDS
+            return DEFAULT_TOOLS_CACHE_TTL_SECONDS
         return value.strip() if isinstance(value, str) else value
 
     @field_validator("push_relay_secret", mode="before")

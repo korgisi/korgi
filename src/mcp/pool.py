@@ -19,10 +19,9 @@ from typing import Any, Literal, Self
 
 import httpx
 from pydantic_ai.mcp import MCPServerStreamableHTTP
-from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
+from pydantic_ai.toolsets.abstract import AbstractToolset
 
 from mcp.client.streamable_http import streamable_http_client
-
 from src.core.run_limits import default_run_limits
 from src.core.secrets import SecretDecryptionError
 from src.db.models import McpServer
@@ -70,8 +69,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_CLOSE_TIMEOUT_SECONDS = 5.0
-DEFAULT_TOOLS_CACHE_TTL_SECONDS = 900.0
-DEFAULT_MCP_TOOLS_TTL_SECONDS = 900
+DEFAULT_TOOLS_CACHE_TTL_SECONDS = 900
 
 McpStatus = Literal["connected", "failed", "needs_auth", "disabled"]
 McpClientFactory = Callable[
@@ -88,12 +86,7 @@ class PoolSnapshot:
     error: str | None = None
     tools: tuple[DiscoveredTool, ...] = ()
     raw_tools: tuple[Any, ...] = field(default=(), repr=False, compare=False)
-    toolset_tools: dict[str, ToolsetTool[Any]] | None = field(
-        default=None, repr=False, compare=False
-    )
-    tools_fetched_at: float | None = field(
-        default=None, repr=False, compare=False
-    )
+    tools_fetched_at: float | None = field(default=None, repr=False, compare=False)
     freshly_fetched: bool = field(default=False, repr=False, compare=False)
     needs_db_sync: bool = field(default=False, repr=False, compare=False)
     client: Any | None = field(default=None, repr=False, compare=False)
@@ -126,9 +119,6 @@ class _PoolEntry:
     error: str | None = None
     tools: tuple[DiscoveredTool, ...] = ()
     raw_tools: tuple[Any, ...] = field(default=(), repr=False)
-    toolset_tools: dict[str, ToolsetTool[Any]] | None = field(
-        default=None, repr=False
-    )
     tools_fetched_at: float | None = field(default=None, repr=False)
     tools_synced: bool = field(default=False, repr=False)
     secrets: tuple[str, ...] = field(default=(), repr=False)
@@ -162,9 +152,7 @@ class OAuthMcpServerStreamableHTTP(MCPServerStreamableHTTP):
         self._owned_headers = dict(headers) if headers else None
         self._owned_transport = http_transport
         effective_max_retries = (
-            max_retries
-            if max_retries is not None
-            else default_run_limits().max_steps
+            max_retries if max_retries is not None else default_run_limits().max_steps
         )
         super().__init__(
             url,
@@ -364,16 +352,13 @@ class McpConnectionPool:
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         http_transport: httpx.AsyncBaseTransport | None = None,
         tools_cache_ttl: float = DEFAULT_TOOLS_CACHE_TTL_SECONDS,
-        tools_ttl: float | None = None,
         eager_tool_threshold: int = MCP_EAGER_TOOL_THRESHOLD,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._client_factory = client_factory
         self._connect_timeout = connect_timeout
         self._http_transport = http_transport
-        self._tools_cache_ttl = (
-            tools_ttl if tools_ttl is not None else tools_cache_ttl
-        )
+        self._tools_cache_ttl = tools_cache_ttl
         self._eager_tool_threshold = eager_tool_threshold
         self._clock = clock
         self._entries: dict[str, _PoolEntry] = {}
@@ -435,7 +420,6 @@ class McpConnectionPool:
             error=entry.error,
             tools=entry.tools,
             raw_tools=entry.raw_tools,
-            toolset_tools=entry.toolset_tools,
             tools_fetched_at=entry.tools_fetched_at,
             client=entry.client,
             secrets=entry.secrets,
@@ -465,28 +449,16 @@ class McpConnectionPool:
     ) -> tuple[
         tuple[DiscoveredTool, ...],
         tuple[Any, ...],
-        dict[str, ToolsetTool[Any]] | None,
         float,
     ]:
         if reset_client_cache:
             self._clear_client_tool_cache(client)
         raw_tools_list = list(
-            await asyncio.wait_for(
-                client.list_tools(), timeout=self._connect_timeout
-            )
+            await asyncio.wait_for(client.list_tools(), timeout=self._connect_timeout)
         )
         raw_tools_tuple = tuple(raw_tools_list)
         discovered = _extract_discovered_tools(raw_tools_list)
-        toolset_tools: dict[str, ToolsetTool[Any]] | None = None
-        if not callable(getattr(client, "tool_for_tool_def", None)) and hasattr(
-            client, "get_tools"
-        ):
-            toolset_tools = dict(
-                await asyncio.wait_for(
-                    client.get_tools(None), timeout=self._connect_timeout
-                )
-            )
-        return discovered, raw_tools_tuple, toolset_tools, self._clock()
+        return discovered, raw_tools_tuple, self._clock()
 
     def invalidate_tools_cache(
         self, server_id: str, *, client: Any | None = None
@@ -498,15 +470,9 @@ class McpConnectionPool:
             return
         if client is not None and entry.client is not client:
             return
-        entry.toolset_tools = None
         entry.tools_fetched_at = None
         entry.tools_synced = False
         self._clear_client_tool_cache(entry.client)
-
-    def invalidate_tools(
-        self, server_id: str, *, client: Any | None = None
-    ) -> None:
-        self.invalidate_tools_cache(server_id, client=client)
 
     def mark_error(
         self, server_id: str, error: str, *, client: Any | None = None
@@ -520,7 +486,6 @@ class McpConnectionPool:
         entry.error = error
         entry.tools = ()
         entry.raw_tools = ()
-        entry.toolset_tools = None
         entry.tools_fetched_at = None
         entry.tools_synced = False
         self._clear_client_tool_cache(entry.client)
@@ -537,7 +502,6 @@ class McpConnectionPool:
         entry.error = error
         entry.tools = ()
         entry.raw_tools = ()
-        entry.toolset_tools = None
         entry.tools_fetched_at = None
         entry.tools_synced = False
         self._clear_client_tool_cache(entry.client)
@@ -661,7 +625,6 @@ class McpConnectionPool:
                         error=None,
                         tools=existing.tools,
                         raw_tools=existing.raw_tools,
-                        toolset_tools=existing.toolset_tools,
                         tools_fetched_at=existing.tools_fetched_at,
                         freshly_fetched=False,
                         needs_db_sync=not existing.tools_synced,
@@ -673,7 +636,6 @@ class McpConnectionPool:
                     (
                         existing.tools,
                         existing.raw_tools,
-                        existing.toolset_tools,
                         existing.tools_fetched_at,
                     ) = await self._fetch_client_tools(
                         existing.client, reset_client_cache=True
@@ -723,7 +685,6 @@ class McpConnectionPool:
                         error=None,
                         tools=existing.tools,
                         raw_tools=existing.raw_tools,
-                        toolset_tools=existing.toolset_tools,
                         tools_fetched_at=existing.tools_fetched_at,
                         freshly_fetched=True,
                         needs_db_sync=True,
@@ -774,7 +735,6 @@ class McpConnectionPool:
                     current.secrets = updated_secrets
                     if new_blob is not None:
                         current.config_hash = latest_cfg_hash[0]
-                    current.toolset_tools = None
                     current.tools_fetched_at = None
                     current.tools_synced = False
                     self._clear_client_tool_cache(current.client)
@@ -830,7 +790,6 @@ class McpConnectionPool:
                 (
                     discovered,
                     raw_tools_tuple,
-                    toolset_tools,
                     tools_fetched_at,
                 ) = await self._fetch_client_tools(client)
             except asyncio.CancelledError:
@@ -903,7 +862,6 @@ class McpConnectionPool:
                     error=None,
                     tools=discovered,
                     raw_tools=raw_tools_tuple,
-                    toolset_tools=toolset_tools,
                     tools_fetched_at=tools_fetched_at,
                     freshly_fetched=True,
                 )
@@ -916,7 +874,6 @@ class McpConnectionPool:
                 error=None,
                 tools=discovered,
                 raw_tools=raw_tools_tuple,
-                toolset_tools=toolset_tools,
                 tools_fetched_at=tools_fetched_at,
                 tools_synced=False,
                 secrets=_bound_secrets(),
@@ -927,7 +884,6 @@ class McpConnectionPool:
                 error=None,
                 tools=discovered,
                 raw_tools=raw_tools_tuple,
-                toolset_tools=toolset_tools,
                 tools_fetched_at=tools_fetched_at,
                 freshly_fetched=True,
                 needs_db_sync=True,
@@ -1069,15 +1025,16 @@ class McpConnectionPool:
                 on_error=_record_error,
                 on_needs_auth=_record_needs_auth,
                 tool_metadata=tool_metadata,
-                cached_raw_tools=snapshot.raw_tools or None,
-                cached_tools=snapshot.toolset_tools,
+                cached_raw_tools=(
+                    snapshot.raw_tools
+                    if snapshot.tools_fetched_at is not None
+                    else None
+                ),
             )
             toolsets.append(toolset)
             disabled_by_slug[server.slug] = frozenset(disabled_names)
 
-            raw_by_name = {
-                str(raw.name): raw for raw in (snapshot.raw_tools or ())
-            }
+            raw_by_name = {str(raw.name): raw for raw in (snapshot.raw_tools or ())}
             active_tool_names: list[str] = []
             for tool in snapshot.tools:
                 if tool.name in disabled_names:

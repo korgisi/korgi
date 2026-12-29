@@ -289,7 +289,7 @@ class TestMcpToolSchemaTtlCache(unittest.IsolatedAsyncioTestCase):
 
         pool = McpConnectionPool(
             client_factory=http_factory,
-            tools_ttl=900.0,
+            tools_cache_ttl=900.0,
             clock=clock,
         )
         self.addAsyncCleanup(pool.close_all)
@@ -354,7 +354,7 @@ class TestMcpToolSchemaTtlCache(unittest.IsolatedAsyncioTestCase):
 
         pool = McpConnectionPool(
             client_factory=http_factory,
-            tools_ttl=900.0,
+            tools_cache_ttl=900.0,
             clock=clock,
         )
         self.addAsyncCleanup(pool.close_all)
@@ -411,7 +411,7 @@ class TestMcpToolSchemaTtlCache(unittest.IsolatedAsyncioTestCase):
         clock = _FakeClock()
         pool = McpConnectionPool(
             http_transport=transport,
-            tools_ttl=900.0,
+            tools_cache_ttl=900.0,
             clock=clock,
         )
         self.addAsyncCleanup(pool.close_all)
@@ -487,6 +487,34 @@ class TestMcpToolSchemaTtlCache(unittest.IsolatedAsyncioTestCase):
                 [t.name for t in snap_after.tools],
                 ["create_issue", "list_issues"],
             )
+
+    async def test_mid_turn_tool_error_keeps_prepared_tools_for_remaining_steps(
+        self,
+    ) -> None:
+        from test_mcp import FakeMcpClient
+
+        flaky_client = FakeMcpClient(
+            slug="linear",
+            tools=[("list_issues", "List issues", True)],
+            fail_call_tool=ConnectionError("upstream timed out"),
+            fail_get_tools=AssertionError(
+                "Step 2 must reuse _prepared_tools instead of calling wrapped.get_tools()"
+            ),
+        )
+        pool = McpConnectionPool(
+            client_factory=lambda _srv, _hdrs: flaky_client,
+            tools_cache_ttl=900.0,
+            clock=_FakeClock(),
+        )
+        self.addAsyncCleanup(pool.close_all)
+        server = _make_http_server()
+
+        out = await self._run_turn_with_pool(pool, server, query="timeout-turn")
+        self.assertEqual(out, "Done timeout-turn")
+        # Pool entry was still marked failed so the next turn reconnects.
+        cached = pool.get_cached_status(server)
+        assert cached is not None
+        self.assertEqual(cached.status, "failed")
 
 
 if __name__ == "__main__":

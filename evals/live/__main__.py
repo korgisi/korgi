@@ -43,7 +43,6 @@ from src.core.chat_model import openrouter_model
 from src.core.openrouter import (
     OpenRouterClient,
     configure_openrouter,
-    configure_openrouter_provider,
 )
 
 PACKAGE_DIR = Path(__file__).resolve().parents[2]
@@ -140,7 +139,6 @@ async def main_async(args: argparse.Namespace) -> int:
     )
     openrouter = OpenRouterClient(os.environ["OPENROUTER_API_KEY"])
     configure_openrouter(openrouter)
-    configure_openrouter_provider(openrouter.provider)
     try:
         result = await run_suite(
             dataset,
@@ -150,7 +148,6 @@ async def main_async(args: argparse.Namespace) -> int:
             judge_model=openrouter_model(args.judge_model),
         )
     finally:
-        configure_openrouter_provider(None)
         configure_openrouter(None)
         await openrouter.aclose()
     summary = summarize(result, dataset)

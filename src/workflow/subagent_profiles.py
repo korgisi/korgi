@@ -12,11 +12,7 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 
-from src.core.chat_model import (
-    default_chat_model,
-    openrouter_model,
-    openrouter_model_settings,
-)
+from src.core.chat_model import default_chat_model, openrouter_model_settings
 from src.deps import RunDeps
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
@@ -187,7 +183,7 @@ def subagent_for(
     """Lazily-instantiated singleton pydantic-ai Agent for each sub-agent type."""
     spec = SUBAGENT_SPECS[agent_type]
     agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
-        openrouter_model(default_chat_model()),
+        default_chat_model(),
         name=f"subagent:{agent_type}",
         retries=3,
         output_retries=3,
