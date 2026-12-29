@@ -256,7 +256,9 @@ class TestSettings(unittest.TestCase):
         self.assertNotIn("sk-or-abc", repr(settings))
 
     def test_openrouter_attribution_enabled_defaults_true_and_can_opt_out(self) -> None:
-        self.assertTrue(make(database_url="x").openrouter_attribution_enabled)
+        with patch.dict(os.environ, clear=False):
+            os.environ.pop("OPENROUTER_ATTRIBUTION_ENABLED", None)
+            self.assertTrue(make(database_url="x").openrouter_attribution_enabled)
         self.assertTrue(
             make(
                 database_url="x", openrouter_attribution_enabled="  "
