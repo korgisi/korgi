@@ -595,7 +595,11 @@ async def run_step_loop(
                         reason=STOP_TIMEOUT,
                     )
                     if skipped is not None:
-                        completed_steps.append(skipped)
+                        bounded_skipped, _ = bound_tool_outputs(
+                            skipped,
+                            max_chars=deps.tool_output_max_chars,
+                        )
+                        completed_steps.append(bounded_skipped)
                         await persist_now()
                     return await stop_with_notice(STOP_TIMEOUT, TIMEOUT_NOTICE)
                 except UnexpectedModelBehavior:
@@ -610,7 +614,11 @@ async def run_step_loop(
                         reason=STOP_ERROR,
                     )
                     if skipped is not None:
-                        completed_steps.append(skipped)
+                        bounded_skipped, _ = bound_tool_outputs(
+                            skipped,
+                            max_chars=deps.tool_output_max_chars,
+                        )
+                        completed_steps.append(bounded_skipped)
                         await persist_now()
                     return await stop_with_notice(STOP_ERROR, TOOL_FAILURES_NOTICE)
 

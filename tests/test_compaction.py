@@ -20,6 +20,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
+    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -435,6 +436,50 @@ class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
         assert isinstance(restored_big, ToolReturnPart)
         self.assertEqual(restored_big.tool_call_id, "call-big")
         self.assertEqual(restored_big.content, big_part.content)
+
+    def test_bound_tool_outputs_truncates_tool_scoped_retry_prompts(self) -> None:
+        long_error = "E" * 400
+        long_non_tool = "N" * 400
+        request = ModelRequest(
+            parts=[
+                RetryPromptPart(
+                    content=long_error,
+                    tool_name="mcp__docs__query",
+                    tool_call_id="call-retry",
+                ),
+                RetryPromptPart(
+                    content=long_non_tool,
+                    tool_name=None,
+                ),
+            ]
+        )
+
+        bounded, count = bound_tool_outputs(request, max_chars=100)
+
+        self.assertEqual(count, 1)
+        tool_retry = bounded.parts[0]
+        assert isinstance(tool_retry, RetryPromptPart)
+        self.assertEqual(tool_retry.tool_name, "mcp__docs__query")
+        self.assertEqual(tool_retry.tool_call_id, "call-retry")
+        self.assertIn("[truncated ", tool_retry.model_response())
+        self.assertIn(
+            "chars; narrow your query or fetch specific range]",
+            tool_retry.model_response(),
+        )
+
+        non_tool_retry = bounded.parts[1]
+        assert isinstance(non_tool_retry, RetryPromptPart)
+        self.assertIsNone(non_tool_retry.tool_name)
+        self.assertEqual(non_tool_retry.content, long_non_tool)
+
+        dumped = ModelMessagesTypeAdapter.dump_json([bounded])
+        restored = ModelMessagesTypeAdapter.validate_json(dumped)
+        self.assertEqual(len(restored), 1)
+        assert isinstance(restored[0], ModelRequest)
+        restored_retry = restored[0].parts[0]
+        assert isinstance(restored_retry, RetryPromptPart)
+        self.assertEqual(restored_retry.tool_call_id, "call-retry")
+        self.assertEqual(restored_retry.tool_name, "mcp__docs__query")
 
     def test_needs_context_management_uses_step_usage_then_falls_back(self) -> None:
         # 80% of 1000 = 800
@@ -984,6 +1029,78 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(persisted_returns), 1)
         self.assertLess(len(persisted_returns[0].model_response_str()), 300)
+
+    async def test_timeout_recovery_bounds_completed_tool_outputs_before_persistence(
+        self,
+    ) -> None:
+        model = _FakeModel(
+            [
+                _Turn(
+                    tool_calls=[
+                        ToolCallPart(tool_name="fast_huge", args={}, tool_call_id="c-fast"),
+                        ToolCallPart(tool_name="slow", args={}, tool_call_id="c-slow"),
+                    ],
+                    input_tokens=100,
+                    output_tokens=20,
+                ),
+            ]
+        )
+        agent: Agent[RunDeps, str] = Agent(model, deps_type=RunDeps)
+
+        @agent.tool_plain
+        async def fast_huge() -> dict[str, str]:
+            return {"payload": "Q" * 2_000}
+
+        @agent.tool_plain
+        async def slow() -> str:
+            await asyncio.sleep(5.0)
+            return "never"
+
+        persisted_snapshots: list[list[ModelMessage]] = []
+
+        async def persist_steps(msgs: list[ModelMessage]) -> None:
+            persisted_snapshots.append(list(msgs))
+
+        deps = self._deps(
+            context_length=1_000_000,
+            tool_output_max_chars=150,
+            persist_steps=persist_steps,
+        )
+        deps.limits = RunLimits(
+            max_steps=10,
+            max_cost_usd=Decimal("10"),
+            timeout_seconds=0.15,
+        )
+
+        with agent.override(model=model):
+            result = await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt=deps.prompt,
+                usage_agent_name="chat",
+                usage_model_name="fake-model",
+            )
+
+        self.assertEqual(result.stop_reason, "timeout")
+        persisted_returns = {
+            part.tool_call_id: part
+            for msg in persisted_snapshots[-1]
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        self.assertIn("c-fast", persisted_returns)
+        self.assertIn("c-slow", persisted_returns)
+        self.assertIn("[truncated ", persisted_returns["c-fast"].model_response_str())
+        self.assertLess(len(persisted_returns["c-fast"].model_response_str()), 300)
+        self.assertEqual(
+            persisted_returns["c-slow"].content,
+            {
+                "interrupted": True,
+                "error": "tool_call_timeout",
+                "message": "Tool execution was skipped because the run stopped.",
+            },
+        )
 
 
 class TestCompactionEndToEndDb(SharedDbTestCase):

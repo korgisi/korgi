@@ -1,0 +1,28 @@
+id: compaction.large-window-cap-compaction-failure
+version: 1
+description: >-
+  When a 1M-context model crosses COMPACTION_MAX_CONTEXT_TOKENS and compaction
+  returns an empty summary, the loop emits [start, error], preserves tool-call
+  pairing, and continues cleanly to completion.
+tags: [compaction, critical]
+prompt: Check the current time and summarize our progress.
+context_length: 1000000
+compaction_summary: ""
+turns:
+  - input_tokens: 79000
+    output_tokens: 2000
+    tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "Continued despite compaction failure."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [get_current_datetime]
+  compaction_events_count: 0
+  compaction_statuses: [start, error]
+  request_part_sequence:
+    - [user]
+    - [user, assistant-tool-calls, tool]
+  final_text_contains: "Continued despite compaction failure."

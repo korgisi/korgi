@@ -214,10 +214,11 @@ def bound_tool_outputs(
     *,
     max_chars: int | None = None,
 ) -> tuple[ModelRequest, int]:
-    """Truncate oversized `ToolReturnPart` payloads before they enter history.
+    """Truncate oversized `ToolReturnPart` and tool-scoped `RetryPromptPart`
+    payloads before they enter history.
 
-    Preserves `tool_call_id`, `tool_name`, and all other part fields so
-    `ToolCallPart` / `ToolReturnPart` pairing and JSON serialization stay valid.
+    Preserves each part's type, `tool_call_id`, `tool_name`, and other fields so
+    `ToolCallPart` pairing and JSON serialization stay valid.
     Returns `(bounded_request, truncated_count)`.
     """
     limit = (
@@ -230,10 +231,13 @@ def bound_tool_outputs(
     new_parts: list[Any] = []
     truncated_count = 0
     for part in request.parts:
-        if not isinstance(part, ToolReturnPart):
+        if isinstance(part, ToolReturnPart):
+            rendered = part.model_response_str()
+        elif isinstance(part, RetryPromptPart) and part.tool_name is not None:
+            rendered = part.model_response()
+        else:
             new_parts.append(part)
             continue
-        rendered = part.model_response_str()
         if len(rendered) <= limit:
             new_parts.append(part)
             continue
