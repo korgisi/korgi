@@ -1,0 +1,33 @@
+id: compaction.oversized-tool-output-truncated
+version: 1
+description: >-
+  An oversized tool return is truncated with an informative marker before
+  entering ModelRequest history while preserving tool-call pairing.
+tags: [compaction, critical]
+prompt: Fetch the large report from the docs MCP server.
+tool_output_max_chars: 120
+mcp_servers:
+  - slug: docs
+    tools:
+      - name: fetch_report
+        read_only: true
+        result:
+          title: "Annual Report"
+          body: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+turns:
+  - tool_calls:
+      - name: mcp__docs__fetch_report
+        args: {}
+  - text: "Received truncated report and will narrow the query."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [mcp__docs__fetch_report]
+  tool_returns_contain:
+    - "[truncated "
+    - "chars; narrow your query or fetch specific range]"
+  request_part_sequence:
+    - [user]
+    - [user, assistant-tool-calls, tool]
+  final_text_contains: "Received truncated report"
