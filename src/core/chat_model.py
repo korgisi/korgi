@@ -9,30 +9,48 @@ and error explanations use the small model. `main` applies `DEFAULT_MODEL` and
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai.models import Model
-from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.models.openrouter import (
+    OpenRouterModel,
+    OpenRouterModelSettings,
+    OpenRouterReasoning,
+)
 from pydantic_ai.providers.openrouter import OpenRouterProvider
-from pydantic_ai.settings import ModelSettings
 
 from src.core.openrouter import (
+    OpenRouterError,
     bare_openrouter_model_id,
+    get_openrouter,
     get_openrouter_provider,
     openrouter_attribution_headers,
 )
 
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+
 DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
+DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium"
 
 _default_model_id = DEFAULT_CHAT_MODEL_ID
 _small_model_id = DEFAULT_SMALL_MODEL_ID
+_reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
 
 
 def configure_models(*, default_model: str, small_model: str) -> None:
     global _default_model_id, _small_model_id
     _default_model_id = default_model
     _small_model_id = small_model
+
+
+def configure_reasoning_effort(effort: ReasoningEffort) -> None:
+    global _reasoning_effort
+    _reasoning_effort = effort
+
+
+def default_reasoning_effort() -> ReasoningEffort:
+    return _reasoning_effort
 
 
 def to_openrouter_model(model_id: str) -> str:
@@ -79,11 +97,47 @@ def chat_model_id(model_id: str | None) -> str:
     return (model_id or "").strip() or _default_model_id
 
 
-def openrouter_model_settings(**overrides: Any) -> ModelSettings:
-    """Build `ModelSettings` carrying OpenRouter attribution headers when enabled."""
+def openrouter_reasoning_config(effort: ReasoningEffort) -> OpenRouterReasoning:
+    """Build an OpenRouter `reasoning` payload for the requested effort level."""
+    if effort == "none":
+        return OpenRouterReasoning(effort="none", exclude=True)
+    return OpenRouterReasoning(effort=effort, exclude=False)
+
+
+def openrouter_model_settings(
+    *,
+    reasoning_effort: ReasoningEffort | None = None,
+    **overrides: Any,
+) -> OpenRouterModelSettings:
+    """Build `OpenRouterModelSettings` carrying attribution headers and optional reasoning config."""
     settings: dict[str, Any] = dict(overrides)
+    if reasoning_effort is not None and "openrouter_reasoning" not in settings:
+        settings["openrouter_reasoning"] = openrouter_reasoning_config(reasoning_effort)
     headers = openrouter_attribution_headers()
     if headers:
         existing = dict(settings.get("extra_headers") or {})
         settings["extra_headers"] = {**headers, **existing}
-    return ModelSettings(**settings)
+    return OpenRouterModelSettings(**settings)
+
+
+async def resolve_reasoning_model_settings(
+    model_id: str | None,
+    *,
+    effort: ReasoningEffort | None = None,
+) -> OpenRouterModelSettings | None:
+    """Return a per-run `openrouter_reasoning` override when `model_id` supports reasoning."""
+    if not model_id:
+        return None
+    client = get_openrouter()
+    if client is None:
+        return None
+    try:
+        supported = await client.supports_reasoning(model_id)
+    except OpenRouterError:
+        return None
+    if not supported:
+        return None
+    resolved_effort = effort if effort is not None else default_reasoning_effort()
+    return OpenRouterModelSettings(
+        openrouter_reasoning=openrouter_reasoning_config(resolved_effort)
+    )

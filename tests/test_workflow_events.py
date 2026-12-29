@@ -161,9 +161,7 @@ class TestJsonableToolOutput(unittest.TestCase):
             tool_call_id="call_1",
         )
 
-        self.assertEqual(
-            jsonable_tool_output(part), {"results": ["a", "b"]}
-        )
+        self.assertEqual(jsonable_tool_output(part), {"results": ["a", "b"]})
 
     def test_list_content_stays_as_list(self) -> None:
         part = ToolReturnPart(
@@ -217,7 +215,9 @@ class TestStreamToolEvents(unittest.IsolatedAsyncioTestCase):
         fake_node = MagicMock()
         fake_node.stream = MagicMock(return_value=stream_cm)
 
-        await stream_tool_events(fake_node, run_ctx=None, queue=queue, collector=collector)
+        await stream_tool_events(
+            fake_node, run_ctx=None, queue=queue, collector=collector
+        )
 
         # --- assert the SSE stream ---
         events = _drain(queue)
@@ -277,7 +277,9 @@ class TestStreamToolEvents(unittest.IsolatedAsyncioTestCase):
         fake_node = MagicMock()
         fake_node.stream = MagicMock(return_value=stream_cm)
 
-        await stream_tool_events(fake_node, run_ctx=None, queue=queue, collector=collector)
+        await stream_tool_events(
+            fake_node, run_ctx=None, queue=queue, collector=collector
+        )
 
         self.assertEqual(
             collector,
@@ -305,7 +307,9 @@ class TestStreamToolEvents(unittest.IsolatedAsyncioTestCase):
         fake_node = MagicMock()
         fake_node.stream = MagicMock(return_value=stream_cm)
 
-        await stream_tool_events(fake_node, run_ctx=None, queue=queue, collector=collector)
+        await stream_tool_events(
+            fake_node, run_ctx=None, queue=queue, collector=collector
+        )
 
         self.assertEqual(_drain(queue), [])
         self.assertEqual(collector, {})

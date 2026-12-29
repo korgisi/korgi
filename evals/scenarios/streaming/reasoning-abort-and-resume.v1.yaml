@@ -1,0 +1,33 @@
+id: streaming.reasoning-abort-and-resume
+version: 1
+description: Aborting mid-reasoning on step 2 after a completed reasoning+tool step 1 resumes from step 1 without re-running calculate or duplicating stored reasoning blocks.
+tags: [streaming, recovery]
+prompt: Add 5 and 5, then check the time and summarize.
+resume: true
+abort_after_calls: 2
+turns:
+  - thinking: "Step 1 thought: compute 5 + 5."
+    tool_calls:
+      - name: calculate
+        args: {expression: "5 + 5"}
+  - thinking: "Step 2 thought: check current datetime."
+    tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - thinking: "Step 3 thought: summarize result."
+    text: "5 + 5 is 10."
+expect:
+  interrupted_status: aborted
+  interrupted_stop_reason: user_abort
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [calculate, get_current_datetime]
+  tools_executed: [calculate, get_current_datetime]
+  tools_executed_counts: {calculate: 1, get_current_datetime: 1}
+  final_reasoning_contains: "Step 1 thought"
+  persisted_reasoning:
+    - "Step 1 thought: compute 5 + 5."
+    - "Step 2 thought: check current datetime."
+    - "Step 3 thought: summarize result."
+  final_text_contains: "5 + 5 is 10."

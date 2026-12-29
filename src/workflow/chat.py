@@ -15,6 +15,7 @@ from src.workflow.agents import chat_agent
 from src.workflow.events import step_marker
 from src.workflow.state import WorkflowDeps
 from src.workflow.utils import (
+    emit_reasoning_delta,
     emit_text_delta,
     run_tool_capable_agent,
     run_with_abort_listener,
@@ -29,6 +30,18 @@ async def emit_text_start(deps: WorkflowDeps, text_id: str) -> None:
 
 async def emit_text_end(deps: WorkflowDeps, text_id: str) -> None:
     await deps.event_queue.put(json.dumps({"type": "text-end", "id": text_id}))
+
+
+async def emit_reasoning_start(deps: WorkflowDeps, reasoning_id: str) -> None:
+    await deps.event_queue.put(
+        json.dumps({"type": "reasoning-start", "id": reasoning_id})
+    )
+
+
+async def emit_reasoning_end(deps: WorkflowDeps, reasoning_id: str) -> None:
+    await deps.event_queue.put(
+        json.dumps({"type": "reasoning-end", "id": reasoning_id})
+    )
 
 
 async def run_chat_turn(deps: WorkflowDeps) -> None:
@@ -57,6 +70,13 @@ async def run_chat_turn(deps: WorkflowDeps) -> None:
                     delta=delta,
                 ),
                 on_text_end=lambda tid: emit_text_end(deps, tid),
+                on_reasoning_start=lambda rid: emit_reasoning_start(deps, rid),
+                on_reasoning_delta=lambda rid, delta: emit_reasoning_delta(
+                    deps,
+                    reasoning_id=rid,
+                    delta=delta,
+                ),
+                on_reasoning_end=lambda rid: emit_reasoning_end(deps, rid),
             )
 
         await run_with_abort_listener(

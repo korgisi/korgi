@@ -35,7 +35,11 @@ from typing import Annotated
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext
 
-from src.core.chat_model import openrouter_model, openrouter_model_settings
+from src.core.chat_model import (
+    openrouter_model,
+    openrouter_model_settings,
+    resolve_reasoning_model_settings,
+)
 from src.core.file_access import key_is_readable
 from src.core.mime import (
     OCTET_STREAM,
@@ -209,9 +213,7 @@ async def _retrieve_text(
 
     truncated = text[:_MODEL_TEXT_CHARS]
     if len(text) > _MODEL_TEXT_CHARS:
-        truncated += (
-            f"\n\n[truncated: {len(text) - _MODEL_TEXT_CHARS} more characters]"
-        )
+        truncated += f"\n\n[truncated: {len(text) - _MODEL_TEXT_CHARS} more characters]"
     logger.info(
         "%s text too long to return verbatim thread_id=%s s3_path=%s "
         "chars=%d limit=%d — condensing via %s",
@@ -411,7 +413,17 @@ async def _extract_with_agent(
     fetches it) or a plain `str` of already-extracted text.
     """
     try:
-        result = await _get_retrieval_agent().run([instruction, file_content])
+        reasoning_settings = await resolve_reasoning_model_settings(
+            RETRIEVAL_MODEL, effort="low"
+        )
+        run_kwargs = (
+            {"model_settings": reasoning_settings}
+            if reasoning_settings is not None
+            else {}
+        )
+        result = await _get_retrieval_agent().run(
+            [instruction, file_content], **run_kwargs
+        )
         # Record the sub-agent call into the workflow's per-call usage
         # list. The retrieval agent uses a different model than the
         # main workflow, so the captured `model_name` here matters —

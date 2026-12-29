@@ -83,7 +83,11 @@ def run_message_metadata(run: ChatRun | None) -> dict[str, Any] | None:
 
 def _parts(content: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     parts = content.get("parts") if content else None
-    return [part for part in parts if isinstance(part, dict)] if isinstance(parts, list) else []
+    return (
+        [part for part in parts if isinstance(part, dict)]
+        if isinstance(parts, list)
+        else []
+    )
 
 
 def _metadata(content: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -156,17 +160,39 @@ def _join_response_texts(chunks: Sequence[str]) -> str:
 
 
 def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    step_texts = [
-        "".join(
-            str(part.get("content") or "")
-            for part in _parts(content)
-            if part.get("part_kind") == "text"
-        )
-        for content in contents
-        if content.get("kind") == "response"
-    ]
-    text = _join_response_texts(step_texts)
-    parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+    parts: list[dict[str, Any]] = []
+    pending_step_texts: list[str] = []
+
+    def flush_pending_texts() -> None:
+        if not pending_step_texts:
+            return
+        joined = _join_response_texts(pending_step_texts)
+        pending_step_texts.clear()
+        if joined:
+            parts.append({"type": "text", "text": joined})
+
+    for content in contents:
+        if content.get("kind") != "response":
+            continue
+        step_text_pieces: list[str] = []
+        for part in _parts(content):
+            part_kind = part.get("part_kind")
+            if part_kind == "thinking":
+                thought = str(part.get("content") or "")
+                if thought.strip():
+                    if step_text_pieces:
+                        pending_step_texts.append("".join(step_text_pieces))
+                        step_text_pieces.clear()
+                    flush_pending_texts()
+                    parts.append({"type": "reasoning", "text": thought})
+            elif part_kind == "text":
+                piece = str(part.get("content") or "")
+                if piece:
+                    step_text_pieces.append(piece)
+        if step_text_pieces:
+            pending_step_texts.append("".join(step_text_pieces))
+
+    flush_pending_texts()
     data_parts: list[dict[str, Any]] = []
     data_index_by_id: dict[str, int] = {}
     for content in contents:

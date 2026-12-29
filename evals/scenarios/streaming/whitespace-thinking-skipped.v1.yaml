@@ -1,0 +1,17 @@
+id: streaming.whitespace-thinking-skipped
+version: 1
+description: Whitespace-only ThinkingPart blocks never emit empty reasoning-start/delta/end events on the SSE stream.
+tags: [streaming]
+prompt: Say hello.
+turns:
+  - thinking: "   \n\t  "
+    text: "Hello!"
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  final_text_contains: "Hello!"
+  stream_types:
+    - text-start
+    - text-delta
+    - text-end

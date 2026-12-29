@@ -32,6 +32,24 @@ async def emit_text_delta(
     )
 
 
+async def emit_reasoning_delta(
+    deps: WorkflowDeps,
+    *,
+    reasoning_id: str,
+    delta: str,
+) -> None:
+    deps.final_reasoning_collector.append(delta)
+    await deps.event_queue.put(
+        json.dumps(
+            {
+                "type": "reasoning-delta",
+                "id": reasoning_id,
+                "delta": delta,
+            }
+        )
+    )
+
+
 async def run_tool_capable_agent(
     deps: WorkflowDeps,
     *,
@@ -42,6 +60,9 @@ async def run_tool_capable_agent(
     on_text_start: Callable[[str], Awaitable[None]] | None = None,
     on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
     on_text_end: Callable[[str], Awaitable[None]] | None = None,
+    on_reasoning_start: Callable[[str], Awaitable[None]] | None = None,
+    on_reasoning_delta: Callable[[str, str], Awaitable[None]] | None = None,
+    on_reasoning_end: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Drive a tool-capable pydantic_ai agent through the controlled step loop."""
     result = await run_step_loop(
@@ -53,6 +74,9 @@ async def run_tool_capable_agent(
         on_text_start=on_text_start,
         on_text_delta=on_text_delta,
         on_text_end=on_text_end,
+        on_reasoning_start=on_reasoning_start,
+        on_reasoning_delta=on_reasoning_delta,
+        on_reasoning_end=on_reasoning_end,
     )
     deps.run_status = result.status
     deps.stop_reason = result.stop_reason

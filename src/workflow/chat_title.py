@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import logging
 
-from src.core.chat_model import agent_run_model, small_model
+from src.core.chat_model import (
+    agent_run_model,
+    resolve_reasoning_model_settings,
+    small_model,
+)
 from src.core.realtime import publish_chat_updated
 from src.domain.chat.repository import ChatRepository
 from src.workflow.agents import chat_title_agent
@@ -43,10 +47,20 @@ async def generate_chat_title(*, chat_id: str, user_id: str, text: str) -> None:
     if not text:
         return
     try:
+        model_name = small_model()
+        reasoning_settings = await resolve_reasoning_model_settings(
+            model_name, effort="none"
+        )
+        run_kwargs = (
+            {"model_settings": reasoning_settings}
+            if reasoning_settings is not None
+            else {}
+        )
         agent = chat_title_agent()
         result = await agent.run(
             f"Message: {text[:MAX_PROMPT_CHARS]}",
-            model=agent_run_model(agent, small_model()),
+            model=agent_run_model(agent, model_name),
+            **run_kwargs,
         )
         title = clean_title(result.output)
         if not title:

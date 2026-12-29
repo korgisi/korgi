@@ -1,0 +1,31 @@
+id: streaming.reasoning-then-tool-stream
+version: 1
+description: ThinkingPart reasoning deltas stream in order before tool execution and final answer text across a multi-step turn.
+tags: [critical, streaming]
+prompt: Compute 7 * 8 and explain the result.
+turns:
+  - thinking: "First compute 7 * 8 with the calculator."
+    tool_calls:
+      - name: calculate
+        args: {expression: "7 * 8"}
+  - thinking: "The calculator returned 56; formulate a concise answer."
+    text: "7 * 8 equals 56."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [calculate]
+  final_reasoning_contains: "First compute 7 * 8"
+  final_text_contains: "7 * 8 equals 56."
+  stream_types:
+    - reasoning-start
+    - reasoning-delta
+    - reasoning-end
+    - tool-input-available
+    - tool-output-available
+    - reasoning-start
+    - reasoning-delta
+    - reasoning-end
+    - text-start
+    - text-delta
+    - text-end
