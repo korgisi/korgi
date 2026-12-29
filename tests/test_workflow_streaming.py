@@ -320,6 +320,45 @@ class TestStreamModelText(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(flushed_text, ["A", "B"])
         self.assertEqual(collected_text, ["A", "B"])
 
+    async def test_flushes_pending_delta_on_debounce_deadline_during_provider_pause(
+        self,
+    ) -> None:
+        deltas: list[str] = []
+        second_flushed = asyncio.Event()
+        allow_finish = asyncio.Event()
+
+        async def paused_events():
+            yield PartStartEvent(index=0, part=ThinkingPart(content="A"))
+            yield PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta="B"))
+            # Stall upstream until the debounce timer flushes "B" on its own.
+            await allow_finish.wait()
+            yield PartEndEvent(index=0, part=ThinkingPart(content="AB"))
+
+        stream_cm = MagicMock()
+        stream_cm.__aenter__ = AsyncMock(return_value=paused_events())
+        stream_cm.__aexit__ = AsyncMock(return_value=None)
+        node = MagicMock()
+        node.stream = MagicMock(return_value=stream_cm)
+
+        async def on_reasoning_delta(_pid: str, delta: str) -> None:
+            deltas.append(delta)
+            if delta == "B":
+                second_flushed.set()
+
+        stream_task = asyncio.create_task(
+            stream_model_text(
+                node,
+                run_ctx=None,
+                abort_event=asyncio.Event(),
+                on_reasoning_delta=on_reasoning_delta,
+                debounce_by=0.012,
+            )
+        )
+        await asyncio.wait_for(second_flushed.wait(), timeout=0.5)
+        self.assertEqual(deltas, ["A", "B"])
+        allow_finish.set()
+        await asyncio.wait_for(stream_task, timeout=0.5)
+
 
 class TestTextHelpers(unittest.IsolatedAsyncioTestCase):
     def test_collect_response_text_joins_steps_with_paragraph_breaks(self) -> None:

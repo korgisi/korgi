@@ -1,0 +1,32 @@
+id: streaming.reasoning-question-pause-resume
+version: 1
+description: Reasoning streamed before a question pause is preserved in both final_reasoning and persisted messages when the resumed pass emits text only.
+tags: [streaming, human-in-the-loop]
+prompt: Deploy my service now.
+turns:
+  - thinking: "Need user confirmation on target environment before deploying."
+    tool_calls:
+      - name: question
+        args:
+          questions:
+            - question: Which environment should I deploy to?
+              header: Environment
+              options:
+                - label: Staging
+                - label: Production
+  - text: "Deploying to Production now."
+answers:
+  - "Production"
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [question]
+  tools_executed: [question]
+  final_reasoning_contains: "Need user confirmation on target environment"
+  persisted_reasoning:
+    - "Need user confirmation on target environment before deploying."
+  final_text_contains: "Deploying to Production"

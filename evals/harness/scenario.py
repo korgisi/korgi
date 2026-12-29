@@ -222,6 +222,7 @@ class ScenarioRun:
     message_kinds: list[str] = field(default_factory=list)
     final_text: str = ""
     final_reasoning: str = ""
+    persisted_reasoning: list[str] = field(default_factory=list)
     error: str | None = None
     stream_types: list[str] = field(default_factory=list)
     persisted_kinds: list[str] = field(default_factory=list)
@@ -939,6 +940,7 @@ def _deps(
     *,
     queue: asyncio.Queue[str | None],
     final_text: list[str],
+    final_reasoning: list[str],
     usage: list[dict],
     tool_calls: dict[str, dict],
     persist_steps: Callable[[list], Any],
@@ -970,6 +972,7 @@ def _deps(
         prompt=effective_prompt,
         context_instructions=context_instructions,
         final_text_collector=final_text,
+        final_reasoning_collector=final_reasoning,
         tool_calls_collector=tool_calls,
         usage_collector=usage,
         message_history=history,
@@ -1092,6 +1095,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     bot_consult_instructions: list[str] = []
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     final_text: list[str] = []
+    final_reasoning: list[str] = []
     usage: list[dict] = []
     tool_calls: dict[str, dict] = {}
     mcp_toolsets = _build_mcp_toolsets(scenario, executed, counts)
@@ -1577,6 +1581,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     run,
                     queue=queue,
                     final_text=final_text,
+                    final_reasoning=final_reasoning,
                     usage=usage,
                     tool_calls=tool_calls_from_messages(stored),
                     persist_steps=persist_steps,
@@ -1610,6 +1615,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 run,
                 queue=queue,
                 final_text=final_text,
+                final_reasoning=final_reasoning,
                 usage=usage,
                 tool_calls=tool_calls,
                 persist_steps=persist_steps,
@@ -1696,6 +1702,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                         run,
                         queue=queue,
                         final_text=final_text,
+                        final_reasoning=final_reasoning,
                         usage=usage,
                         tool_calls=tool_calls_from_messages(stored),
                         persist_steps=persist_steps,
@@ -1758,6 +1765,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     run,
                     queue=queue,
                     final_text=final_text,
+                    final_reasoning=final_reasoning,
                     usage=usage,
                     tool_calls=tool_calls_from_messages(stored),
                     persist_steps=persist_steps,
@@ -1864,9 +1872,15 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
-    if "deps" in current:
-        run.final_reasoning = "".join(current["deps"].final_reasoning_collector)
+    run.final_reasoning = "".join(final_reasoning)
     if result is not None:
+        run.persisted_reasoning = [
+            part.content
+            for msg in result.messages
+            if isinstance(msg, ModelResponse)
+            for part in msg.parts
+            if isinstance(part, ThinkingPart) and part.content.strip()
+        ]
         run.status = result.status
         run.stop_reason = result.stop_reason
         run.message_kinds = [message.kind for message in result.messages]
@@ -1907,6 +1921,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         compare("tools_executed_counts", actual_counts)
     compare("retry_tools", run.retry_tools)
     compare("message_kinds", run.message_kinds)
+    compare("persisted_reasoning", run.persisted_reasoning)
     compare("stream_types", run.stream_types)
     compare("persisted_kinds", run.persisted_kinds)
     compare("resumed", run.resumed)
@@ -2130,6 +2145,7 @@ def trace_for(
             "message_kinds": run.message_kinds,
             "final_text": run.final_text,
             "final_reasoning": run.final_reasoning,
+            "persisted_reasoning": run.persisted_reasoning,
             "error": run.error,
             "stream_types": run.stream_types,
             "persisted_kinds": run.persisted_kinds,

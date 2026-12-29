@@ -10,9 +10,10 @@ emission (`emit_text_notice`), and response text aggregation
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -39,6 +40,15 @@ class _StreamingPartState:
     ended: bool = False
     pending: list[str] = field(default_factory=list)
     last_flush: float = 0.0
+
+
+async def _next_stream_event(
+    iterator: AsyncIterator[object],
+) -> tuple[bool, object]:
+    try:
+        return True, await anext(iterator)
+    except StopAsyncIteration:
+        return False, None
 
 
 async def emit_text_notice(
@@ -168,9 +178,37 @@ async def stream_model_text(
         ):
             await flush_part(state)
 
+    def next_flush_delay() -> float | None:
+        if debounce_by <= 0:
+            return None
+        now_ts = clock()
+        delays = [
+            max(0.0, debounce_by - (now_ts - state.last_flush))
+            for state in active.values()
+            if state.started and not state.ended and state.pending
+        ]
+        return min(delays) if delays else None
+
     async with node.stream(run_ctx) as request_stream:
+        iterator = aiter(request_stream)
+        next_task: asyncio.Task[tuple[bool, object]] | None = None
         try:
-            async for event in request_stream:
+            while True:
+                if next_task is None:
+                    next_task = asyncio.create_task(_next_stream_event(iterator))
+                delay = next_flush_delay()
+                if delay is not None:
+                    done, _ = await asyncio.wait({next_task}, timeout=delay)
+                    if not done:
+                        for state in active.values():
+                            if state.started and not state.ended and state.pending:
+                                await flush_part(state)
+                        continue
+                has_event, event = await next_task
+                next_task = None
+                if not has_event:
+                    break
+
                 if isinstance(event, PartStartEvent):
                     if isinstance(event.part, TextPart) and on_text_delta is not None:
                         state = _StreamingPartState(
@@ -225,6 +263,10 @@ async def stream_model_text(
                     await flush_part(state)
                     await end_part(state)
         finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await next_task
             task = asyncio.current_task()
             externally_cancelled = task is not None and task.cancelling() > 0
             for state in active.values():

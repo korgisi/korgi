@@ -30,6 +30,8 @@ from src.core.chat_model import (
 )
 from src.core.openrouter import OpenRouterClient, configure_openrouter
 from src.core.run_limits import RunLimits
+from src.core.ui_messages import to_chat_messages
+from src.db.models import Message
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
     RUN_ABORTED,
@@ -380,6 +382,131 @@ class TestThinkingTokenEstimationAndPartialPersistence(
         self.assertIsInstance(last.parts[0], ThinkingPart)
         self.assertEqual(last.parts[0].content, "Partial thought before timeout.")
         self.assertIsInstance(last.parts[1], TextPart)
+
+    async def test_slow_reasoning_lookup_times_out_without_exceeding_run_deadline(
+        self,
+    ) -> None:
+        agent: Agent[RunDeps, str] = Agent(ScriptedModel([]), deps_type=RunDeps)
+        model = ScriptedModel([ScriptedTurn(text="Fast reply.")])
+        deps = WorkflowDeps(
+            event_queue=asyncio.Queue(),
+            abort_event=asyncio.Event(),
+            thread_id="c1",
+            resource_id="u1",
+            prompt="Go",
+            context_instructions="",
+            final_text_collector=[],
+            limits=RunLimits(max_steps=5, max_cost_usd=1.0, timeout_seconds=0.03),
+        )
+
+        async def stalled_lookup(_model_id: str, **_kwargs):
+            await asyncio.sleep(5.0)
+            return {"openrouter_reasoning": {"effort": "medium", "exclude": False}}
+
+        with (
+            patch(
+                "src.workflow.loop.resolve_reasoning_model_settings",
+                side_effect=stalled_lookup,
+            ),
+            agent.override(model=model),
+        ):
+            result = await asyncio.wait_for(
+                run_step_loop(
+                    deps,
+                    agent_factory=lambda: agent,
+                    prompt="Go",
+                    usage_agent_name="chat",
+                    usage_model_name="openrouter:slow/catalog",
+                ),
+                timeout=0.5,
+            )
+
+        self.assertEqual(
+            (result.status, result.stop_reason), (RUN_COMPLETED, STOP_TIMEOUT)
+        )
+
+    def test_ui_messages_preserves_interleaved_reasoning_and_text_order(
+        self,
+    ) -> None:
+        def msg(msg_id: str, role: str, seq: int, content: dict) -> Message:
+            return Message(
+                id=msg_id,
+                chat_id="c1",
+                user_id="u1",
+                run_id="r1",
+                role=role,
+                kind=content["kind"],
+                seq=seq,
+                content=content,
+            )
+
+        rows = [
+            msg(
+                "u1",
+                "user",
+                0,
+                {
+                    "kind": "request",
+                    "parts": [{"part_kind": "user-prompt", "content": "Go"}],
+                },
+            ),
+            msg(
+                "a1",
+                "assistant",
+                1,
+                {
+                    "kind": "response",
+                    "parts": [
+                        {"part_kind": "thinking", "content": "Thought 1"},
+                        {"part_kind": "text", "content": "Preamble 1."},
+                        {
+                            "part_kind": "tool-call",
+                            "tool_name": "calc",
+                            "args": {},
+                            "tool_call_id": "c1",
+                        },
+                    ],
+                },
+            ),
+            msg(
+                "a1:1",
+                "assistant",
+                2,
+                {
+                    "kind": "request",
+                    "parts": [
+                        {
+                            "part_kind": "tool-return",
+                            "tool_name": "calc",
+                            "tool_call_id": "c1",
+                            "content": "4",
+                        }
+                    ],
+                },
+            ),
+            msg(
+                "a1:2",
+                "assistant",
+                3,
+                {
+                    "kind": "response",
+                    "parts": [
+                        {"part_kind": "thinking", "content": "Thought 2"},
+                        {"part_kind": "text", "content": "Final 2."},
+                    ],
+                },
+            ),
+        ]
+        messages = to_chat_messages(rows)
+        self.assertEqual(
+            messages[1].parts,
+            [
+                {"type": "reasoning", "text": "Thought 1"},
+                {"type": "text", "text": "Preamble 1."},
+                {"type": "reasoning", "text": "Thought 2"},
+                {"type": "text", "text": "Final 2."},
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -325,7 +325,13 @@ async def run_step_loop(
     }
     if usage_model_name:
         iter_kwargs["model"] = usage_model_name
-        reasoning_settings = await resolve_reasoning_model_settings(usage_model_name)
+        try:
+            async with asyncio.timeout(remaining_timeout()):
+                reasoning_settings = await resolve_reasoning_model_settings(
+                    usage_model_name
+                )
+        except TimeoutError:
+            reasoning_settings = None
         if reasoning_settings is not None:
             iter_kwargs["model_settings"] = reasoning_settings
     if deps.deferred_tool_results is not None:
