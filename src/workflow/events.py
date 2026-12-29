@@ -35,6 +35,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
+from src.workflow.streaming import stream_model_text as stream_model_text
+
 
 def _data_payload(name: str, data: dict) -> str:
     payload = {"type": f"data-{name}", "data": data}
@@ -482,43 +484,6 @@ def collect_response_text(messages: Sequence[ModelMessage]) -> str:
         else:
             result = f"{result.rstrip()}\n\n{chunk.lstrip('\n')}"
     return result
-
-
-async def stream_model_text(
-    node,
-    run_ctx,
-    *,
-    abort_event,
-    on_text_start: Callable[[str], Awaitable[None]] | None = None,
-    on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
-    on_text_end: Callable[[str], Awaitable[None]] | None = None,
-    collected: list[str] | None = None,
-) -> list[str]:
-    """Stream text deltas from a `ModelRequestNode`, emitting start/delta/end."""
-    parts = collected if collected is not None else []
-    if on_text_delta is None:
-        return parts
-    async with node.stream(run_ctx) as request_stream:
-        text_id = str(uuid.uuid4())
-        started = False
-        try:
-            async for delta in request_stream.stream_text(
-                delta=True,
-                debounce_by=0.01,
-            ):
-                if abort_event.is_set():
-                    raise asyncio.CancelledError
-                if delta:
-                    parts.append(delta)
-                    if not started:
-                        if on_text_start:
-                            await on_text_start(text_id)
-                        started = True
-                    await on_text_delta(text_id, delta)
-        finally:
-            if started and on_text_end:
-                await on_text_end(text_id)
-    return parts
 
 
 async def stream_tool_events(

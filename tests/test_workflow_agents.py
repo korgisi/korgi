@@ -194,3 +194,46 @@ class TestWorkflowAgents(unittest.TestCase):
         )
         self.assertIn("ui_prompt", [tool.name for tool in visible_openui])
         self.assertIn("goal_complete", [tool.name for tool in visible_goal])
+
+    def test_chat_agent_uses_openrouter_cache_and_provider_sort_settings(self) -> None:
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(**kwargs),
+        ):
+            chat_kwargs = agents.chat_agent()
+
+        model_settings = chat_kwargs["model_settings"]
+        self.assertTrue(model_settings["parallel_tool_calls"])
+        self.assertEqual(
+            model_settings["openrouter_provider"],
+            {"sort": "latency", "allow_fallbacks": True},
+        )
+        self.assertTrue(model_settings["openrouter_cache_instructions"])
+        self.assertTrue(model_settings["openrouter_cache_tool_definitions"])
+        self.assertTrue(model_settings["openrouter_cache_messages"])
+
+    def test_datetime_instruction_is_date_only_and_byte_stable_across_seconds(
+        self,
+    ) -> None:
+        from datetime import UTC, datetime
+
+        ctx = SimpleNamespace(
+            deps=RunDeps(thread_id="c1", timezone="Europe/Ljubljana")
+        )
+        t1 = datetime(2026, 12, 29, 10, 0, 1, tzinfo=UTC)
+        t2 = datetime(2026, 12, 29, 10, 15, 59, tzinfo=UTC)
+        with patch("src.workflow.agents.datetime") as mocked_dt:
+            mocked_dt.now.return_value = t1
+            first = asyncio.run(
+                agents._current_datetime_with_timezone_prompt(ctx)  # type: ignore[arg-type]
+            )
+            mocked_dt.now.return_value = t2
+            second = asyncio.run(
+                agents._current_datetime_with_timezone_prompt(ctx)  # type: ignore[arg-type]
+            )
+
+        self.assertEqual(first, second)
+        self.assertEqual(
+            first,
+            "Today's date (UTC): 2026-12-29, User timezone: Europe/Ljubljana",
+        )

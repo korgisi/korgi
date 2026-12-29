@@ -15,6 +15,7 @@ from src.api.handlers import register_exception_handlers
 from src.api.middleware import UploadSizeLimitMiddleware
 from src.api.openapi import OPENAPI_URL, build_openapi
 from src.api.routers import health, v1
+from src.core.chat_model import configure_openrouter_provider_sort
 from src.core.login_throttle import LoginThrottle
 from src.core.observability import setup_telemetry, shutdown_telemetry
 from src.core.openrouter import (
@@ -76,6 +77,7 @@ def create_app(
         configure_run_limits(settings.run_limits)
         configure_goal_limits(settings.goal_limits)
         configure_openrouter_attribution(settings.openrouter_attribution_enabled)
+        configure_openrouter_provider_sort(settings.openrouter_provider_sort)
         configure_openrouter(openrouter)
         configure_mcp_pool(mcp_pool)
         configure_push_relay(

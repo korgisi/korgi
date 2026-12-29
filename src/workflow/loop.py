@@ -14,6 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from opentelemetry import trace
 from pydantic_ai import (
     Agent,
     DeferredToolRequests,
@@ -31,6 +32,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 
+from src.core.chat_model import openrouter_model_settings
+from src.core.observability import (
+    llm_step_span,
+    record_llm_cache_read,
+    record_llm_ttft,
+)
 from src.core.run_limits import default_run_limits
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
@@ -59,9 +66,9 @@ from src.workflow.events import (
     collect_response_text,
     emit_compaction,
     emit_text_notice,
-    stream_model_text,
     stream_tool_events,
 )
+from src.workflow.streaming import stream_model_text
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
 from src.workflow.history import split_trailing_user_prompts_for_deferred_resume
 from src.workflow.payloads import (
@@ -307,6 +314,11 @@ async def run_step_loop(
         "usage_limits": UsageLimits(
             request_limit=limits.max_steps,
         ),
+        "model_settings": openrouter_model_settings(
+            session_id=deps.thread_id,
+            parallel_tool_calls=True,
+            cache_control=True,
+        ),
     }
     if usage_model_name:
         iter_kwargs["model"] = usage_model_name
@@ -320,6 +332,8 @@ async def run_step_loop(
         deps.goal_completion_summary = summary
 
     consecutive_goal_nudges = 0
+    outer_span = trace.get_current_span()
+    first_ttft_recorded = False
 
     async with agent_factory().iter(
         None if deps.resuming else prompt,
@@ -390,54 +404,72 @@ async def run_step_loop(
                     agent_run.usage().cache_read_tokens,
                     agent_run.usage().cache_write_tokens,
                 )
-                try:
-                    async with asyncio.timeout(remaining_timeout()):
-                        await stream_model_text(
-                            node,
-                            agent_run.ctx,
-                            abort_event=deps.abort_event,
-                            on_text_start=on_text_start,
-                            on_text_delta=(
-                                delta_checkpoint if on_text_delta is not None else None
-                            ),
-                            on_text_end=on_text_end,
-                            collected=step_text_parts,
-                        )
-                        next_node = await agent_run.next(node)
-                except TimeoutError:
-                    return await stop_with_notice(
-                        STOP_TIMEOUT,
-                        TIMEOUT_NOTICE,
-                        partial_text="".join(step_text_parts),
-                    )
-                except UsageLimitExceeded as exc:
-                    delta_record = build_usage_delta_record(
-                        agent_name=usage_agent_name,
-                        model_name=usage_model_name,
-                        before=usage_before,
-                        after=agent_run.usage(),
-                    )
-                    if delta_record is not None:
-                        deps.usage_collector.append(delta_record)
-                    limit_stop = classify_usage_limit_error(exc)
-                    return await stop_with_notice(
-                        limit_stop.stop_reason,
-                        limit_stop.notice,
-                        partial_text="".join(step_text_parts),
-                    )
+                with llm_step_span(
+                    step=steps + 1, model=usage_model_name
+                ) as step_span:
+                    def _on_ttft(ttft_ms: float) -> None:
+                        nonlocal first_ttft_recorded
+                        record_llm_ttft(ttft_ms, span=step_span)
+                        if not first_ttft_recorded:
+                            first_ttft_recorded = True
+                            record_llm_ttft(ttft_ms, span=outer_span)
 
-                response: ModelResponse | None = (
-                    next_node.model_response
-                    if Agent.is_call_tools_node(next_node)
-                    else next(
-                        (
-                            msg
-                            for msg in reversed(agent_run.ctx.state.message_history)
-                            if isinstance(msg, ModelResponse)
-                        ),
-                        None,
+                    try:
+                        async with asyncio.timeout(remaining_timeout()):
+                            await stream_model_text(
+                                node,
+                                agent_run.ctx,
+                                abort_event=deps.abort_event,
+                                on_text_start=on_text_start,
+                                on_text_delta=(
+                                    delta_checkpoint
+                                    if on_text_delta is not None
+                                    else None
+                                ),
+                                on_text_end=on_text_end,
+                                collected=step_text_parts,
+                                clock=clock,
+                                on_ttft_ms=_on_ttft,
+                            )
+                            next_node = await agent_run.next(node)
+                    except TimeoutError:
+                        return await stop_with_notice(
+                            STOP_TIMEOUT,
+                            TIMEOUT_NOTICE,
+                            partial_text="".join(step_text_parts),
+                        )
+                    except UsageLimitExceeded as exc:
+                        delta_record = build_usage_delta_record(
+                            agent_name=usage_agent_name,
+                            model_name=usage_model_name,
+                            before=usage_before,
+                            after=agent_run.usage(),
+                        )
+                        if delta_record is not None:
+                            deps.usage_collector.append(delta_record)
+                        limit_stop = classify_usage_limit_error(exc)
+                        return await stop_with_notice(
+                            limit_stop.stop_reason,
+                            limit_stop.notice,
+                            partial_text="".join(step_text_parts),
+                        )
+
+                    response: ModelResponse | None = (
+                        next_node.model_response
+                        if Agent.is_call_tools_node(next_node)
+                        else next(
+                            (
+                                msg
+                                for msg in reversed(agent_run.ctx.state.message_history)
+                                if isinstance(msg, ModelResponse)
+                            ),
+                            None,
+                        )
                     )
-                )
+                    if response is not None:
+                        record_llm_cache_read(
+                            response.usage.cache_read_tokens, span=step_span
+                        )
                 if response is not None:
                     steps += 1
                     last_step_tokens = response_context_tokens(response)

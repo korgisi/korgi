@@ -388,6 +388,22 @@ class TestSettings(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 make(database_url="x", **bad)
 
+    def test_openrouter_provider_sort_setting(self) -> None:
+        self.assertEqual(make(database_url="x").openrouter_provider_sort, "latency")
+        self.assertEqual(
+            make(database_url="x", openrouter_provider_sort="  ").openrouter_provider_sort,
+            "latency",
+        )
+        for sort in ("latency", "throughput", "price"):
+            self.assertEqual(
+                make(
+                    database_url="x", openrouter_provider_sort=f" {sort.upper()} "
+                ).openrouter_provider_sort,
+                sort,
+            )
+        with self.assertRaises(ValidationError):
+            make(database_url="x", openrouter_provider_sort="random")
+
     def test_push_relay_settings(self) -> None:
         disabled = make(database_url="x")
         self.assertIsNone(disabled.push_relay_url)

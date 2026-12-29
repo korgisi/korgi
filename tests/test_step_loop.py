@@ -922,6 +922,205 @@ class TestSteeringInStepLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, STOP_END_TURN)
         self.assertEqual(len(queued), 1)
 
+    async def test_propagates_sticky_session_cache_settings_stable_prefix_and_otel_metrics(
+        self,
+    ) -> None:
+        from contextlib import asynccontextmanager
+
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+            InMemorySpanExporter,
+        )
+        from pydantic_ai.messages import InstructionPart
+        from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+        from pydantic_ai.usage import RequestUsage
+
+        from src.core import observability
+        from src.workflow.agents import _current_datetime_with_timezone_prompt
+
+        seen_settings: list[dict[str, Any]] = []
+        seen_instructions: list[str] = []
+        current_now = [datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)]
+        ticks = iter(
+            [100.0, 100.0, 100.0, 100.25, 100.3, 100.5, 100.5, 100.5, 100.6, 100.7]
+        )
+        last_tick = 100.7
+
+        def fake_clock() -> float:
+            nonlocal last_tick
+            try:
+                last_tick = next(ticks)
+            except StopIteration:
+                last_tick += 0.01
+            return last_tick
+
+        class _CachingStream(StreamedResponse):
+            def __init__(self, step_idx: int) -> None:
+                super().__init__(model_request_parameters=ModelRequestParameters())
+                self._step_idx = step_idx
+                self._timestamp = datetime.now(UTC)
+
+            async def _get_event_iterator(self):
+                if self._step_idx == 0:
+                    self._usage = RequestUsage(
+                        input_tokens=1000,
+                        output_tokens=20,
+                        cache_read_tokens=0,
+                    )
+                    yield self._parts_manager.handle_part(
+                        vendor_part_id="tc-1",
+                        part=ToolCallPart(
+                            tool_name="ping", args={}, tool_call_id="tc-1"
+                        ),
+                    )
+                else:
+                    self._usage = RequestUsage(
+                        input_tokens=1050,
+                        output_tokens=15,
+                        cache_read_tokens=900,
+                    )
+                    for event in self._parts_manager.handle_text_delta(
+                        vendor_part_id="t", content="pong"
+                    ):
+                        yield event
+
+            @property
+            def model_name(self) -> str:
+                return "openrouter:anthropic/claude-sonnet-4.5"
+
+            @property
+            def provider_name(self) -> str | None:
+                return "openrouter"
+
+            @property
+            def provider_url(self) -> str | None:
+                return None
+
+            @property
+            def timestamp(self) -> datetime:
+                return self._timestamp
+
+        class _CapturingModel(Model):
+            def __init__(self) -> None:
+                super().__init__()
+                self._step = 0
+
+            async def request(
+                self, messages, model_settings, model_request_parameters
+            ):
+                raise AssertionError("expected streaming request")
+
+            @asynccontextmanager
+            async def request_stream(
+                self,
+                messages,
+                model_settings,
+                model_request_parameters,
+                run_context=None,
+            ):
+                seen_settings.append(dict(model_settings or {}))
+                if model_request_parameters.instruction_parts:
+                    seen_instructions.append(
+                        InstructionPart.join(model_request_parameters.instruction_parts)
+                        or ""
+                    )
+                step_idx = self._step
+                self._step += 1
+                # Advance wall clock by 7 seconds between steps.
+                current_now[0] = current_now[0] + timedelta(seconds=7)
+                yield _CachingStream(step_idx)
+
+            @property
+            def model_name(self) -> str:
+                return "openrouter:anthropic/claude-sonnet-4.5"
+
+            @property
+            def system(self) -> str:
+                return "openrouter"
+
+        def ping() -> str:
+            return "ok"
+
+        capturing_model = _CapturingModel()
+        agent: Agent[RunDeps, str] = Agent(
+            capturing_model,
+            deps_type=RunDeps,
+            tools=[ping],
+            instructions="Static system prompt",
+        )
+        agent.instructions(_current_datetime_with_timezone_prompt)
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        orig_tracer = observability.tracer
+        observability.tracer = provider.get_tracer("test")
+        try:
+            deps = WorkflowDeps(
+                event_queue=asyncio.Queue(),
+                abort_event=asyncio.Event(),
+                thread_id="chat-sticky-99",
+                resource_id="u1",
+                prompt="Ping twice",
+                context_instructions="",
+                final_text_collector=[],
+                run_id="run-sticky-1",
+                timezone="UTC",
+            )
+            with (
+                patch("src.workflow.agents.datetime") as mocked_dt,
+                observability.run_span("run-sticky-1", "chat"),
+                agent.override(model=capturing_model),
+            ):
+                mocked_dt.now.side_effect = lambda tz=None: current_now[0]
+                result = await run_step_loop(
+                    deps,
+                    agent_factory=lambda: agent,
+                    prompt=deps.prompt,
+                    usage_agent_name="chat",
+                    usage_model_name="openrouter:anthropic/claude-sonnet-4.5",
+                    on_text_delta=AsyncMock(),
+                    clock=fake_clock,
+                )
+        finally:
+            observability.tracer = orig_tracer
+
+        self.assertEqual(result.stop_reason, STOP_END_TURN)
+        self.assertEqual(len(seen_settings), 2)
+        for settings in seen_settings:
+            self.assertEqual(settings["extra_body"], {"session_id": "chat-sticky-99"})
+            self.assertEqual(
+                settings["extra_headers"]["x-session-id"], "chat-sticky-99"
+            )
+            self.assertEqual(
+                settings["openrouter_provider"],
+                {"sort": "latency", "allow_fallbacks": True},
+            )
+            self.assertTrue(settings["openrouter_cache_instructions"])
+            self.assertTrue(settings["openrouter_cache_tool_definitions"])
+            self.assertTrue(settings["openrouter_cache_messages"])
+
+        # System instructions stay byte-identical across multi-second steps.
+        self.assertEqual(len(seen_instructions), 2)
+        self.assertEqual(seen_instructions[0], seen_instructions[1])
+        self.assertIn("Today's date (UTC): 2026-12-29", seen_instructions[0])
+
+        # Step 2 reports cache_read_tokens > 0 in usage_collector and OTel spans.
+        self.assertEqual(deps.usage_collector[0]["tokens"]["cacheRead"], 0)
+        self.assertEqual(deps.usage_collector[1]["tokens"]["cacheRead"], 900)
+
+        spans = exporter.get_finished_spans()
+        step_spans = [s for s in spans if s.name == "llm.step"]
+        run_spans = [s for s in spans if s.name == "run"]
+        self.assertEqual(len(step_spans), 2)
+        self.assertEqual(len(run_spans), 1)
+        self.assertIn("korgi.llm.ttft_ms", step_spans[0].attributes)
+        self.assertIn("korgi.llm.ttft_ms", step_spans[1].attributes)
+        self.assertEqual(step_spans[0].attributes["korgi.run.cache_read_tokens"], 0)
+        self.assertEqual(step_spans[1].attributes["korgi.run.cache_read_tokens"], 900)
+        self.assertIn("korgi.llm.ttft_ms", run_spans[0].attributes)
+
 
 class TestScheduleFollowUpIdempotency(unittest.IsolatedAsyncioTestCase):
     def test_idempotency_key_is_deterministic_per_run_and_tool_call(self) -> None:

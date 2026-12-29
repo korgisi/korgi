@@ -15,7 +15,10 @@ from src.api.app import create_app
 from src.background.app import app as queue_app
 from src.background.worker import run_worker
 from src.core.admin_user import sync_admin_user
-from src.core.chat_model import configure_models
+from src.core.chat_model import (
+    configure_models,
+    configure_openrouter_provider_sort,
+)
 from src.core.logging import configure_logging, resolve_log_file
 from src.core.openrouter import (
     OpenRouterClient,
@@ -84,6 +87,7 @@ def main() -> None:
     configure_models(
         default_model=settings.default_model, small_model=settings.small_model
     )
+    configure_openrouter_provider_sort(settings.openrouter_provider_sort)
     configure_openrouter_attribution(settings.openrouter_attribution_enabled)
     configure_run_limits(settings.run_limits)
     configure_child_run_limits(settings.child_run_limits)
