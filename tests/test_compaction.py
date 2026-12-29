@@ -16,9 +16,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
+    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -30,22 +32,31 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 
 from shared_db_case import SharedDbTestCase
 from src.core.openrouter import OpenRouterError, configure_openrouter
-from src.core.run_limits import RunLimits
+from src.core.run_limits import (
+    CompactionLimits,
+    RunLimits,
+    configure_compaction_limits,
+)
 from src.core.ui_messages import to_chat_messages
 from src.deps import RunDeps
 from src.domain.chat_run.models import RUN_COMPLETED, STOP_END_TURN
 from src.domain.message.repository import MessageRepository
 from src.workflow.compaction import (
+    COMPACTION_MAX_CONTEXT_TOKENS,
     COMPACTION_SUMMARY_PREFIX,
     DEFAULT_CONTEXT_LENGTH,
+    PRUNE_PROTECT_TOKENS,
     PRUNED_TOOL_OUTPUT_MARKER,
+    bound_tool_outputs,
     build_summary_message,
     context_threshold_tokens,
+    effective_prune_protect_tokens,
     estimate_messages_tokens,
     needs_context_management,
     prune_tool_outputs,
     render_compaction_transcript,
     resolve_context_length,
+    truncate_tool_output,
 )
 from src.workflow.loop import run_step_loop
 from src.workflow.runner import workflow_sse_source
@@ -345,6 +356,145 @@ class TestPruningOrder(unittest.TestCase):
 class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         configure_openrouter(None)
+        configure_compaction_limits(CompactionLimits())
+
+    def test_context_threshold_caps_large_windows_and_preserves_small_ratio(
+        self,
+    ) -> None:
+        self.assertEqual(COMPACTION_MAX_CONTEXT_TOKENS, 80_000)
+        self.assertEqual(PRUNE_PROTECT_TOKENS, 24_000)
+
+        # Large-context models (256k-1M) cap at COMPACTION_MAX_CONTEXT_TOKENS.
+        self.assertEqual(context_threshold_tokens(1_000_000), 80_000)
+        self.assertEqual(context_threshold_tokens(256_000), 80_000)
+        self.assertEqual(context_threshold_tokens(128_000), 80_000)
+
+        # Smaller-window models continue compacting at 80% of native context_length.
+        self.assertEqual(context_threshold_tokens(65_536), int(65_536 * 0.80))
+        self.assertEqual(context_threshold_tokens(32_768), int(32_768 * 0.80))
+
+        # Prune protection uses tighter 24k default on large windows and 25% on small.
+        self.assertEqual(effective_prune_protect_tokens(1_000_000), 24_000)
+        self.assertEqual(effective_prune_protect_tokens(65_536), 16_384)
+        self.assertEqual(effective_prune_protect_tokens(32_768), 8_192)
+
+        # Configured limits override defaults.
+        configure_compaction_limits(
+            CompactionLimits(max_context_tokens=50_000, prune_protect_tokens=12_000)
+        )
+        self.assertEqual(context_threshold_tokens(1_000_000), 50_000)
+        self.assertEqual(context_threshold_tokens(32_768), int(32_768 * 0.80))
+        self.assertEqual(effective_prune_protect_tokens(1_000_000), 12_000)
+
+    def test_bound_tool_outputs_truncates_oversized_payloads_preserving_json_and_pairing(
+        self,
+    ) -> None:
+        big_dict = {"items": ["x" * 500]}
+        small_str = "ok"
+        request = ModelRequest(
+            parts=[
+                UserPromptPart(content="keep me"),
+                ToolReturnPart(
+                    tool_name="mcp__docs__list",
+                    tool_call_id="call-big",
+                    content=big_dict,
+                ),
+                ToolReturnPart(
+                    tool_name="fetch",
+                    tool_call_id="call-small",
+                    content=small_str,
+                ),
+            ]
+        )
+
+        bounded, count = bound_tool_outputs(request, max_chars=100)
+
+        self.assertEqual(count, 1)
+        self.assertEqual(len(bounded.parts), 3)
+        self.assertIsInstance(bounded.parts[0], UserPromptPart)
+
+        big_part = bounded.parts[1]
+        assert isinstance(big_part, ToolReturnPart)
+        self.assertEqual(big_part.tool_call_id, "call-big")
+        self.assertEqual(big_part.tool_name, "mcp__docs__list")
+        self.assertIsInstance(big_part.content, str)
+        self.assertLessEqual(len(big_part.content), 100)
+        self.assertIn("[truncated ", big_part.content)
+        self.assertIn(
+            "chars; narrow your query or fetch specific range]", big_part.content
+        )
+
+        small_part = bounded.parts[2]
+        assert isinstance(small_part, ToolReturnPart)
+        self.assertEqual(small_part.tool_call_id, "call-small")
+        self.assertEqual(small_part.content, small_str)
+
+        # Valid JSON round-trip with pydantic-ai's message adapter.
+        dumped = ModelMessagesTypeAdapter.dump_json([bounded])
+        restored = ModelMessagesTypeAdapter.validate_json(dumped)
+        self.assertEqual(len(restored), 1)
+        assert isinstance(restored[0], ModelRequest)
+        restored_big = restored[0].parts[1]
+        assert isinstance(restored_big, ToolReturnPart)
+        self.assertEqual(restored_big.tool_call_id, "call-big")
+        self.assertEqual(restored_big.content, big_part.content)
+
+    def test_bound_tool_outputs_truncates_tool_scoped_retry_prompts(self) -> None:
+        long_error = "E" * 400
+        long_non_tool = "N" * 400
+        request = ModelRequest(
+            parts=[
+                RetryPromptPart(
+                    content=long_error,
+                    tool_name="mcp__docs__query",
+                    tool_call_id="call-retry",
+                ),
+                RetryPromptPart(
+                    content=long_non_tool,
+                    tool_name=None,
+                ),
+            ]
+        )
+
+        bounded, count = bound_tool_outputs(request, max_chars=100)
+
+        self.assertEqual(count, 1)
+        tool_retry = bounded.parts[0]
+        assert isinstance(tool_retry, RetryPromptPart)
+        self.assertEqual(tool_retry.tool_name, "mcp__docs__query")
+        self.assertEqual(tool_retry.tool_call_id, "call-retry")
+        self.assertIn("[truncated ", tool_retry.model_response())
+        self.assertIn(
+            "chars; narrow your query or fetch specific range]",
+            tool_retry.model_response(),
+        )
+
+        non_tool_retry = bounded.parts[1]
+        assert isinstance(non_tool_retry, RetryPromptPart)
+        self.assertIsNone(non_tool_retry.tool_name)
+        self.assertEqual(non_tool_retry.content, long_non_tool)
+
+        dumped = ModelMessagesTypeAdapter.dump_json([bounded])
+        restored = ModelMessagesTypeAdapter.validate_json(dumped)
+        self.assertEqual(len(restored), 1)
+        assert isinstance(restored[0], ModelRequest)
+        restored_retry = restored[0].parts[0]
+        assert isinstance(restored_retry, RetryPromptPart)
+        self.assertEqual(restored_retry.tool_call_id, "call-retry")
+        self.assertEqual(restored_retry.tool_name, "mcp__docs__query")
+
+    def test_truncate_tool_output_respects_max_chars_budget_and_short_limits(
+        self,
+    ) -> None:
+        just_over = "a" * 121
+        clipped = truncate_tool_output(just_over, max_chars=120)
+        self.assertLessEqual(len(clipped), 120)
+        self.assertIn("[truncated ", clipped)
+        self.assertIn("chars; narrow your query or fetch specific range]", clipped)
+
+        tiny = truncate_tool_output("b" * 200, max_chars=20)
+        self.assertEqual(len(tiny), 20)
+        self.assertTrue(tiny.startswith("[truncated "))
 
     def test_needs_context_management_uses_step_usage_then_falls_back(self) -> None:
         # 80% of 1000 = 800
@@ -424,9 +574,12 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         self,
         *,
         context_length: int,
+        max_context_tokens: int | None = None,
         prune_protect_tokens: int | None = None,
+        tool_output_max_chars: int | None = None,
         message_history: list[ModelMessage] | None = None,
         persist_compaction=None,
+        persist_steps=None,
     ) -> WorkflowDeps:
         return WorkflowDeps(
             event_queue=asyncio.Queue(),
@@ -440,9 +593,12 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
             tool_calls_collector={},
             usage_collector=[],
             message_history=list(message_history or []),
+            persist_steps=persist_steps,
             persist_compaction=persist_compaction,
             context_length=context_length,
+            max_context_tokens=max_context_tokens,
             prune_protect_tokens=prune_protect_tokens,
+            tool_output_max_chars=tool_output_max_chars,
             limits=RunLimits(
                 max_steps=20,
                 max_cost_usd=Decimal("10"),
@@ -759,6 +915,209 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(
             [e["data"]["status"] for e in compaction_events], ["start", "error"]
+        )
+
+    async def test_1m_window_model_compacts_at_active_context_cap(self) -> None:
+        model = _FakeModel(
+            [
+                _Turn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="fetch", args={"doc": "a"}, tool_call_id="c1"
+                        )
+                    ],
+                    input_tokens=79_500,
+                    output_tokens=1_000,
+                ),
+                _Turn(
+                    text="Done after capped compaction",
+                    input_tokens=500,
+                    output_tokens=50,
+                ),
+            ]
+        )
+        agent: Agent[RunDeps, str] = Agent(model, deps_type=RunDeps)
+
+        @agent.tool_plain
+        def fetch(doc: str) -> str:
+            return f"doc-{doc}"
+
+        deps = self._deps(context_length=1_000_000)
+        fake_compactor = MagicMock()
+        fake_compactor.run = AsyncMock(
+            return_value=_fake_compaction_result("Compacted 1M-window run.")
+        )
+
+        with (
+            agent.override(model=model),
+            patch(
+                "src.workflow.compaction.compaction_agent",
+                return_value=fake_compactor,
+            ),
+        ):
+            result = await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt=deps.prompt,
+                usage_agent_name="chat",
+                usage_model_name="fake-model",
+            )
+
+        self.assertEqual(result.stop_reason, STOP_END_TURN)
+        self.assertEqual(fake_compactor.run.await_count, 1)
+        self.assertEqual(len(model.seen_requests), 2)
+        second_req = model.seen_requests[1]
+        self.assertEqual(len(second_req), 1)
+        assert isinstance(second_req[0], ModelRequest)
+        self.assertIn("Compacted 1M-window run.", second_req[0].parts[0].content)
+
+    async def test_oversized_tool_output_is_bounded_before_history_and_persistence(
+        self,
+    ) -> None:
+        model = _FakeModel(
+            [
+                _Turn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="huge", args={}, tool_call_id="c-huge"
+                        )
+                    ],
+                    input_tokens=100,
+                    output_tokens=20,
+                ),
+                _Turn(
+                    text="Handled truncated output",
+                    input_tokens=120,
+                    output_tokens=20,
+                ),
+            ]
+        )
+        agent: Agent[RunDeps, str] = Agent(model, deps_type=RunDeps)
+
+        @agent.tool_plain
+        def huge() -> dict[str, str]:
+            return {"payload": "Z" * 2_000}
+
+        persisted_snapshots: list[list[ModelMessage]] = []
+
+        async def persist_steps(msgs: list[ModelMessage]) -> None:
+            persisted_snapshots.append(list(msgs))
+
+        deps = self._deps(
+            context_length=1_000_000,
+            tool_output_max_chars=150,
+            persist_steps=persist_steps,
+        )
+
+        with agent.override(model=model):
+            result = await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt=deps.prompt,
+                usage_agent_name="chat",
+                usage_model_name="fake-model",
+            )
+
+        self.assertEqual(result.stop_reason, STOP_END_TURN)
+        # Model saw the truncated tool return on step 2.
+        second_req_returns = [
+            part
+            for msg in model.seen_requests[1]
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        self.assertEqual(len(second_req_returns), 1)
+        self.assertEqual(second_req_returns[0].tool_call_id, "c-huge")
+        self.assertLessEqual(len(second_req_returns[0].model_response_str()), 150)
+        self.assertIn("[truncated ", second_req_returns[0].model_response_str())
+        self.assertIn(
+            "chars; narrow your query or fetch specific range]",
+            second_req_returns[0].model_response_str(),
+        )
+        # Persisted steps also contain the bounded payload, never the raw 2000-char body.
+        persisted_returns = [
+            part
+            for msg in persisted_snapshots[-1]
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        self.assertEqual(len(persisted_returns), 1)
+        self.assertLessEqual(len(persisted_returns[0].model_response_str()), 150)
+
+    async def test_timeout_recovery_bounds_completed_tool_outputs_before_persistence(
+        self,
+    ) -> None:
+        model = _FakeModel(
+            [
+                _Turn(
+                    tool_calls=[
+                        ToolCallPart(tool_name="fast_huge", args={}, tool_call_id="c-fast"),
+                        ToolCallPart(tool_name="slow", args={}, tool_call_id="c-slow"),
+                    ],
+                    input_tokens=100,
+                    output_tokens=20,
+                ),
+            ]
+        )
+        agent: Agent[RunDeps, str] = Agent(model, deps_type=RunDeps)
+
+        @agent.tool_plain
+        async def fast_huge() -> dict[str, str]:
+            return {"payload": "Q" * 2_000}
+
+        never_set = asyncio.Event()
+
+        @agent.tool_plain
+        async def slow() -> str:
+            await never_set.wait()
+            return "never"
+
+        persisted_snapshots: list[list[ModelMessage]] = []
+
+        async def persist_steps(msgs: list[ModelMessage]) -> None:
+            persisted_snapshots.append(list(msgs))
+
+        deps = self._deps(
+            context_length=1_000_000,
+            tool_output_max_chars=150,
+            persist_steps=persist_steps,
+        )
+        deps.limits = RunLimits(
+            max_steps=10,
+            max_cost_usd=Decimal("10"),
+            timeout_seconds=1.0,
+        )
+
+        with agent.override(model=model):
+            result = await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt=deps.prompt,
+                usage_agent_name="chat",
+                usage_model_name="fake-model",
+            )
+
+        self.assertEqual(result.stop_reason, "timeout")
+        persisted_returns = {
+            part.tool_call_id: part
+            for msg in persisted_snapshots[-1]
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        self.assertIn("c-fast", persisted_returns)
+        self.assertIn("c-slow", persisted_returns)
+        self.assertIn("[truncated ", persisted_returns["c-fast"].model_response_str())
+        self.assertLessEqual(len(persisted_returns["c-fast"].model_response_str()), 150)
+        self.assertEqual(
+            persisted_returns["c-slow"].content,
+            {
+                "interrupted": True,
+                "error": "tool_call_timeout",
+                "message": "Tool execution was skipped because the run stopped.",
+            },
         )
 
 
