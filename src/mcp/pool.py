@@ -87,6 +87,7 @@ class PoolSnapshot:
     tools: tuple[DiscoveredTool, ...] = ()
     raw_tools: tuple[Any, ...] = field(default=(), repr=False, compare=False)
     freshly_fetched: bool = field(default=False, repr=False, compare=False)
+    needs_db_sync: bool = field(default=False, repr=False, compare=False)
     client: Any | None = field(default=None, repr=False, compare=False)
     secrets: tuple[str, ...] = field(default=(), repr=False, compare=False)
     secrets_provider: Callable[[], tuple[str, ...]] | None = field(
@@ -118,6 +119,7 @@ class _PoolEntry:
     tools: tuple[DiscoveredTool, ...] = ()
     raw_tools: tuple[Any, ...] = field(default=(), repr=False)
     tools_fetched_at: float | None = field(default=None, repr=False)
+    tools_synced: bool = field(default=False, repr=False)
     secrets: tuple[str, ...] = field(default=(), repr=False)
     secrets_provider: Callable[[], tuple[str, ...]] | None = field(
         default=None, repr=False
@@ -453,6 +455,7 @@ class McpConnectionPool:
         entry.tools = ()
         entry.raw_tools = ()
         entry.tools_fetched_at = None
+        entry.tools_synced = False
 
     async def ensure_connected(
         self,
@@ -578,6 +581,7 @@ class McpConnectionPool:
                         tools=existing.tools,
                         raw_tools=existing.raw_tools,
                         freshly_fetched=False,
+                        needs_db_sync=not existing.tools_synced,
                         client=existing.client,
                         secrets=existing.secrets,
                         secrets_provider=existing.secrets_provider,
@@ -591,6 +595,7 @@ class McpConnectionPool:
                     existing.raw_tools = tuple(raw_tools_list)
                     existing.tools = _extract_discovered_tools(raw_tools_list)
                     existing.tools_fetched_at = self._clock()
+                    existing.tools_synced = False
                 except Exception as exc:
                     needs_auth = find_needs_auth_error(exc)
                     if needs_auth is not None:
@@ -636,6 +641,7 @@ class McpConnectionPool:
                         tools=existing.tools,
                         raw_tools=existing.raw_tools,
                         freshly_fetched=True,
+                        needs_db_sync=True,
                         client=existing.client,
                         secrets=existing.secrets,
                         secrets_provider=existing.secrets_provider,
@@ -822,6 +828,7 @@ class McpConnectionPool:
                 tools=discovered,
                 raw_tools=raw_tools_tuple,
                 tools_fetched_at=fetched_at,
+                tools_synced=False,
                 secrets=_bound_secrets(),
                 secrets_provider=_bound_secrets,
             )
@@ -831,6 +838,7 @@ class McpConnectionPool:
                 tools=discovered,
                 raw_tools=raw_tools_tuple,
                 freshly_fetched=True,
+                needs_db_sync=True,
                 client=client,
                 secrets=_bound_secrets(),
                 secrets_provider=_bound_secrets,
@@ -911,7 +919,7 @@ class McpConnectionPool:
             disabled_names = {
                 cfg.tool_name for cfg in (server.tools or ()) if not cfg.enabled
             }
-            if snapshot.freshly_fetched:
+            if snapshot.needs_db_sync or snapshot.freshly_fetched:
                 try:
                     synced = await McpServerRepository.sync_discovered_tools(
                         server.id, snapshot.tools
@@ -921,6 +929,12 @@ class McpConnectionPool:
                     }
                     if server.last_error is not None:
                         await McpServerRepository.set_last_error(server.id, None)
+                    entry_after_sync = self._entries.get(server.id)
+                    if (
+                        entry_after_sync is not None
+                        and entry_after_sync.client is snapshot_client
+                    ):
+                        entry_after_sync.tools_synced = True
                 except Exception:
                     logger.warning(
                         "Failed to sync discovered tools for MCP server %s",

@@ -21,6 +21,7 @@ from typing import Any
 from jsonschema import validators as jsonschema_validators
 from pydantic_ai import ModelRetry
 from pydantic_ai.tools import RunContext
+from referencing import Registry as JsonSchemaRegistry
 
 from src.mcp.helpers import namespaced_tool_name
 
@@ -36,6 +37,7 @@ MCP_CALL_TOOL_NAME = "mcp_call_tool"
 _TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|[^a-zA-Z]|$)|[0-9]+")
 _BM25_K1 = 1.2
 _BM25_B = 0.75
+_NO_REMOTE_REF_REGISTRY: JsonSchemaRegistry[Any] = JsonSchemaRegistry()
 
 
 def _tokenize(text: str) -> list[str]:
@@ -132,14 +134,21 @@ class LazyMcpRegistry:
 
         self._by_slug_and_name: dict[tuple[str, str], LazyMcpToolEntry] = {}
         self._by_namespaced: dict[str, LazyMcpToolEntry] = {}
+        self._canonical_slugs: dict[str, str] = {}
         self._slug_by_alias: dict[str, str] = {}
+        # Reserve every canonical slug first so display-name aliases can never
+        # overwrite or redirect a canonical slug to a different server.
         for srv in self.servers:
             low_slug = srv.slug.lower()
+            self._canonical_slugs[low_slug] = srv.slug
             self._slug_by_alias[low_slug] = srv.slug
-            self._slug_by_alias[srv.server_id.lower()] = srv.slug
-            self._slug_by_alias[srv.name.strip().lower()] = srv.slug
+        for srv in self.servers:
+            for alias in (srv.server_id.lower(), srv.name.strip().lower()):
+                if alias and alias not in self._slug_by_alias:
+                    self._slug_by_alias[alias] = srv.slug
         for entry in self.tools:
             low_slug = entry.server_slug.lower()
+            self._canonical_slugs.setdefault(low_slug, entry.server_slug)
             self._slug_by_alias.setdefault(low_slug, entry.server_slug)
             self._by_slug_and_name[(low_slug, entry.name)] = entry
             self._by_namespaced[entry.namespaced_name] = entry
@@ -210,11 +219,15 @@ class LazyMcpRegistry:
         lines.append("</available_mcp_servers>")
         return "\n".join(lines)
 
-    def _resolve_server_slug(self, server: str | None) -> str | None:
+    def _resolve_search_server_slug(self, server: str | None) -> str | None:
         if not server or not server.strip():
             return None
-        key = server.strip().lower()
-        return self._slug_by_alias.get(key)
+        return self._slug_by_alias.get(server.strip().lower())
+
+    def _resolve_canonical_slug(self, server: str | None) -> str | None:
+        if not server or not server.strip():
+            return None
+        return self._canonical_slugs.get(server.strip().lower())
 
     def search(
         self,
@@ -223,13 +236,13 @@ class LazyMcpRegistry:
         server: str | None = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
     ) -> list[dict[str, Any]]:
-        """In-memory BM25 + keyword + regex search over cached MCP tool schemas."""
+        """In-memory BM25 + linear keyword/alternation search over cached MCP tool schemas."""
         clamped_limit = max(1, min(int(limit), MAX_SEARCH_LIMIT))
         cleaned_query = (query or "").strip()
 
         resolved_slug: str | None = None
         if server is not None and server.strip():
-            resolved_slug = self._resolve_server_slug(server)
+            resolved_slug = self._resolve_search_server_slug(server)
             if resolved_slug is None:
                 return []
 
@@ -243,11 +256,12 @@ class LazyMcpRegistry:
 
         query_lower = cleaned_query.lower()
         query_tokens = _tokenize(cleaned_query)
-        compiled_regex: re.Pattern[str] | None = None
-        try:
-            compiled_regex = re.compile(cleaned_query, re.IGNORECASE)
-        except re.error:
-            compiled_regex = None
+        # Support `a|b` literal alternation in linear time (no unbounded regex backtracking).
+        alt_terms = [
+            part.strip()
+            for part in query_lower.split("|")
+            if part.strip()
+        ] if "|" in query_lower else []
 
         num_docs = len(self.tools)
         scored: list[tuple[float, str, str, LazyMcpToolEntry]] = []
@@ -274,18 +288,19 @@ class LazyMcpRegistry:
                     score += idf * ((tf * (_BM25_K1 + 1.0)) / denom)
 
             name_lower = entry.name.lower()
+            desc_lower = (entry.description or "").lower()
             namespaced_lower = entry.namespaced_name.lower()
             if query_lower == name_lower or query_lower == namespaced_lower:
                 score += 12.0
             elif query_lower in name_lower:
                 score += 5.0
-            elif query_lower in (entry.description or "").lower():
+            elif query_lower in desc_lower:
                 score += 2.0
 
-            if compiled_regex is not None:
-                if compiled_regex.search(entry.name):
+            if alt_terms:
+                if any(term in name_lower for term in alt_terms):
                     score += 3.0
-                elif entry.description and compiled_regex.search(entry.description):
+                elif any(term in desc_lower for term in alt_terms):
                     score += 1.0
 
             if score > 0.0:
@@ -307,14 +322,14 @@ class LazyMcpRegistry:
         }
 
     def resolve(self, server: str, tool: str) -> LazyMcpToolEntry | None:
-        slug = self._resolve_server_slug(server)
+        slug = self._resolve_canonical_slug(server)
         if slug is None:
             return None
         normalized_tool = _normalize_tool_name(slug, tool)
         return self._by_slug_and_name.get((slug.lower(), normalized_tool))
 
     def is_disabled(self, server: str, tool: str) -> bool:
-        slug = self._resolve_server_slug(server) or server.strip().lower()
+        slug = self._resolve_canonical_slug(server) or server.strip().lower()
         normalized_tool = _normalize_tool_name(slug, tool)
         return normalized_tool in self.disabled_tools_by_slug.get(slug.lower(), frozenset())
 
@@ -329,12 +344,12 @@ class LazyMcpRegistry:
             return None
         try:
             validator_cls = jsonschema_validators.validator_for(schema)
-            validator = validator_cls(schema)
+            validator = validator_cls(schema, registry=_NO_REMOTE_REF_REGISTRY)
             errors = sorted(
                 validator.iter_errors(dict(arguments)),
                 key=lambda err: list(err.absolute_path),
             )
-        except Exception:  # noqa: BLE001 — malformed third-party schema should not block execution
+        except Exception:  # noqa: BLE001 — malformed/unresolvable third-party schema should not block execution
             return None
         if not errors:
             return None
@@ -357,8 +372,14 @@ class LazyMcpRegistry:
         tool: str,
         arguments: dict[str, Any],
     ) -> Any:
-        slug = self._resolve_server_slug(server)
+        slug = self._resolve_canonical_slug(server)
         if slug is None:
+            hint_slug = self._resolve_search_server_slug(server)
+            if hint_slug is not None:
+                raise ModelRetry(
+                    f"Use canonical MCP server slug {hint_slug!r} instead of {server!r} "
+                    "when calling `mcp_call_tool`."
+                )
             available = ", ".join(srv.slug for srv in self.servers) or "(none)"
             raise ModelRetry(
                 f"Unknown MCP server {server!r}. Available MCP servers: {available}."
@@ -406,10 +427,8 @@ class LazyMcpRegistry:
             read_only=entry.read_only,
             raw_tool=entry.raw_tool,
         )
-        if getattr(toolset, "_entered", False):
-            return await toolset.call_tool(
-                entry.namespaced_name, arguments, ctx, toolset_tool
-            )
+        # Always hold a dedicated reference around each proxy call so concurrent
+        # calls to the same server never race on entering/exiting the toolset.
         async with toolset:
             return await toolset.call_tool(
                 entry.namespaced_name, arguments, ctx, toolset_tool

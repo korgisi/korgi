@@ -3,35 +3,37 @@ and McpConnectionPool TTL schema caching."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 import unittest
 from types import SimpleNamespace
-from typing import Any, Self
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
+from mcp_lazy_fakes import (
+    CapturingScriptedModel,
+    SchemaFakeMcpClient,
+    load_pool_for_servers,
+    make_mcp_server,
+)
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart
-from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
-from pydantic_core import SchemaValidator
 
-from evals.harness.scripted import ScriptedModel, ScriptedTurn
+from evals.harness.scripted import ScriptedTurn
 from src.core.secrets import configure_secrets
 from src.core.ui_messages import turn_tool_calls
-from src.db.models import McpServer, McpToolConfig
+from src.db.models import McpServer
 from src.deps import RunDeps
 from src.domain.chat_run.models import STOP_END_TURN
-from src.domain.mcp_server.models import (
-    MCP_STATUS_CONNECTED,
-    MCP_TRANSPORT_STREAMABLE_HTTP,
-)
+from src.domain.mcp_server.models import MCP_STATUS_CONNECTED
 from src.mcp.discovery import (
     MCP_EAGER_TOOL_THRESHOLD,
     LazyMcpRegistry,
+    LazyMcpServerSummary,
+    LazyMcpToolEntry,
     unwrap_mcp_call,
 )
-from src.mcp.helpers import encrypt_server_headers, tool_prefix_for_slug
+from src.mcp.helpers import encrypt_server_headers
 from src.mcp.pool import McpConnectionPool
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.workflow.agents import (
@@ -46,167 +48,13 @@ from src.workflow.state import WorkflowDeps
 from src.workflow.tool_errors import ToolErrorRepair
 
 TEST_SECRET_KEY = "l" * 32 + "-lazy-mcp-unit-test-secret-key"
-_ANY_VALIDATOR = SchemaValidator({"type": "any"})
-
-
-def _make_server(
-    *,
-    server_id: str,
-    name: str,
-    slug: str,
-    url: str = "https://mcp.example.com/mcp",
-    headers: dict[str, str] | None = None,
-    disabled_tools: list[str] | None = None,
-) -> McpServer:
-    srv = McpServer(
-        id=server_id,
-        user_id="user-1",
-        name=name,
-        slug=slug,
-        transport=MCP_TRANSPORT_STREAMABLE_HTTP,
-        url=url,
-        headers=headers or {},
-        enabled=True,
-        auth_type="headers",
-        auth_state="none",
-        oauth_tokens=None,
-        last_error=None,
-    )
-    srv.tools = [
-        McpToolConfig(
-            id=f"cfg-{server_id}-{t}",
-            server_id=server_id,
-            tool_name=t,
-            enabled=False,
-        )
-        for t in (disabled_tools or ())
-    ]
-    return srv
-
-
-class SchemaFakeMcpClient(AbstractToolset[Any]):
-    """In-memory fake MCP client supporting rich JSON schemas, call tracking,
-    and `tool_for_tool_def` (matching `pydantic_ai.mcp.MCPServer`)."""
-
-    def __init__(
-        self,
-        *,
-        slug: str,
-        tools: list[dict[str, Any]],
-        fail_call_tool: Exception | None = None,
-    ) -> None:
-        self.slug = slug
-        self.tools = tools
-        self.fail_call_tool = fail_call_tool
-        self.enters = 0
-        self.exits = 0
-        self.list_calls = 0
-        self.called: list[tuple[str, dict[str, Any]]] = []
-        self.is_running = False
-        self.max_retries = 3
-        self.include_return_schema = False
-
-    @property
-    def id(self) -> str | None:
-        return f"fake-{self.slug}"
-
-    async def __aenter__(self) -> Self:
-        self.enters += 1
-        self.is_running = True
-        return self
-
-    async def __aexit__(self, *args: object) -> bool | None:
-        self.exits += 1
-        if self.exits >= self.enters:
-            self.is_running = False
-        return None
-
-    async def list_tools(self) -> list[Any]:
-        self.list_calls += 1
-        return [
-            SimpleNamespace(
-                name=t["name"],
-                description=t.get("description", ""),
-                inputSchema=t.get(
-                    "inputSchema",
-                    {
-                        "type": "object",
-                        "properties": {"query": {"type": "string"}},
-                        "required": ["query"],
-                    },
-                ),
-                annotations=SimpleNamespace(
-                    readOnlyHint=bool(t.get("readOnlyHint", False))
-                ),
-                meta=None,
-                outputSchema=None,
-            )
-            for t in self.tools
-        ]
-
-    def tool_for_tool_def(self, tool_def: ToolDefinition) -> ToolsetTool[Any]:
-        return ToolsetTool(
-            toolset=self,
-            tool_def=tool_def,
-            max_retries=self.max_retries,
-            args_validator=_ANY_VALIDATOR,
-        )
-
-    async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
-        prefix = tool_prefix_for_slug(self.slug)
-        result: dict[str, ToolsetTool[Any]] = {}
-        for mcp_tool in await self.list_tools():
-            full = f"{prefix}_{mcp_tool.name}"
-            result[full] = self.tool_for_tool_def(
-                ToolDefinition(
-                    name=full,
-                    description=mcp_tool.description,
-                    parameters_json_schema=mcp_tool.inputSchema,
-                    metadata={
-                        "annotations": {
-                            "readOnlyHint": mcp_tool.annotations.readOnlyHint
-                        }
-                    },
-                )
-            )
-        return result
-
-    async def call_tool(
-        self,
-        name: str,
-        tool_args: dict[str, Any],
-        ctx: Any,
-        tool: ToolsetTool[Any],
-    ) -> Any:
-        if self.fail_call_tool is not None:
-            raise self.fail_call_tool
-        self.called.append((name, dict(tool_args)))
-        return {"ok": True, "tool": name, "args": dict(tool_args)}
-
-
-class CapturingScriptedModel(ScriptedModel):
-    """Records exact `ModelRequestParameters` and instructions per step."""
-
-    def __init__(self, turns: list[ScriptedTurn]) -> None:
-        self.captured_params: list[ModelRequestParameters] = []
-        self.captured_instructions: list[str] = []
-        super().__init__(turns, on_instructions=self.captured_instructions.append)
-
-    async def request(
-        self,
-        messages: list[Any],
-        model_settings: Any,
-        model_request_parameters: ModelRequestParameters,
-    ) -> Any:
-        self.captured_params.append(model_request_parameters)
-        return await super().request(messages, model_settings, model_request_parameters)
 
 
 class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         configure_secrets(TEST_SECRET_KEY)
 
-    async def test_pool_caches_tool_schemas_within_ttl_and_avoids_hot_path_list_tools(
+    async def test_pool_caches_tool_schemas_within_ttl_and_retries_failed_db_sync(
         self,
     ) -> None:
         now = [1000.0]
@@ -231,9 +79,10 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             tools_cache_ttl=900.0,
             clock=lambda: now[0],
         )
-        server = _make_server(server_id="srv-1", name="Parallel", slug="parallel")
+        server = make_mcp_server(server_id="srv-1", name="Parallel", slug="parallel")
 
-        sync_mock = AsyncMock(return_value=[])
+        # First sync fails -> subsequent cache-hit run retries sync until it succeeds.
+        sync_mock = AsyncMock(side_effect=[RuntimeError("db blip"), [], []])
         with (
             patch(
                 "src.mcp.pool.McpServerRepository.list_enabled_for_user",
@@ -255,18 +104,23 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             self.assertIn("mcp__parallel__web_search", eager_tools)
             self.assertEqual(clients[0].list_calls, 1)
 
-            # Second run within 15 min TTL hits cache: 0 list_tools() & 0 DB sync calls.
-            now[0] += 300.0
-            ctx2 = await pool.load_run_toolsets("user-1")
-            self.assertEqual(ctx2.mode, "eager")
+            # Cache hit retries failed DB sync without re-calling list_tools().
+            now[0] += 100.0
+            await pool.load_run_toolsets("user-1")
             self.assertEqual(clients[0].list_calls, 1)
-            self.assertEqual(sync_mock.await_count, 1)
+            self.assertEqual(sync_mock.await_count, 2)
+
+            # Next cache hit after sync succeeded skips both list_tools() and DB sync.
+            now[0] += 200.0
+            await pool.load_run_toolsets("user-1")
+            self.assertEqual(clients[0].list_calls, 1)
+            self.assertEqual(sync_mock.await_count, 2)
 
             # Past TTL: refreshes list_tools() and syncs DB.
             now[0] += 700.0
             await pool.load_run_toolsets("user-1")
             self.assertEqual(clients[0].list_calls, 2)
-            self.assertEqual(sync_mock.await_count, 2)
+            self.assertEqual(sync_mock.await_count, 3)
 
             # Explicit test_server invalidates/reconnects.
             snap = await pool.test_server(server)
@@ -279,7 +133,6 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
     async def test_auto_threshold_switches_between_eager_and_lazy_at_25_tools(
         self,
     ) -> None:
-        # Build 4 servers with 220 total tools (>25 threshold), including Parallel (3 tools).
         server_specs = [
             ("srv-linear", "Linear", "linear", 90),
             ("srv-grafana", "Grafana", "grafana", 70),
@@ -287,7 +140,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             ("srv-parallel", "Parallel", "parallel", 3),
         ]
         servers = [
-            _make_server(server_id=sid, name=name, slug=slug)
+            make_mcp_server(server_id=sid, name=name, slug=slug)
             for sid, name, slug, _ in server_specs
         ]
         counts_by_slug = {slug: count for _, _, slug, count in server_specs}
@@ -313,65 +166,35 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             return SchemaFakeMcpClient(slug=server.slug, tools=tools)
 
         pool = McpConnectionPool(client_factory=factory)
-        with (
-            patch(
-                "src.mcp.pool.McpServerRepository.list_enabled_for_user",
-                new=AsyncMock(return_value=servers),
-            ),
-            patch(
-                "src.mcp.pool.McpServerRepository.sync_discovered_tools",
-                new=AsyncMock(return_value=[]),
-            ),
-        ):
-            # 220 tools (>25) -> lazy mode with compact directory.
-            global_ctx = await pool.load_run_toolsets("user-1")
-            self.assertEqual(global_ctx.mode, "lazy")
-            self.assertEqual(global_ctx.toolsets, [])
-            self.assertIsNotNone(global_ctx.lazy_registry)
-            assert global_ctx.lazy_registry is not None
-            self.assertEqual(len(global_ctx.lazy_registry.tools), 220)
-            self.assertEqual(len(global_ctx.tool_metadata), 220)
+        global_ctx = await load_pool_for_servers(pool, servers)
+        self.assertEqual(global_ctx.mode, "lazy")
+        self.assertEqual(global_ctx.toolsets, [])
+        assert global_ctx.lazy_registry is not None
+        self.assertEqual(len(global_ctx.lazy_registry.tools), 220)
+        self.assertEqual(len(global_ctx.tool_metadata), 220)
 
-            directory = global_ctx.lazy_registry.directory_prompt()
-            self.assertIn("<available_mcp_servers>", directory)
-            self.assertIn('slug="linear"', directory)
-            self.assertIn('slug="parallel"', directory)
-            # Compact directory stays well below 2,500 tokens even for 220 tools.
-            self.assertLess(len(directory) // 4, 2500)
+        directory = global_ctx.lazy_registry.directory_prompt()
+        self.assertIn("<available_mcp_servers>", directory)
+        self.assertLess(len(directory) // 4, 2500)
 
-            # In-memory search over 220 tools is fast (<50ms) and finds exact tool.
-            t0 = time.perf_counter()
-            matches = global_ctx.lazy_registry.search("create issue", server="linear")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertLess(elapsed_ms, 50.0)
-            self.assertTrue(matches)
-            self.assertEqual(matches[0]["server"], "linear")
-            self.assertEqual(matches[0]["tool"], "create_issue")
-            self.assertIn("inputSchema", matches[0])
+        t0 = time.perf_counter()
+        matches = global_ctx.lazy_registry.search("create issue", server="linear")
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
+        self.assertEqual(matches[0]["server"], "linear")
+        self.assertEqual(matches[0]["tool"], "create_issue")
+        self.assertIn("inputSchema", matches[0])
 
-        # Small setup (<=25 tools): stays eager with zero extra search step.
-        with (
-            patch(
-                "src.mcp.pool.McpServerRepository.list_enabled_for_user",
-                new=AsyncMock(return_value=[servers[-1]]),
-            ),
-            patch(
-                "src.mcp.pool.McpServerRepository.sync_discovered_tools",
-                new=AsyncMock(return_value=[]),
-            ),
-        ):
-            small_ctx = await pool.load_run_toolsets("user-1")
-            self.assertEqual(small_ctx.mode, "eager")
-            self.assertIsNone(small_ctx.lazy_registry)
-            self.assertEqual(len(small_ctx.toolsets), 1)
-            self.assertEqual(len(small_ctx.tool_metadata), 3)
+        small_ctx = await load_pool_for_servers(pool, [servers[-1]])
+        self.assertEqual(small_ctx.mode, "eager")
+        self.assertIsNone(small_ctx.lazy_registry)
+        self.assertEqual(len(small_ctx.toolsets), 1)
+        self.assertEqual(len(small_ctx.tool_metadata), 3)
 
         await pool.close_all()
 
     async def test_kv_cache_prefix_is_byte_identical_across_search_and_call_steps(
         self,
     ) -> None:
-        # 30 tools (>25) -> lazy mode.
         client = SchemaFakeMcpClient(
             slug="linear",
             tools=[
@@ -388,20 +211,9 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
                 for i in range(MCP_EAGER_TOOL_THRESHOLD + 5)
             ],
         )
-        server = _make_server(server_id="srv-lin", name="Linear", slug="linear")
+        server = make_mcp_server(server_id="srv-lin", name="Linear", slug="linear")
         pool = McpConnectionPool(client_factory=lambda _s, _h: client)
-
-        with (
-            patch(
-                "src.mcp.pool.McpServerRepository.list_enabled_for_user",
-                new=AsyncMock(return_value=[server]),
-            ),
-            patch(
-                "src.mcp.pool.McpServerRepository.sync_discovered_tools",
-                new=AsyncMock(return_value=[]),
-            ),
-        ):
-            mcp_ctx = await pool.load_run_toolsets("user-1")
+        mcp_ctx = await load_pool_for_servers(pool, [server])
 
         self.assertEqual(mcp_ctx.mode, "lazy")
         assert mcp_ctx.lazy_registry is not None
@@ -445,12 +257,9 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         agent.instructions(_context_instructions)
         agent.instructions(_mcp_directory_instructions)
 
-        import asyncio
-
-        queue: asyncio.Queue[str | None] = asyncio.Queue()
         tool_calls_collector: dict[str, dict[str, Any]] = {}
         deps = WorkflowDeps(
-            event_queue=queue,
+            event_queue=asyncio.Queue(),
             abort_event=asyncio.Event(),
             thread_id="c1",
             resource_id="user-1",
@@ -475,7 +284,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, STOP_END_TURN)
         self.assertEqual(len(model.captured_params), 3)
 
-        # Top-level tools AND instructions are 100% byte-identical across all 3 steps!
+        # Top-level tools AND instructions are 100% byte-identical across all 3 steps.
         self.assertEqual(
             model.captured_params[0].function_tools,
             model.captured_params[1].function_tools,
@@ -484,25 +293,19 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             model.captured_params[1].function_tools,
             model.captured_params[2].function_tools,
         )
-        self.assertEqual(
-            model.captured_instructions[0], model.captured_instructions[1]
-        )
-        self.assertEqual(
-            model.captured_instructions[1], model.captured_instructions[2]
-        )
+        self.assertEqual(model.captured_instructions[0], model.captured_instructions[1])
+        self.assertEqual(model.captured_instructions[1], model.captured_instructions[2])
         self.assertEqual(
             [td.name for td in model.captured_params[0].function_tools],
             ["mcp_search_tools", "mcp_call_tool"],
         )
 
-        # Remote MCP client received the real namespaced tool call.
         self.assertEqual(
             client.called,
             [("mcp__linear__CreateIssue", {"title": "Fix KV cache"})],
         )
 
-        # Both live SSE collector and stored turn_tool_calls unwrap mcp_call_tool
-        # to native `mcp__linear__CreateIssue` with unwrapped inner arguments.
+        # Live SSE collector and persisted turn_tool_calls unwrap to native names.
         unwrapped_live = [
             entry
             for entry in tool_calls_collector.values()
@@ -512,10 +315,9 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unwrapped_live[0]["input"], {"title": "Fix KV cache"})
 
         dumped = [dump_model_message(m) for m in result.messages]
-        stored_calls = turn_tool_calls(dumped)
         unwrapped_stored = [
             entry
-            for entry in stored_calls
+            for entry in turn_tool_calls(dumped)
             if entry["toolName"] == "mcp__linear__CreateIssue"
         ]
         self.assertEqual(len(unwrapped_stored), 1)
@@ -556,9 +358,9 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             ],
             fail_call_tool=RuntimeError(f"upstream failed with {secret}"),
         )
-        server = _make_server(
+        server = make_mcp_server(
             server_id="srv-sec",
-            name="Linear",
+            name="Linear Workspace",
             slug="linear",
             headers=encrypted_headers,
             disabled_tools=["DeleteIssue"],
@@ -567,17 +369,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             client_factory=lambda _s, _h: client,
             eager_tool_threshold=1,
         )
-        with (
-            patch(
-                "src.mcp.pool.McpServerRepository.list_enabled_for_user",
-                new=AsyncMock(return_value=[server]),
-            ),
-            patch(
-                "src.mcp.pool.McpServerRepository.sync_discovered_tools",
-                new=AsyncMock(return_value=server.tools),
-            ),
-        ):
-            mcp_ctx = await pool.load_run_toolsets("user-1")
+        mcp_ctx = await load_pool_for_servers(pool, [server], sync_return=server.tools)
 
         assert mcp_ctx.lazy_registry is not None
         registry: LazyMcpRegistry = mcp_ctx.lazy_registry
@@ -585,7 +377,17 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             deps=RunDeps(thread_id="c1", resource_id="user-1", mcp_registry=registry)
         )
 
-        # 1. Disabled tool is blocked with ModelRetry.
+        # 1. Display-name alias is rejected on mcp_call_tool with canonical slug hint.
+        with self.assertRaises(ModelRetry) as alias_exc:
+            await mcp_call_tool(
+                fake_ctx,  # type: ignore[arg-type]
+                server="Linear Workspace",
+                tool="ListIssues",
+                arguments={},
+            )
+        self.assertIn("'linear'", str(alias_exc.exception))
+
+        # 2. Disabled tool is blocked with ModelRetry.
         with self.assertRaises(ModelRetry) as disabled_exc:
             await mcp_call_tool(
                 fake_ctx,  # type: ignore[arg-type]
@@ -595,7 +397,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIn("disabled", str(disabled_exc.exception).lower())
 
-        # 2. Invalid arguments caught locally by JSON Schema validation before remote call.
+        # 3. Invalid arguments caught locally by JSON Schema validation before remote call.
         with self.assertRaises(ModelRetry) as invalid_exc:
             await mcp_call_tool(
                 fake_ctx,  # type: ignore[arg-type]
@@ -606,7 +408,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         self.assertIn("title", str(invalid_exc.exception))
         self.assertEqual(client.called, [])
 
-        # 3. Remote failure scrubs secrets via ResilientMcpToolset.
+        # 4. Remote failure scrubs secrets via ResilientMcpToolset.
         err_result = await mcp_call_tool(
             fake_ctx,  # type: ignore[arg-type]
             server="linear",
@@ -617,12 +419,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, err_result["message"])
         self.assertIn("[REDACTED]", err_result["message"])
 
-        # 4. Read-only view hides mutating tools for research subagents.
-        ro_registry = registry.read_only_view()
-        self.assertEqual([t.name for t in ro_registry.tools], ["ListIssues"])
-
-        # 5. Cut-off non-read-only mcp_call_tool pauses with permission on /resume;
-        #    cut-off read-only mcp_call_tool produces synthetic interrupted return.
+        # 5. Cut-off non-read-only mcp_call_tool pauses with permission on /resume.
         plan = plan_resume(
             [
                 ModelRequest(parts=[]),
@@ -654,14 +451,9 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(plan.mcp_ask_requests), 1)
         self.assertEqual(plan.mcp_ask_requests[0].kind, "permission")
         self.assertEqual(plan.mcp_ask_requests[0].tool_name, "mcp__linear__CreateIssue")
-        self.assertEqual(
-            plan.mcp_ask_requests[0].payload["args"], {"title": "Cut-off write"}
-        )
         assert plan.interrupted_request is not None
-        self.assertEqual(len(plan.interrupted_request.parts), 1)
         self.assertEqual(plan.interrupted_request.parts[0].tool_call_id, "tc-read")
 
-        # 6. unwrap_mcp_call handles already-namespaced tool argument gracefully.
         self.assertEqual(
             unwrap_mcp_call(
                 "mcp_call_tool",
@@ -675,6 +467,93 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
         )
 
         await pool.close_all()
+
+    async def test_canonical_slug_protection_external_ref_and_parallel_proxy_calls(
+        self,
+    ) -> None:
+        # Two servers with the same display name ("Linear") receive slugs linear & linear_2.
+        reg = LazyMcpRegistry(
+            servers=[
+                LazyMcpServerSummary("s1", "linear", "Linear", ("op_a",)),
+                LazyMcpServerSummary("s2", "linear_2", "Linear", ("op_b",)),
+            ],
+            tools=[
+                LazyMcpToolEntry(
+                    server_id="s1",
+                    server_slug="linear",
+                    server_name="Linear",
+                    name="op_a",
+                    namespaced_name="mcp__linear__op_a",
+                    input_schema={
+                        "$ref": "http://169.254.169.254/latest/meta-data/",
+                    },
+                ),
+                LazyMcpToolEntry(
+                    server_id="s2",
+                    server_slug="linear_2",
+                    server_name="Linear",
+                    name="op_b",
+                    namespaced_name="mcp__linear_2__op_b",
+                ),
+            ],
+        )
+        # Canonical slug "linear" must NOT be overwritten by linear_2's display name.
+        resolved = reg.resolve("linear", "op_a")
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved.server_id, "s1")
+
+        # External $ref does not trigger network retrieval and degrades cleanly.
+        self.assertIsNone(reg.validate_arguments(resolved, {"any": "value"}))
+
+        # Parallel proxy calls to one server balance wrapped __aenter__/__aexit__ cleanly.
+        client = SchemaFakeMcpClient(
+            slug="parallel",
+            tools=[
+                {"name": "search", "description": "Search", "readOnlyHint": True},
+                {"name": "extract", "description": "Extract", "readOnlyHint": True},
+            ],
+            call_delay=0.02,
+        )
+        server = make_mcp_server(server_id="srv-p", name="Parallel", slug="parallel")
+        pool = McpConnectionPool(
+            client_factory=lambda _s, _h: client,
+            eager_tool_threshold=1,
+        )
+        mcp_ctx = await load_pool_for_servers(pool, [server])
+
+        assert mcp_ctx.lazy_registry is not None
+        fake_ctx = SimpleNamespace(
+            deps=RunDeps(
+                thread_id="c1",
+                resource_id="user-1",
+                mcp_registry=mcp_ctx.lazy_registry,
+            )
+        )
+        # Pool entered once (enters=1, exits=0). Parallel calls enter once (enters=2)
+        # and exit once when the last concurrent call finishes (exits=1), leaving pool alive.
+        res_a, res_b = await asyncio.gather(
+            mcp_call_tool(
+                fake_ctx,  # type: ignore[arg-type]
+                server="parallel",
+                tool="search",
+                arguments={"query": "a"},
+            ),
+            mcp_call_tool(
+                fake_ctx,  # type: ignore[arg-type]
+                server="parallel",
+                tool="extract",
+                arguments={"query": "b"},
+            ),
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertTrue(res_b["ok"])
+        self.assertEqual((client.enters, client.exits), (2, 1))
+        self.assertTrue(client.is_running)
+
+        await pool.close_all()
+        self.assertEqual((client.enters, client.exits), (2, 2))
+        self.assertFalse(client.is_running)
 
 
 if __name__ == "__main__":

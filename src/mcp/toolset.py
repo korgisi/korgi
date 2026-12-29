@@ -7,6 +7,7 @@ connection and tool-call failures so a broken MCP server never breaks a run.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -51,7 +52,14 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
     cached_raw_tools: tuple[Any, ...] | None = None
-    _entered: bool = field(default=False, init=False, repr=False)
+    _enter_count: int = field(default=0, init=False, repr=False)
+    _enter_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False
+    )
+
+    @property
+    def _entered(self) -> bool:
+        return self._enter_count > 0
 
     def _current_secrets(self) -> tuple[str, ...]:
         if self.secrets_provider is None:
@@ -77,28 +85,33 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         return message, is_genuine_needs_auth
 
     async def __aenter__(self) -> Self:
-        try:
-            await self.wrapped.__aenter__()
-            self._entered = True
-        except Exception as exc:
-            self._entered = False
-            self._report_error("entering session", exc)
+        async with self._enter_lock:
+            if self._enter_count == 0:
+                try:
+                    await self.wrapped.__aenter__()
+                except Exception as exc:
+                    self._report_error("entering session", exc)
+                    return self
+            self._enter_count += 1
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        if not self._entered:
-            return None
-        self._entered = False
-        try:
-            return await self.wrapped.__aexit__(*args)
-        except Exception as exc:
-            logger.warning(
-                "MCP server %s (%s) failed on exit: %s",
-                self.slug,
-                self.server_id,
-                format_mcp_error(exc, secrets=self._current_secrets()),
-            )
-            return None
+        async with self._enter_lock:
+            if self._enter_count <= 0:
+                return None
+            self._enter_count -= 1
+            if self._enter_count > 0:
+                return None
+            try:
+                return await self.wrapped.__aexit__(*args)
+            except Exception as exc:
+                logger.warning(
+                    "MCP server %s (%s) failed on exit: %s",
+                    self.slug,
+                    self.server_id,
+                    format_mcp_error(exc, secrets=self._current_secrets()),
+                )
+                return None
 
     def build_toolset_tool(
         self,

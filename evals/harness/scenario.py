@@ -829,6 +829,15 @@ def _event(kind: str) -> str:
 _ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
 
 
+def _scenario_tool_schema(spec: dict[str, Any]) -> dict[str, Any]:
+    raw = spec.get("input_schema")
+    if raw is None:
+        raw = spec.get("parameters")
+    if isinstance(raw, dict):
+        return dict(raw)
+    return {"type": "object", "properties": {}}
+
+
 @dataclass
 class _ScenarioMcpToolset(AbstractToolset[Any]):
     """In-memory fake MCP toolset wrapped by production `ResilientMcpToolset`."""
@@ -860,9 +869,7 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
             tool_def = ToolDefinition(
                 name=full_name,
                 description=str(spec.get("description", "")),
-                parameters_json_schema=dict(
-                    spec.get("parameters", {"type": "object", "properties": {}})
-                ),
+                parameters_json_schema=_scenario_tool_schema(spec),
                 metadata={
                     "annotations": {"readOnlyHint": bool(spec.get("read_only", False))}
                 },
@@ -939,10 +946,7 @@ def _build_mcp_context(
             full_name = namespaced_tool_name(slug, t_name)
             read_only = bool(spec.get("read_only", False))
             tool_metadata[full_name] = {"mcp": True, "readOnlyHint": read_only}
-            schema = spec.get("input_schema") or {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-            }
+            schema = _scenario_tool_schema(spec)
             active_names.append(t_name)
             lazy_entries.append(
                 LazyMcpToolEntry(
