@@ -20,6 +20,19 @@ DEFAULT_GOAL_MAX_COST_USD = Decimal("5.00")
 DEFAULT_GOAL_MAX_STEPS = 200
 DEFAULT_GOAL_MAX_DURATION_SECONDS = 3600
 
+DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS = 80_000
+DEFAULT_PRUNE_PROTECT_TOKENS = 24_000
+DEFAULT_TOOL_OUTPUT_MAX_CHARS = 32_000
+
+
+@dataclass(frozen=True)
+class CompactionLimits:
+    """Active context cap, pruning protection, and single tool-output bound."""
+
+    max_context_tokens: int = DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS
+    prune_protect_tokens: int = DEFAULT_PRUNE_PROTECT_TOKENS
+    tool_output_max_chars: int = DEFAULT_TOOL_OUTPUT_MAX_CHARS
+
 
 @dataclass(frozen=True)
 class GoalLimits:
@@ -69,6 +82,7 @@ _default_child_limits = RunLimits(
     timeout_seconds=DEFAULT_CHILD_TIMEOUT_SECONDS,
 )
 _default_goal_limits = GoalLimits()
+_default_compaction_limits = CompactionLimits()
 
 
 def configure_run_limits(limits: RunLimits) -> None:
@@ -96,3 +110,12 @@ def configure_goal_limits(limits: GoalLimits) -> None:
 
 def default_goal_limits() -> GoalLimits:
     return _default_goal_limits
+
+
+def configure_compaction_limits(limits: CompactionLimits) -> None:
+    global _default_compaction_limits
+    _default_compaction_limits = limits
+
+
+def default_compaction_limits() -> CompactionLimits:
+    return _default_compaction_limits
