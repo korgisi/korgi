@@ -87,6 +87,7 @@ class PoolSnapshot:
     tools: tuple[DiscoveredTool, ...] = ()
     raw_tools: tuple[Any, ...] = field(default=(), repr=False, compare=False)
     tools_fetched_at: float | None = field(default=None, repr=False, compare=False)
+    invalidation_gen: int = field(default=0, repr=False, compare=False)
     freshly_fetched: bool = field(default=False, repr=False, compare=False)
     needs_db_sync: bool = field(default=False, repr=False, compare=False)
     client: Any | None = field(default=None, repr=False, compare=False)
@@ -631,6 +632,7 @@ class McpConnectionPool:
                         tools=existing.tools,
                         raw_tools=existing.raw_tools,
                         tools_fetched_at=existing.tools_fetched_at,
+                        invalidation_gen=self._invalidation_gens.get(server.id, 0),
                         freshly_fetched=False,
                         needs_db_sync=not existing.tools_synced,
                         client=existing.client,
@@ -699,6 +701,7 @@ class McpConnectionPool:
                         tools=existing.tools,
                         raw_tools=existing.raw_tools,
                         tools_fetched_at=existing.tools_fetched_at,
+                        invalidation_gen=self._invalidation_gens.get(server.id, 0),
                         freshly_fetched=True,
                         needs_db_sync=True,
                         client=existing.client,
@@ -902,6 +905,7 @@ class McpConnectionPool:
                 tools=discovered,
                 raw_tools=raw_tools_tuple,
                 tools_fetched_at=tools_fetched_at,
+                invalidation_gen=self._invalidation_gens.get(server.id, 0),
                 freshly_fetched=True,
                 needs_db_sync=True,
                 client=client,
@@ -1046,6 +1050,9 @@ class McpConnectionPool:
                 cached_raw_tools=(
                     snapshot.raw_tools
                     if snapshot.tools_fetched_at is not None
+                    and current_entry.tools_fetched_at is not None
+                    and self._invalidation_gens.get(server.id, 0)
+                    == snapshot.invalidation_gen
                     else None
                 ),
             )
