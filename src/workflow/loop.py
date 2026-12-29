@@ -338,6 +338,7 @@ async def run_step_loop(
             chat_model=usage_model_name or getattr(deps, "chat_model", None),
             abort_event=deps.abort_event,
             toolsets=list(deps.toolsets),
+            mcp_registry=getattr(deps, "mcp_registry", None),
             child_limits=getattr(deps, "child_limits", None),
             persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
             subagent_runner=getattr(deps, "subagent_runner", None),

@@ -234,6 +234,8 @@ class TestUiMetadataAndEvents(unittest.TestCase):
                 "list_bots",
                 "ask_bot",
                 "ask_parent",
+                "mcp_search_tools",
+                "mcp_call_tool",
             },
         )
         self.assertNotIn("question", tool_names)

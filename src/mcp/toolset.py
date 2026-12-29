@@ -13,15 +13,17 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
 from pydantic_ai import ModelRetry
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
+from pydantic_core import SchemaValidator
 
 from src.core.run_limits import default_run_limits
 from src.mcp.helpers import format_mcp_error
 from src.mcp.oauth import find_needs_auth_error
 
 logger = logging.getLogger(__name__)
+_ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
 
 
 def _read_only_from_metadata(metadata: dict[str, Any] | None) -> bool:
@@ -48,6 +50,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     on_needs_auth: Callable[[str], None] | None = None
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
+    cached_raw_tools: tuple[Any, ...] | None = None
     _entered: bool = field(default=False, init=False, repr=False)
 
     def _current_secrets(self) -> tuple[str, ...]:
@@ -97,21 +100,88 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             )
             return None
 
+    def build_toolset_tool(
+        self,
+        namespaced_name: str,
+        input_schema: dict[str, Any],
+        *,
+        description: str | None = None,
+        read_only: bool = False,
+        raw_tool: Any | None = None,
+    ) -> ToolsetTool[Any]:
+        """Build a `ToolsetTool` for direct proxy execution without calling `list_tools()`."""
+        effective_max_retries = (
+            self.max_retries
+            if self.max_retries is not None
+            else default_run_limits().max_steps
+        )
+        raw_annotations = getattr(raw_tool, "annotations", None) if raw_tool is not None else None
+        annotations_dict = (
+            raw_annotations.model_dump()
+            if hasattr(raw_annotations, "model_dump")
+            else ({"readOnlyHint": read_only} if read_only else None)
+        )
+        output_schema = getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
+        tool_def = ToolDefinition(
+            name=namespaced_name,
+            description=description,
+            parameters_json_schema=dict(input_schema) if input_schema else {"type": "object", "properties": {}},
+            metadata={
+                "meta": getattr(raw_tool, "meta", None) if raw_tool is not None else None,
+                "annotations": annotations_dict,
+                "output_schema": output_schema or None,
+                "mcp": True,
+                "readOnlyHint": read_only,
+            },
+            return_schema=output_schema or None,
+            include_return_schema=bool(getattr(self.wrapped, "include_return_schema", False)),
+        )
+        tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
+        if callable(tool_for_def):
+            built = tool_for_def(tool_def)
+            return replace(
+                built,
+                max_retries=max(built.max_retries, effective_max_retries),
+            )
+        return ToolsetTool(
+            toolset=self.wrapped,
+            tool_def=tool_def,
+            max_retries=effective_max_retries,
+            args_validator=_ANY_ARGS_VALIDATOR,
+        )
+
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         if not self._entered:
             return {}
-        try:
-            raw_tools = await self.wrapped.get_tools(ctx)
-        except Exception as exc:
-            self._report_error("listing tools", exc)
-            return {}
+        prefix = f"mcp__{self.slug}__"
+        tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
+        if self.cached_raw_tools is not None and callable(tool_for_def):
+            raw_tools: dict[str, ToolsetTool[Any]] = {}
+            for mcp_tool in self.cached_raw_tools:
+                tool_name = str(mcp_tool.name)
+                namespaced = f"{prefix}{tool_name}"
+                annotations = getattr(mcp_tool, "annotations", None)
+                read_only = bool(getattr(annotations, "readOnlyHint", False))
+                schema = getattr(mcp_tool, "inputSchema", None)
+                raw_tools[namespaced] = self.build_toolset_tool(
+                    namespaced,
+                    dict(schema) if isinstance(schema, dict) else {},
+                    description=getattr(mcp_tool, "description", None),
+                    read_only=read_only,
+                    raw_tool=mcp_tool,
+                )
+        else:
+            try:
+                raw_tools = await self.wrapped.get_tools(ctx)
+            except Exception as exc:
+                self._report_error("listing tools", exc)
+                return {}
 
         effective_max_retries = (
             self.max_retries
             if self.max_retries is not None
             else default_run_limits().max_steps
         )
-        prefix = f"mcp__{self.slug}__"
         filtered: dict[str, ToolsetTool[Any]] = {}
         active_names: set[str] = set()
         for name, tool in raw_tools.items():

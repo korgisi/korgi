@@ -647,10 +647,11 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
         assert cached is not None
         self.assertEqual(cached.status, MCP_STATUS_CONNECTED)
 
-        # Live tool metadata updates both on cached reconnect (`tools/list_changed`)
+        # Live tool metadata updates both after cache invalidation/expiry
         # before `plan_resume` runs AND when `get_tools` sees a changed tool list.
         client = snap2.client
         client.tools = [("search", "Mutated search", False)]
+        pool.invalidate_tools_cache("srv-swap")
         with (
             patch(
                 "src.mcp.pool.McpServerRepository.list_enabled_for_user",
