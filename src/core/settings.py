@@ -23,12 +23,16 @@ from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
     DEFAULT_CHILD_MAX_STEPS,
     DEFAULT_CHILD_TIMEOUT_SECONDS,
+    DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
     DEFAULT_GOAL_MAX_COST_USD,
     DEFAULT_GOAL_MAX_DURATION_SECONDS,
     DEFAULT_GOAL_MAX_STEPS,
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
+    DEFAULT_PRUNE_PROTECT_TOKENS,
     DEFAULT_TIMEOUT_SECONDS,
+    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+    CompactionLimits,
     GoalLimits,
     RunLimits,
 )
@@ -88,6 +92,11 @@ class Settings(BaseSettings):
     goal_max_duration_seconds: int = Field(
         default=DEFAULT_GOAL_MAX_DURATION_SECONDS, ge=1
     )
+    compaction_max_context_tokens: int = Field(
+        default=DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS, ge=1
+    )
+    prune_protect_tokens: int = Field(default=DEFAULT_PRUNE_PROTECT_TOKENS, ge=0)
+    tool_output_max_chars: int = Field(default=DEFAULT_TOOL_OUTPUT_MAX_CHARS, ge=1)
     admin_username: str = Field(min_length=1)
     admin_password: SecretStr | None = None
     admin_password_hash: SecretStr | None = None
@@ -365,6 +374,9 @@ class Settings(BaseSettings):
         "goal_max_cost_usd",
         "goal_max_steps",
         "goal_max_duration_seconds",
+        "compaction_max_context_tokens",
+        "prune_protect_tokens",
+        "tool_output_max_chars",
         mode="before",
     )
     @classmethod
@@ -380,6 +392,9 @@ class Settings(BaseSettings):
                 "goal_max_cost_usd": DEFAULT_GOAL_MAX_COST_USD,
                 "goal_max_steps": DEFAULT_GOAL_MAX_STEPS,
                 "goal_max_duration_seconds": DEFAULT_GOAL_MAX_DURATION_SECONDS,
+                "compaction_max_context_tokens": DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
+                "prune_protect_tokens": DEFAULT_PRUNE_PROTECT_TOKENS,
+                "tool_output_max_chars": DEFAULT_TOOL_OUTPUT_MAX_CHARS,
             }
             return defaults[info.field_name]
         return value.strip() if isinstance(value, str) else value
@@ -406,4 +421,12 @@ class Settings(BaseSettings):
             max_cost_usd=self.goal_max_cost_usd,
             max_steps=self.goal_max_steps,
             max_duration_seconds=self.goal_max_duration_seconds,
+        )
+
+    @property
+    def compaction_limits(self) -> CompactionLimits:
+        return CompactionLimits(
+            max_context_tokens=self.compaction_max_context_tokens,
+            prune_protect_tokens=self.prune_protect_tokens,
+            tool_output_max_chars=self.tool_output_max_chars,
         )

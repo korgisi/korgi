@@ -4,6 +4,7 @@ from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
 from src.tools.goal_complete import goal_complete
+from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.question import question
 from src.tools.retrieve_attachment import retrieve_attachment
@@ -35,4 +36,6 @@ CHAT_TOOLS = [
     ask_bot,
     hand_off_to_bot,
     goal_complete,
+    mcp_search_tools,
+    mcp_call_tool,
 ]

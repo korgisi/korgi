@@ -17,9 +17,12 @@ from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
     DEFAULT_CHILD_MAX_STEPS,
     DEFAULT_CHILD_TIMEOUT_SECONDS,
+    DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
+    DEFAULT_PRUNE_PROTECT_TOKENS,
     DEFAULT_TIMEOUT_SECONDS,
+    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
 )
 from src.core.settings import Settings
 
@@ -397,6 +400,47 @@ class TestSettings(unittest.TestCase):
             {"child_run_max_steps": 0},
             {"child_run_max_cost_usd": 0},
             {"child_run_timeout_seconds": 0},
+        ):
+            with self.assertRaises(ValidationError):
+                make(database_url="x", **bad)
+
+    def test_compaction_limit_settings(self) -> None:
+        defaults = make(database_url="x")
+        self.assertEqual(
+            defaults.compaction_limits.max_context_tokens,
+            DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
+        )
+        self.assertEqual(
+            defaults.compaction_limits.prune_protect_tokens,
+            DEFAULT_PRUNE_PROTECT_TOKENS,
+        )
+        self.assertEqual(
+            defaults.compaction_limits.tool_output_max_chars,
+            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+
+        blank = make(
+            database_url="x",
+            compaction_max_context_tokens=" ",
+            prune_protect_tokens="",
+            tool_output_max_chars="  ",
+        )
+        self.assertEqual(blank.compaction_limits, defaults.compaction_limits)
+
+        custom = make(
+            database_url="x",
+            compaction_max_context_tokens="60000",
+            prune_protect_tokens="16000",
+            tool_output_max_chars="20000",
+        )
+        self.assertEqual(custom.compaction_limits.max_context_tokens, 60_000)
+        self.assertEqual(custom.compaction_limits.prune_protect_tokens, 16_000)
+        self.assertEqual(custom.compaction_limits.tool_output_max_chars, 20_000)
+
+        for bad in (
+            {"compaction_max_context_tokens": 0},
+            {"prune_protect_tokens": -1},
+            {"tool_output_max_chars": 0},
         ):
             with self.assertRaises(ValidationError):
                 make(database_url="x", **bad)

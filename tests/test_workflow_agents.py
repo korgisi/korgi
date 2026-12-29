@@ -87,6 +87,8 @@ class TestWorkflowAgents(unittest.TestCase):
                 "hand_off_to_bot",
                 "goal_complete",
                 "ui_prompt",
+                "mcp_search_tools",
+                "mcp_call_tool",
             },
         )
         self.assertEqual(chat_kwargs["output_type"], [str, DeferredToolRequests])

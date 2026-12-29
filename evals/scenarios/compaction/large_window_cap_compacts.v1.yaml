@@ -1,0 +1,24 @@
+id: compaction.large-window-cap-compacts
+version: 1
+description: >-
+  A 1M-context model triggers in-loop compaction once active context exceeds
+  COMPACTION_MAX_CONTEXT_TOKENS (80k) instead of waiting for 800k tokens.
+tags: [compaction, critical]
+prompt: Check the current time and summarize our progress.
+context_length: 1000000
+compaction_summary: "Goal: check time and summarize progress."
+turns:
+  - input_tokens: 79000
+    output_tokens: 2000
+    tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "All caught up after compaction."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [get_current_datetime]
+  compaction_events_count: 1
+  compaction_statuses: [start, end]
+  final_text_contains: "All caught up after compaction."

@@ -105,6 +105,12 @@ from src.domain.chat_run.models import (
 from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
 from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
 from src.domain.user_memory.models import AddMemoryResult
+from src.mcp.discovery import (
+    MCP_EAGER_TOOL_THRESHOLD,
+    LazyMcpRegistry,
+    LazyMcpServerSummary,
+    LazyMcpToolEntry,
+)
 from src.mcp.helpers import namespaced_tool_name
 from src.mcp.toolset import ResilientMcpToolset
 from src.tools.artifact import artifact_create, artifact_read, artifact_update
@@ -112,6 +118,7 @@ from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.goal_complete import goal_complete
+from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.question import question
 from src.tools.routines import routine
@@ -120,7 +127,11 @@ from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
 from src.tools.ui_prompt import ui_prompt
 from src.workflow import prompts
-from src.workflow.agents import _context_instructions, hide_incognito_tools
+from src.workflow.agents import (
+    _context_instructions,
+    _mcp_directory_instructions,
+    hide_incognito_tools,
+)
 from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
 from src.workflow.context import build_chat_instructions, build_scheduled_trigger_prompt
 from src.workflow.events import emit_artifact, record_data_part
@@ -180,6 +191,7 @@ class Scenario:
     run_compacted: bool = False
     tool_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
+    mcp_eager_threshold: int | None = None
     child_limits: dict[str, Any] = field(default_factory=dict)
     child_turns: list[list[dict[str, Any]]] = field(default_factory=list)
     incognito: bool = False
@@ -203,6 +215,11 @@ class Scenario:
     routine_limit: int | None = None
     client_capabilities: list[str] = field(default_factory=list)
     scheduled_trigger: dict[str, Any] | None = None
+    context_length: int | None = None
+    max_context_tokens: int | None = None
+    prune_protect_tokens: int | None = None
+    tool_output_max_chars: int | None = None
+    compaction_summary: str | None = None
     fail_at_checkpoint: str | None = None
 
     @property
@@ -261,6 +278,7 @@ class ScenarioRun:
     goal_verified: bool = False
     goal_completion_summary: str | None = None
     goal_verifier_calls: int = 0
+    compaction_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -293,6 +311,11 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                     str(k): dict(v) for k, v in raw.get("tool_metadata", {}).items()
                 },
                 mcp_servers=[dict(item) for item in raw.get("mcp_servers", [])],
+                mcp_eager_threshold=(
+                    int(raw["mcp_eager_threshold"])
+                    if raw.get("mcp_eager_threshold") is not None
+                    else None
+                ),
                 child_limits=dict(raw.get("child_limits", {})),
                 child_turns=[
                     [dict(turn) for turn in child]
@@ -360,6 +383,31 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 client_capabilities=[
                     str(item) for item in raw.get("client_capabilities", [])
                 ],
+                context_length=(
+                    int(raw["context_length"])
+                    if raw.get("context_length") is not None
+                    else None
+                ),
+                max_context_tokens=(
+                    int(raw["max_context_tokens"])
+                    if raw.get("max_context_tokens") is not None
+                    else None
+                ),
+                prune_protect_tokens=(
+                    int(raw["prune_protect_tokens"])
+                    if raw.get("prune_protect_tokens") is not None
+                    else None
+                ),
+                tool_output_max_chars=(
+                    int(raw["tool_output_max_chars"])
+                    if raw.get("tool_output_max_chars") is not None
+                    else None
+                ),
+                compaction_summary=(
+                    str(raw["compaction_summary"])
+                    if raw.get("compaction_summary") is not None
+                    else None
+                ),
                 fail_at_checkpoint=(
                     str(raw["fail_at_checkpoint"])
                     if raw.get("fail_at_checkpoint") is not None
@@ -818,6 +866,15 @@ def _event(kind: str) -> str:
 _ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
 
 
+def _scenario_tool_schema(spec: dict[str, Any]) -> dict[str, Any]:
+    raw = spec.get("input_schema")
+    if raw is None:
+        raw = spec.get("parameters")
+    if isinstance(raw, dict):
+        return dict(raw)
+    return {"type": "object", "properties": {}}
+
+
 @dataclass
 class _ScenarioMcpToolset(AbstractToolset[Any]):
     """In-memory fake MCP toolset wrapped by production `ResilientMcpToolset`."""
@@ -849,9 +906,7 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
             tool_def = ToolDefinition(
                 name=full_name,
                 description=str(spec.get("description", "")),
-                parameters_json_schema=dict(
-                    spec.get("parameters", {"type": "object", "properties": {}})
-                ),
+                parameters_json_schema=_scenario_tool_schema(spec),
                 metadata={
                     "annotations": {"readOnlyHint": bool(spec.get("read_only", False))}
                 },
@@ -887,32 +942,84 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
         raise RuntimeError(f"Unknown MCP tool {name}")
 
 
-def _build_mcp_toolsets(
+def _build_mcp_context(
     scenario: Scenario,
     executed: list[str],
     counts: dict[str, int],
-) -> list[AbstractToolset[Any]]:
+) -> tuple[list[AbstractToolset[Any]], LazyMcpRegistry | None, dict[str, dict[str, Any]]]:
     toolsets: list[AbstractToolset[Any]] = []
+    tool_metadata: dict[str, dict[str, Any]] = {}
+    lazy_servers: list[LazyMcpServerSummary] = []
+    lazy_entries: list[LazyMcpToolEntry] = []
+    disabled_by_slug: dict[str, frozenset[str]] = {}
     for raw in scenario.mcp_servers:
         slug = str(raw["slug"])
+        server_id = str(raw.get("id") or f"scenario-{slug}")
+        server_name = str(raw.get("name") or slug)
         disabled = frozenset(str(name) for name in raw.get("disabled_tools", []))
+        tools_spec = [dict(item) for item in raw.get("tools", [])]
         wrapped = _ScenarioMcpToolset(
             slug=slug,
-            tools_spec=[dict(item) for item in raw.get("tools", [])],
+            tools_spec=tools_spec,
             fail_enter=str(raw["fail_enter"]) if raw.get("fail_enter") else None,
             executed=executed,
             faults=scenario.tool_faults,
             counts=counts,
         )
-        toolsets.append(
-            ResilientMcpToolset(
-                wrapped=wrapped,
-                server_id=f"scenario-{slug}",
-                slug=slug,
-                disabled_tools=disabled,
-            )
+        toolset = ResilientMcpToolset(
+            wrapped=wrapped,
+            server_id=server_id,
+            slug=slug,
+            disabled_tools=disabled,
+            tool_metadata=tool_metadata,
         )
-    return toolsets
+        toolsets.append(toolset)
+        disabled_by_slug[slug] = disabled
+        active_names: list[str] = []
+        for spec in tools_spec:
+            t_name = str(spec["name"])
+            if t_name in disabled:
+                continue
+            full_name = namespaced_tool_name(slug, t_name)
+            read_only = bool(spec.get("read_only", False))
+            tool_metadata[full_name] = {"mcp": True, "readOnlyHint": read_only}
+            schema = _scenario_tool_schema(spec)
+            active_names.append(t_name)
+            lazy_entries.append(
+                LazyMcpToolEntry(
+                    server_id=server_id,
+                    server_slug=slug,
+                    server_name=server_name,
+                    name=t_name,
+                    namespaced_name=full_name,
+                    description=str(spec.get("description") or t_name),
+                    input_schema=dict(schema),
+                    read_only=read_only,
+                    toolset=toolset,
+                )
+            )
+        if active_names:
+            lazy_servers.append(
+                LazyMcpServerSummary(
+                    server_id=server_id,
+                    slug=slug,
+                    name=server_name,
+                    tool_names=tuple(sorted(active_names)),
+                )
+            )
+    threshold = (
+        scenario.mcp_eager_threshold
+        if scenario.mcp_eager_threshold is not None
+        else MCP_EAGER_TOOL_THRESHOLD
+    )
+    if len(lazy_entries) > threshold:
+        registry = LazyMcpRegistry(
+            servers=lazy_servers,
+            tools=lazy_entries,
+            disabled_tools_by_slug=disabled_by_slug,
+        )
+        return [], registry, tool_metadata
+    return toolsets, None, tool_metadata
 
 
 def _effective_prompt_and_trigger(scenario: Scenario) -> tuple[str, str]:
@@ -950,6 +1057,7 @@ def _deps(
     context_instructions: str = "",
     deferred_tool_results: DeferredToolResults | None = None,
     toolsets: list[Any] | None = None,
+    mcp_registry: LazyMcpRegistry | None = None,
     subagent_runner: Callable[..., Any] | None = None,
     bot_consult_runner: Callable[..., Any] | None = None,
     enqueue_bot_handoff: Callable[..., Any] | None = None,
@@ -992,11 +1100,16 @@ def _deps(
         existing_steps=existing,
         deferred_tool_results=deferred_tool_results,
         toolsets=list(toolsets or ()),
+        mcp_registry=mcp_registry,
         goal_id="scenario-goal" if goal_active else None,
         goal_objective=scenario.goal_objective,
         goal_active=goal_active,
         goal_verifier=goal_verifier,
         client_capabilities=tuple(scenario.client_capabilities),
+        context_length=scenario.context_length,
+        max_context_tokens=scenario.max_context_tokens,
+        prune_protect_tokens=scenario.prune_protect_tokens,
+        tool_output_max_chars=scenario.tool_output_max_chars,
         faults=(
             FailAt(scenario.fail_at_checkpoint)
             if scenario.fail_at_checkpoint and not resuming
@@ -1098,13 +1211,16 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     final_reasoning: list[str] = []
     usage: list[dict] = []
     tool_calls: dict[str, dict] = {}
-    mcp_toolsets = _build_mcp_toolsets(scenario, executed, counts)
+    mcp_toolsets, mcp_registry, mcp_tool_metadata = _build_mcp_context(
+        scenario, executed, counts
+    )
+    merged_tool_metadata = {**mcp_tool_metadata, **(scenario.tool_metadata or {})}
 
     def _child_agent_factory(
         agent_type: SubagentType,
     ) -> Agent[RunDeps, str | DeferredToolRequests]:
         spec = SUBAGENT_SPECS[agent_type]
-        return Agent(
+        child_agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
             ScriptedModel([]),
             name=f"subagent:{agent_type}",
             deps_type=RunDeps,
@@ -1114,9 +1230,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 _recording(tool_fn, child_executed, scenario.tool_faults, child_counts)
                 for tool_fn in spec.builtin_tools
             ],
+            prepare_tools=hide_incognito_tools,
             capabilities=[ToolErrorRepair()],
             instructions=spec.instructions,
         )
+        child_agent.instructions(_mcp_directory_instructions)
+        return child_agent
 
     async def scenario_subagent_runner(
         ctx: RunContext[RunDeps],
@@ -1157,6 +1276,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             instructions=prompts.BOT_CONSULT,
         )
         consult_agent.instructions(_context_instructions)
+        consult_agent.instructions(_mcp_directory_instructions)
         return consult_agent
 
     async def scenario_bot_consult_runner(
@@ -1304,11 +1424,14 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
             _recording(goal_complete, executed, scenario.tool_faults, counts),
             _recording(routine, executed, scenario.tool_faults, counts),
+            _recording(mcp_search_tools, executed, scenario.tool_faults, counts),
+            _recording(mcp_call_tool, executed, scenario.tool_faults, counts),
         ],
         prepare_tools=hide_incognito_tools,
         capabilities=[ToolErrorRepair()],
     )
     agent.instructions(_context_instructions)
+    agent.instructions(_mcp_directory_instructions)
 
     calls = {"total": 0}
     seen_interrupted: list[str] = []
@@ -1482,6 +1605,24 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             stack.enter_context(
                 patch("src.tools.memory.MAX_MEMORIES_PER_USER", scenario.memory_limit)
             )
+        compaction_summary = (
+            scenario.compaction_summary
+            if scenario.compaction_summary is not None
+            else "Compacted conversation summary."
+        )
+
+        def _scenario_compaction_agent() -> Agent[None, str]:
+            return Agent(
+                ScriptedModel([ScriptedTurn(text=compaction_summary)]),
+                name="compaction",
+            )
+
+        stack.enter_context(
+            patch(
+                "src.workflow.compaction.compaction_agent",
+                side_effect=_scenario_compaction_agent,
+            )
+        )
         async def _reconcile_cutoff_artifacts(
             messages_to_check: Sequence[ModelMessage],
             *,
@@ -1557,7 +1698,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             )
             plan = plan_resume(
                 plan_input,
-                tool_metadata=scenario.tool_metadata or None,
+                tool_metadata=merged_tool_metadata or None,
                 reconciled_tool_returns=reconciled_returns or None,
             )
             run.resumed = True
@@ -1589,7 +1730,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     existing=existing,
                     resuming=True,
                     context_instructions=context_instructions,
-                    toolsets=mcp_toolsets,
+                    toolsets=mcp_toolsets, mcp_registry=mcp_registry,
                     subagent_runner=scenario_subagent_runner,
                     bot_consult_runner=scenario_bot_consult_runner,
                     enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
@@ -1623,7 +1764,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 existing=[],
                 resuming=False,
                 context_instructions=context_instructions,
-                toolsets=mcp_toolsets,
+                toolsets=mcp_toolsets, mcp_registry=mcp_registry,
                 subagent_runner=scenario_subagent_runner,
                 bot_consult_runner=scenario_bot_consult_runner,
                 enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
@@ -1711,7 +1852,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                         resuming=True,
                         context_instructions=context_instructions,
                         deferred_tool_results=DeferredToolResults(calls=answer_calls),
-                        toolsets=mcp_toolsets,
+                        toolsets=mcp_toolsets, mcp_registry=mcp_registry,
                         subagent_runner=scenario_subagent_runner,
                         bot_consult_runner=scenario_bot_consult_runner,
                         enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
@@ -1745,7 +1886,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 )
                 plan = plan_resume(
                     stored,
-                    tool_metadata=scenario.tool_metadata or None,
+                    tool_metadata=merged_tool_metadata or None,
                     reconciled_tool_returns=reconciled_returns or None,
                 )
                 if plan.already_completed or plan.mcp_ask_requests:
@@ -1773,7 +1914,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     existing=stored[1:],
                     resuming=True,
                     context_instructions=context_instructions,
-                    toolsets=mcp_toolsets,
+                    toolsets=mcp_toolsets, mcp_registry=mcp_registry,
                     subagent_runner=scenario_subagent_runner,
                     bot_consult_runner=scenario_bot_consult_runner,
                     enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
@@ -1854,6 +1995,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     todo_events: list[dict[str, Any]] = []
     artifact_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
+    compaction_events: list[dict[str, Any]] = []
     while not queue.empty():
         item = queue.get_nowait()
         if item is not None:
@@ -1865,10 +2007,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 artifact_events.append(parsed["data"])
             elif parsed.get("type") == "data-bot-call":
                 bot_call_events.append(parsed["data"])
+            elif parsed.get("type") == "data-compaction":
+                compaction_events.append(parsed["data"])
     run.stream_types = stream
     run.todo_events = todo_events
     run.artifact_events = artifact_events
     run.bot_call_events = bot_call_events
+    run.compaction_events = compaction_events
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
@@ -2035,6 +2180,16 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         compare("final_todos", actual_todos)
     if "todo_events_count" in expect:
         compare("todo_events_count", len(run.todo_events))
+    if "compaction_events_count" in expect:
+        compare(
+            "compaction_events_count",
+            sum(1 for ev in run.compaction_events if ev.get("status") == "end"),
+        )
+    if "compaction_statuses" in expect:
+        compare(
+            "compaction_statuses",
+            [ev.get("status") for ev in run.compaction_events],
+        )
     if "artifact_events_count" in expect:
         compare("artifact_events_count", len(run.artifact_events))
     if "data_parts_count" in expect:

@@ -30,6 +30,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
+from src.mcp.discovery import unwrap_mcp_call
+
 
 def _data_payload(name: str, data: dict) -> str:
     payload = {"type": f"data-{name}", "data": data}
@@ -452,26 +454,29 @@ async def stream_tool_events(
     async with node.stream(run_ctx) as event_stream:
         async for event in event_stream:
             if isinstance(event, FunctionToolCallEvent):
-                input_payload = jsonable_tool_args(event.part.args)
+                raw_input = jsonable_tool_args(event.part.args)
+                display_name, display_input = unwrap_mcp_call(
+                    event.part.tool_name, raw_input
+                )
                 entry = collector.setdefault(
                     event.tool_call_id,
                     {
                         "toolCallId": event.tool_call_id,
-                        "toolName": event.part.tool_name,
-                        "input": input_payload,
+                        "toolName": display_name,
+                        "input": display_input,
                     },
                 )
                 # If the entry was already created by a result event, populate its input/toolName
-                entry["input"] = input_payload
-                entry["toolName"] = event.part.tool_name
+                entry["input"] = display_input
+                entry["toolName"] = display_name
 
                 await queue.put(
                     json.dumps(
                         {
                             "type": "tool-input-available",
                             "toolCallId": event.tool_call_id,
-                            "toolName": event.part.tool_name,
-                            "input": input_payload,
+                            "toolName": display_name,
+                            "input": display_input,
                         }
                     )
                 )

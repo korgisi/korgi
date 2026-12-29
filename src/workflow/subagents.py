@@ -163,6 +163,13 @@ async def run_subagent(
     lifecycle.mark_active()
     try:
         child_toolsets = filter_child_toolsets(parent_deps.toolsets, spec.mcp_mode)
+        child_mcp_registry = None
+        if parent_deps.mcp_registry is not None and spec.mcp_mode != "none":
+            if spec.mcp_mode == "read_only":
+                ro_view = parent_deps.mcp_registry.read_only_view()
+                child_mcp_registry = None if ro_view.is_empty() else ro_view
+            else:
+                child_mcp_registry = parent_deps.mcp_registry
         child_deps = WorkflowDeps(
             event_queue=asyncio.Queue(),
             abort_event=abort_event,
@@ -186,6 +193,7 @@ async def run_subagent(
             child_limits=limits,
             persist_child_runs=False,
             toolsets=child_toolsets,
+            mcp_registry=child_mcp_registry,
         )
 
         resolve_agent = agent_factory or subagent_for

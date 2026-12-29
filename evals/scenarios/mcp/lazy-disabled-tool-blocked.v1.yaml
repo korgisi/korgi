@@ -1,0 +1,37 @@
+id: mcp.lazy-disabled-tool-blocked
+version: 1
+description: In lazy MCP mode, mcp_call_tool refuses to execute a tool disabled in mcp_tool_config and returns a retry prompt so the model degrades gracefully.
+tags: [mcp]
+prompt: Delete the Linear issue ISS-1.
+mcp_eager_threshold: 1
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    disabled_tools: [delete_issue]
+    tools:
+      - name: delete_issue
+        description: Delete a Linear issue
+        read_only: false
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+      - name: get_issue
+        description: Get a Linear issue
+        read_only: true
+turns:
+  - tool_calls:
+      - name: mcp_call_tool
+        args:
+          server: linear
+          tool: delete_issue
+          arguments:
+            id: ISS-1
+  - text: "The delete_issue tool is disabled, so I cannot delete ISS-1."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  retry_tools: [mcp_call_tool]
+  tools_executed: [mcp_call_tool]
+  final_text_contains: "disabled"

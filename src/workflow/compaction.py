@@ -23,6 +23,12 @@ from pydantic_ai.messages import (
 
 from src.core.chat_model import resolve_reasoning_model_settings, small_model
 from src.core.openrouter import OpenRouterError, get_openrouter
+from src.core.run_limits import (
+    DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
+    DEFAULT_PRUNE_PROTECT_TOKENS,
+    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+    default_compaction_limits,
+)
 from src.core.toon import encode_toon
 from src.workflow.agents import compaction_agent
 from src.workflow.payloads import build_agent_call_usage
@@ -33,12 +39,15 @@ logger = logging.getLogger(__name__)
 # an entry for the model.
 DEFAULT_CONTEXT_LENGTH = 128_000
 # Trigger pruning / compaction once context usage crosses this share of the
-# model's context length.
+# model's context length, capped at COMPACTION_MAX_CONTEXT_TOKENS so 256k-1M
+# models still prune and compact instead of growing unboundedly.
 CONTEXT_THRESHOLD_RATIO = 0.80
-# Protect the newest ~40k tokens of tool output from pruning (OpenCode style);
-# for smaller context windows, cap protection at a fraction of the window.
-PRUNE_PROTECT_TOKENS = 40_000
+COMPACTION_MAX_CONTEXT_TOKENS = DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS
+# Protect the newest ~24k tokens of tool output from pruning; for smaller
+# context windows, cap protection at a fraction of the window.
+PRUNE_PROTECT_TOKENS = DEFAULT_PRUNE_PROTECT_TOKENS
 PRUNE_PROTECT_WINDOW_SHARE = 0.25
+TOOL_OUTPUT_MAX_CHARS = DEFAULT_TOOL_OUTPUT_MAX_CHARS
 PRUNED_TOOL_OUTPUT_MARKER = "[Old tool result content cleared]"
 CHARS_PER_TOKEN = 4
 # Cap how much text is fed to the small compaction model so summarisation
@@ -113,10 +122,25 @@ def estimate_messages_tokens(messages: Sequence[ModelMessage]) -> int:
 
 
 def context_threshold_tokens(
-    context_length: int, ratio: float = CONTEXT_THRESHOLD_RATIO
+    context_length: int,
+    ratio: float = CONTEXT_THRESHOLD_RATIO,
+    *,
+    max_context_tokens: int | None = None,
 ) -> int:
-    """Token count at which pruning / compaction triggers."""
-    return max(1, int(context_length * ratio))
+    """Token count at which pruning / compaction triggers.
+
+    Honors `ratio` of `context_length` for smaller windows while capping active
+    context at `max_context_tokens` (defaulting to configured
+    `COMPACTION_MAX_CONTEXT_TOKENS`) so large-window models still compact.
+    """
+    cap = (
+        default_compaction_limits().max_context_tokens
+        if max_context_tokens is None
+        else max_context_tokens
+    )
+    ratio_threshold = int(context_length * ratio)
+    effective = min(ratio_threshold, cap) if cap > 0 else ratio_threshold
+    return max(1, effective)
 
 
 def response_context_tokens(response: ModelResponse | None) -> int:
@@ -135,6 +159,7 @@ def needs_context_management(
     estimated_history_tokens: int,
     context_length: int,
     ratio: float = CONTEXT_THRESHOLD_RATIO,
+    max_context_tokens: int | None = None,
 ) -> tuple[bool, int]:
     """Whether the next model call would cross the context threshold.
 
@@ -147,24 +172,102 @@ def needs_context_management(
         if last_step_tokens > 0
         else estimated_history_tokens
     )
-    return current_tokens >= context_threshold_tokens(
-        context_length, ratio
-    ), current_tokens
+    threshold = context_threshold_tokens(
+        context_length, ratio, max_context_tokens=max_context_tokens
+    )
+    return current_tokens >= threshold, current_tokens
 
 
 def effective_prune_protect_tokens(
-    context_length: int, protect_tokens: int | None = None
+    context_length: int,
+    protect_tokens: int | None = None,
+    *,
+    max_context_tokens: int | None = None,
 ) -> int:
     """Budget of recent tool-output tokens to keep intact when pruning."""
     if protect_tokens is not None:
         return max(0, protect_tokens)
-    return min(PRUNE_PROTECT_TOKENS, int(context_length * PRUNE_PROTECT_WINDOW_SHARE))
+    configured_protect = default_compaction_limits().prune_protect_tokens
+    cap = (
+        default_compaction_limits().max_context_tokens
+        if max_context_tokens is None
+        else max_context_tokens
+    )
+    bounds = [configured_protect, int(context_length * PRUNE_PROTECT_WINDOW_SHARE)]
+    if cap > 0:
+        bounds.append(cap)
+    return max(0, min(bounds))
+
+
+def truncate_tool_output(text: str, *, max_chars: int) -> str:
+    """Clip an oversized tool output string so the result (including its
+    truncation notice) fits within `max_chars`."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    kept = max_chars
+    for _ in range(4):
+        omitted = len(text) - kept
+        notice = (
+            f"[truncated {omitted} chars; narrow your query or fetch specific range]"
+        )
+        if len(notice) >= max_chars:
+            return notice[:max_chars]
+        next_kept = max(0, max_chars - len(notice) - 1)
+        if next_kept == kept:
+            return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+        kept = next_kept
+    omitted = len(text) - kept
+    notice = f"[truncated {omitted} chars; narrow your query or fetch specific range]"
+    if len(notice) >= max_chars:
+        return notice[:max_chars]
+    return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+
+
+def bound_tool_outputs(
+    request: ModelRequest,
+    *,
+    max_chars: int | None = None,
+) -> tuple[ModelRequest, int]:
+    """Truncate oversized `ToolReturnPart` and tool-scoped `RetryPromptPart`
+    payloads before they enter history.
+
+    Preserves each part's type, `tool_call_id`, `tool_name`, and other fields so
+    `ToolCallPart` pairing and JSON serialization stay valid.
+    Returns `(bounded_request, truncated_count)`.
+    """
+    limit = (
+        default_compaction_limits().tool_output_max_chars
+        if max_chars is None
+        else max_chars
+    )
+    if limit <= 0:
+        return request, 0
+    new_parts: list[Any] = []
+    truncated_count = 0
+    for part in request.parts:
+        if isinstance(part, ToolReturnPart):
+            rendered = part.model_response_str()
+        elif isinstance(part, RetryPromptPart) and part.tool_name is not None:
+            rendered = part.model_response()
+        else:
+            new_parts.append(part)
+            continue
+        if len(rendered) <= limit:
+            new_parts.append(part)
+            continue
+        new_parts.append(
+            replace(part, content=truncate_tool_output(rendered, max_chars=limit))
+        )
+        truncated_count += 1
+    if not truncated_count:
+        return request, 0
+    return replace(request, parts=new_parts), truncated_count
 
 
 def prune_tool_outputs(
     messages: Sequence[ModelMessage],
     *,
-    protect_tokens: int = PRUNE_PROTECT_TOKENS,
+    protect_tokens: int | None = None,
     protect_last_request: bool = True,
 ) -> PruneResult:
     """Replace older `ToolReturnPart` outputs with a short marker while keeping
@@ -176,6 +279,11 @@ def prune_tool_outputs(
     is never pruned even if its own output exceeds `protect_tokens`, so the
     model always sees the result of the tool it just called.
     """
+    effective_protect = (
+        default_compaction_limits().prune_protect_tokens
+        if protect_tokens is None
+        else max(0, protect_tokens)
+    )
     marker_tokens = estimate_text_tokens(PRUNED_TOOL_OUTPUT_MARKER)
     last_request_index = (
         len(messages) - 1
@@ -210,12 +318,15 @@ def prune_tool_outputs(
 
             if index == last_request_index:
                 kept_tool_tokens += part_tokens
-                if kept_tool_tokens > protect_tokens:
+                if kept_tool_tokens > effective_protect:
                     budget_exceeded = True
                 new_parts.append(part)
                 continue
 
-            if not budget_exceeded and kept_tool_tokens + part_tokens <= protect_tokens:
+            if (
+                not budget_exceeded
+                and kept_tool_tokens + part_tokens <= effective_protect
+            ):
                 kept_tool_tokens += part_tokens
                 new_parts.append(part)
                 continue

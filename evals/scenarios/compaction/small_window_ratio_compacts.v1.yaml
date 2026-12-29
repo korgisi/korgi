@@ -1,0 +1,24 @@
+id: compaction.small-window-ratio-compacts
+version: 1
+description: >-
+  A 32k-context model continues compacting at 80% of its native context window
+  (~26.2k tokens), well below the 80k active context cap.
+tags: [compaction, critical]
+prompt: Check the current time and continue.
+context_length: 32768
+compaction_summary: "Goal: check time on small-window model."
+turns:
+  - input_tokens: 25000
+    output_tokens: 1500
+    tool_calls:
+      - name: get_current_datetime
+        args: {}
+  - text: "Completed within small context window."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [get_current_datetime]
+  compaction_events_count: 1
+  compaction_statuses: [start, end]
+  final_text_contains: "Completed within small context window."
