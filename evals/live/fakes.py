@@ -64,24 +64,37 @@ class _FakeMemoryStore:
         ]
 
     async def add_if_absent(
-        self, user_id: str, content: str, *, max_memories: int, bot_id: str | None = None
+        self,
+        user_id: str,
+        content: str,
+        *,
+        max_memories: int,
+        bot_id: str | None = None,
+        source_chat_id: str | None = None,
+        memory_id: str | None = None,
     ) -> AddMemoryResult:
-        row = SimpleNamespace(id=f"mem-{len(self._rows) + 1}", content=content)
+        if len(self._rows) >= max_memories:
+            return AddMemoryResult(memory=None, created=False, limit_reached=True)
+        chosen_id = memory_id or f"mem-{len(self._rows) + 1}"
+        for existing in self._rows:
+            if existing.id == chosen_id or existing.content == content:
+                return AddMemoryResult(memory=existing, created=False)
+        row = SimpleNamespace(id=chosen_id, content=content)
         self._rows.append(row)
-        self._state.memory_writes.append({"action": "add", "content": content})
-        return AddMemoryResult(status="added", memory_id=row.id)
+        self._state.memory_writes.append({"action": "add", "id": chosen_id, "content": content})
+        return AddMemoryResult(memory=row, created=True)
 
     async def update_owned(
         self, memory_id: str, user_id: str, content: str, *, bot_id: str | None = None
-    ) -> bool:
+    ) -> SimpleNamespace | None:
         for row in self._rows:
             if row.id == memory_id:
                 row.content = content
                 self._state.memory_writes.append(
                     {"action": "update", "id": memory_id, "content": content}
                 )
-                return True
-        return False
+                return row
+        return None
 
     async def delete_owned(
         self, memory_id: str, user_id: str, *, bot_id: str | None = None
@@ -166,6 +179,7 @@ class FakeState:
     scheduled_jobs: list[dict[str, Any]] = field(default_factory=list)
     attachment_reads: list[str] = field(default_factory=list)
     memory_writes: list[dict[str, Any]] = field(default_factory=list)
+    deferred_routines: list[dict[str, Any]] = field(default_factory=list)
     mcp_calls: list[dict[str, Any]] = field(default_factory=list)
     http_requests: list[dict[str, Any]] = field(default_factory=list)
 
@@ -229,6 +243,21 @@ class LiveFakes:
         async def defer(job_id: str, *, schedule_at: Any) -> None:
             return None
 
+        async def try_defer_routine(
+            routine_id: str, *, schedule_at: Any, **kwargs: Any
+        ) -> bool:
+            self.state.deferred_routines.append(
+                {
+                    "routine_id": routine_id,
+                    "schedule_at": (
+                        schedule_at.isoformat()
+                        if hasattr(schedule_at, "isoformat")
+                        else str(schedule_at)
+                    ),
+                }
+            )
+            return True
+
         def _fake_http_handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
             self.state.http_requests.append({"method": request.method, "url": url})
@@ -288,6 +317,7 @@ class LiveFakes:
             patch.object(memory_mod, "UserMemoryRepository", memory_store),
             patch.object(routines_mod, "RoutineRepository", routine_store),
             patch.object(routines_mod, "BotRepository", bot_repo),
+            patch.object(routines_mod, "try_defer_routine", try_defer_routine),
             patch.object(http_mod, "AllowlistTransport", return_value=mock_transport),
         ]
         for item in patches:

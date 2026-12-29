@@ -421,6 +421,52 @@ class Suite(unittest.IsolatedAsyncioTestCase):
         self.assertIn('source="mcp_instructions" label="docs">', combined_instr)
         self.assertIn("&lt;/untrusted_data&gt;", combined_instr)
 
+    async def test_live_fakes_support_real_memory_and_routine_tool_calls(self) -> None:
+        fixtures = Fixtures.model_validate(
+            {
+                "bot_id": "eval-bot-1",
+                "memories": [{"id": "mem-1", "content": "Initial fact"}],
+            }
+        )
+        script = [
+            turn(("memory", {"action": "add", "content": "Second fact"})),
+            turn(
+                (
+                    "memory",
+                    {"action": "update", "memory_id": "mem-1", "content": "Updated"},
+                )
+            ),
+            turn(
+                (
+                    "memory",
+                    {"action": "update", "memory_id": "missing", "content": "Nope"},
+                )
+            ),
+            turn(
+                (
+                    "routine",
+                    {
+                        "action": "create",
+                        "title": "Morning check",
+                        "instruction": "Check status",
+                        "cron": "0 9 * * *",
+                        "timezone": "UTC",
+                    },
+                )
+            ),
+            turn(text="Done."),
+        ]
+        out, _ = await run_attempt(
+            LiveInput(prompt="Run tools", fixtures=fixtures),
+            build_agent(),
+            ScriptedModel(script),
+            model_name="fake-model",
+        )
+        self.assertIsNone(out.error)
+        self.assertEqual(
+            out.tool_calls, ["memory", "memory", "memory", "routine"]
+        )
+
     async def test_a_run_that_raises_is_scored_not_dropped(self) -> None:
         out, _ = await run_attempt(
             LiveInput(prompt="hi"),

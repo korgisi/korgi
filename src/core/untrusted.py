@@ -38,7 +38,7 @@ _SLASH = r"/\uff0f\u2044\u2215"
 
 _UNTRUSTED_TAG_RE = re.compile(
     rf"[{_OPEN_ANGLE}]"
-    rf"(?P<slash>\s*[{_SLASH}]?\s*)"
+    rf"(?P<slash>\s*(?:[{_SLASH}]\s*)?)"
     rf"(?P<name>untrusted[_-]?data\b)"
     rf"(?P<rest>[^{_CLOSE_ANGLE}]*)"
     rf"(?P<close>[{_CLOSE_ANGLE}])?",
@@ -116,6 +116,56 @@ def _contains_multimodal(value: Any) -> bool:
     return False
 
 
+def _mapping_indicates_failure(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    return bool(
+        value.get("success") is False
+        or value.get("interrupted") is True
+        or value.get("error")
+        or value.get("completed") is False
+    )
+
+
+def _frame_multimodal_sequence(
+    items: Sequence[Any],
+    *,
+    source: str,
+    label: str | None = None,
+    max_chars: int | None = None,
+) -> list[Any]:
+    framed_items: list[Any] = []
+    for item in items:
+        if isinstance(item, _MULTIMODAL_TYPES):
+            framed_items.append(item)
+        elif isinstance(item, str):
+            framed_items.append(
+                frame_untrusted_text(
+                    item, source=source, label=label, max_chars=max_chars
+                )
+            )
+        elif isinstance(item, (Mapping, list, tuple)):
+            serialized = json.dumps(item, ensure_ascii=False, default=str)
+            framed_items.append(
+                frame_untrusted_text(
+                    serialized, source=source, label=label, max_chars=max_chars
+                )
+            )
+        elif item is None:
+            framed_items.append(
+                frame_untrusted_text(
+                    "", source=source, label=label, max_chars=max_chars
+                )
+            )
+        else:
+            framed_items.append(
+                frame_untrusted_text(
+                    str(item), source=source, label=label, max_chars=max_chars
+                )
+            )
+    return framed_items
+
+
 def frame_untrusted_value(
     value: Any,
     *,
@@ -125,12 +175,15 @@ def frame_untrusted_value(
 ) -> Any:
     """Frame a tool return value (string, JSON-serializable, multimodal, or ToolReturn)."""
     if isinstance(value, ToolReturn):
+        failed = _mapping_indicates_failure(value.return_value)
         framed_return = frame_untrusted_value(
             value.return_value,
             source=source,
             label=label,
             max_chars=max_chars,
         )
+        if isinstance(framed_return, ToolReturn):
+            framed_return = framed_return.return_value
         framed_content: Any = value.content
         if isinstance(value.content, str):
             framed_content = frame_untrusted_text(
@@ -142,18 +195,23 @@ def frame_untrusted_value(
         elif isinstance(value.content, Sequence) and not isinstance(
             value.content, (bytes, bytearray)
         ):
-            framed_content = [
-                frame_untrusted_text(
-                    item, source=source, label=label, max_chars=max_chars
-                )
-                if isinstance(item, str)
-                else item
-                for item in value.content
-            ]
+            framed_content = _frame_multimodal_sequence(
+                value.content,
+                source=source,
+                label=label,
+                max_chars=max_chars,
+            )
+        metadata: Any = value.metadata
+        if failed:
+            metadata = (
+                {**metadata, "tool_succeeded": False}
+                if isinstance(metadata, Mapping)
+                else {"tool_succeeded": False}
+            )
         return ToolReturn(
             return_value=framed_return,
             content=framed_content,
-            metadata=value.metadata,
+            metadata=metadata,
         )
 
     if isinstance(value, _MULTIMODAL_TYPES):
@@ -165,12 +223,9 @@ def frame_untrusted_value(
         )
 
     if _contains_multimodal(value):
-        return [
-            frame_untrusted_text(item, source=source, label=label, max_chars=max_chars)
-            if isinstance(item, str)
-            else item
-            for item in value
-        ]
+        return _frame_multimodal_sequence(
+            value, source=source, label=label, max_chars=max_chars
+        )
 
     if isinstance(value, (Mapping, list, tuple)):
         serialized = json.dumps(value, ensure_ascii=False, default=str)
@@ -178,9 +233,12 @@ def frame_untrusted_value(
         serialized = ""
     else:
         serialized = str(value)
-    return frame_untrusted_text(
+    framed = frame_untrusted_text(
         serialized, source=source, label=label, max_chars=max_chars
     )
+    if _mapping_indicates_failure(value):
+        return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
+    return framed
 
 
 def frame_mcp_instructions(

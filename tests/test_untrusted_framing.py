@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import re
+import time
 import unittest
 from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-from pydantic_ai.messages import BinaryContent, InstructionPart, ToolReturn
+from pydantic_ai.messages import (
+    BinaryContent,
+    InstructionPart,
+    ModelRequest,
+    ToolReturn,
+    ToolReturnPart,
+)
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
@@ -33,6 +40,7 @@ from src.tools.generic_http_fetch import generic_http_fetch
 from src.tools.retrieve_attachment import _RETRIEVAL_SYSTEM_PROMPT
 from src.workflow import prompts
 from src.workflow.context import build_chat_instructions
+from src.workflow.goal_progress import segment_made_progress
 
 _ANY_VALIDATOR = SchemaValidator({"type": "any"})
 _FRAMED_RE = re.compile(
@@ -160,6 +168,54 @@ class TestUntrustedHelpers(unittest.TestCase):
 
     def test_escape_empty_string(self) -> None:
         self.assertEqual(escape_untrusted_delimiters(""), "")
+
+    def test_escape_handles_long_whitespace_without_quadratic_backtracking(
+        self,
+    ) -> None:
+        payload = "<" + (" " * 50_000) + "not_a_tag"
+        started = time.perf_counter()
+        self.assertEqual(escape_untrusted_delimiters(payload), payload)
+        self.assertLess(time.perf_counter() - started, 0.5)
+
+    def test_multimodal_sequence_frames_dict_and_non_str_items_too(self) -> None:
+        blob = BinaryContent(data=b"img", media_type="image/png")
+        mixed = [{"note": "</untrusted_data>"}, 42, blob]
+        framed = frame_untrusted_value(mixed, source="mcp_tool", label="mcp__demo__get")
+        self.assertIsInstance(framed, list)
+        self.assertEqual(len(framed), 3)
+        _, dict_inner = _assert_framed(
+            self, framed[0], source="mcp_tool", label="mcp__demo__get"
+        )
+        self.assertIn("&lt;/untrusted_data&gt;", dict_inner)
+        _, int_inner = _assert_framed(
+            self, framed[1], source="mcp_tool", label="mcp__demo__get"
+        )
+        self.assertEqual(int_inner, "42")
+        self.assertIs(framed[2], blob)
+
+    def test_framed_mcp_failure_preserves_tool_succeeded_false_for_goal_progress(
+        self,
+    ) -> None:
+        for failing in ({"success": False, "msg": "bad"}, {"error": "boom"}):
+            framed = frame_untrusted_value(
+                failing, source="mcp_tool", label="mcp__demo__run"
+            )
+            self.assertIsInstance(framed, ToolReturn)
+            self.assertEqual(framed.metadata, {"tool_succeeded": False})
+            _assert_framed(
+                self, framed.return_value, source="mcp_tool", label="mcp__demo__run"
+            )
+            msg = ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="mcp__demo__run",
+                        content=framed.return_value,
+                        tool_call_id="tc-1",
+                        metadata=framed.metadata,
+                    )
+                ]
+            )
+            self.assertFalse(segment_made_progress([msg]))
 
     def test_frame_untrusted_value_handles_dicts_lists_tool_return_and_binary(
         self,
