@@ -109,7 +109,10 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
             prepare_tools=hide_incognito_tools,
             capabilities=[ToolErrorRepair()],
             instructions=prompts.BOT_CONSULT,
-            model_settings=openrouter_model_settings(parallel_tool_calls=True),
+            model_settings=openrouter_model_settings(
+                parallel_tool_calls=True,
+                cache_control=True,
+            ),
         )
         agent.instructions(_current_datetime_with_timezone_prompt)
         agent.instructions(_context_instructions)

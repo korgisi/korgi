@@ -193,7 +193,10 @@ def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolR
         prepare_tools=hide_incognito_tools,
         capabilities=[ToolErrorRepair()],
         instructions=spec.instructions,
-        model_settings=openrouter_model_settings(parallel_tool_calls=True),
+        model_settings=openrouter_model_settings(
+            parallel_tool_calls=True,
+            cache_control=True,
+        ),
     )
     agent.instructions(_current_datetime_with_timezone_prompt)
     agent.instructions(_mcp_directory_instructions)

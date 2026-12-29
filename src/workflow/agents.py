@@ -43,7 +43,9 @@ RETRIEVAL_MODEL = "openrouter:~google/gemini-flash-latest"
 async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> str:
     now_utc = datetime.now(UTC)
     user_tz = ctx.deps.timezone or "UTC"
-    return f"Current UTC time: {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}, User timezone: {user_tz}"
+    return (
+        f"Today's date (UTC): {now_utc.strftime('%Y-%m-%d')}, User timezone: {user_tz}"
+    )
 
 
 # Tools that need the chat history or write data; hidden in incognito chats,
@@ -130,7 +132,10 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
         # concurrently, so this cuts whole model round trips (the dominant
         # cost of a turn) rather than just tool wall-time. Providers that
         # don't support the flag ignore it.
-        model_settings=openrouter_model_settings(parallel_tool_calls=True),
+        model_settings=openrouter_model_settings(
+            parallel_tool_calls=True,
+            cache_control=True,
+        ),
     )
     agent.instructions(_current_datetime_with_timezone_prompt)
     agent.instructions(_context_instructions)

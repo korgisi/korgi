@@ -63,8 +63,8 @@ class RunSpanTests(unittest.TestCase):
             status="completed",
             model="openrouter:deepseek/deepseek-v4-flash",
             usage=[
-                {"tokens": {"input": 10, "output": 5, "total": 15}},
-                {"tokens": {"input": 3, "output": 2, "total": 5}},
+                {"tokens": {"input": 10, "output": 5, "total": 15, "cacheRead": 4}},
+                {"tokens": {"input": 3, "output": 2, "total": 5, "cacheRead": 8}},
             ],
             provider_cost_usd=Decimal("0.0125"),
         )
@@ -80,6 +80,26 @@ class RunSpanTests(unittest.TestCase):
         self.assertNotIn("korgi.run.charge_cents", span.attributes)
         self.assertEqual(span.attributes["korgi.run.input_tokens"], 13)
         self.assertEqual(span.attributes["korgi.run.total_tokens"], 20)
+        self.assertEqual(span.attributes["korgi.run.cache_read_tokens"], 12)
+
+    def test_llm_step_span_records_ttft_and_cache_read_tokens(self) -> None:
+        with observability.run_span("run-2", "chat"):
+            with observability.llm_step_span(
+                step=2, model="openrouter:anthropic/claude-sonnet-4.5"
+            ) as step_span:
+                observability.record_llm_ttft(123.456, span=step_span)
+                observability.record_llm_cache_read(4096, span=step_span)
+
+        step_span_out, run_span_out = self.exporter.get_finished_spans()
+        self.assertEqual(step_span_out.name, "llm.step")
+        self.assertEqual(step_span_out.attributes["korgi.llm.step"], 2)
+        self.assertEqual(
+            step_span_out.attributes["korgi.llm.model"],
+            "openrouter:anthropic/claude-sonnet-4.5",
+        )
+        self.assertEqual(step_span_out.attributes["korgi.llm.ttft_ms"], 123.46)
+        self.assertEqual(step_span_out.attributes["korgi.run.cache_read_tokens"], 4096)
+        self.assertEqual(run_span_out.name, "run")
 
     def test_record_run_usage_without_span_is_noop(self) -> None:
         record = RunRecord(id="r", chat_id="c", user_id="u", status="failed")

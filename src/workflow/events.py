@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 
 from src.mcp.discovery import unwrap_mcp_call
+from src.workflow.streaming import stream_model_text as stream_model_text
 
 
 def _data_payload(name: str, data: dict) -> str:
