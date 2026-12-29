@@ -45,7 +45,20 @@ class TestSettings(unittest.TestCase):
         self.assertEqual(settings.server_name, "Korgi")
         self.assertEqual(settings.port, 8080)
         self.assertEqual(settings.log_level, "info")
+        self.assertEqual(settings.openrouter_reasoning_effort, "medium")
         self.assertIsNone(settings.min_app_version)
+
+    def test_openrouter_reasoning_effort_validation(self) -> None:
+        self.assertEqual(
+            make(database_url="postgres://db/app", openrouter_reasoning_effort="  HIGH ").openrouter_reasoning_effort,
+            "high",
+        )
+        self.assertEqual(
+            make(database_url="postgres://db/app", openrouter_reasoning_effort="   ").openrouter_reasoning_effort,
+            "medium",
+        )
+        with self.assertRaises(ValidationError):
+            make(database_url="postgres://db/app", openrouter_reasoning_effort="turbo")
 
     def test_database_url_is_required(self) -> None:
         with (

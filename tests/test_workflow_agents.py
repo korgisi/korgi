@@ -114,6 +114,37 @@ class TestWorkflowAgents(unittest.TestCase):
             compaction_kwargs["model_settings"]["extra_headers"]["X-OpenRouter-Title"],
             "Korgi",
         )
+        self.assertEqual(
+            compaction_kwargs["model_settings"]["openrouter_reasoning"],
+            {"effort": "none", "exclude": True},
+        )
+
+    def test_helper_agents_cap_reasoning_effort(self) -> None:
+        for factory in (
+            agents.compaction_agent,
+            agents.chat_title_agent,
+            agents.error_explanation_agent,
+            agents.goal_verifier_agent,
+        ):
+            factory.cache_clear()
+            self.addCleanup(factory.cache_clear)
+
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(model=args[0], **kwargs),
+        ):
+            self.assertEqual(
+                agents.chat_title_agent()["model_settings"]["openrouter_reasoning"],
+                {"effort": "none", "exclude": True},
+            )
+            self.assertEqual(
+                agents.error_explanation_agent()["model_settings"]["openrouter_reasoning"],
+                {"effort": "none", "exclude": True},
+            )
+            self.assertEqual(
+                agents.goal_verifier_agent()["model_settings"]["openrouter_reasoning"],
+                {"effort": "low", "exclude": False},
+            )
 
     def test_removed_features_are_gone_from_the_prompt(self) -> None:
         for removed in ("blueprint", "docx", "send_email", "web_search", "web_extract"):

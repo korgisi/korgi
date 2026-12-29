@@ -151,6 +151,16 @@ def _join_response_texts(chunks: Sequence[str]) -> str:
 
 
 def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    reasoning_parts: list[dict[str, Any]] = []
+    for content in contents:
+        if content.get("kind") != "response":
+            continue
+        for part in _parts(content):
+            if part.get("part_kind") != "thinking":
+                continue
+            thought = str(part.get("content") or "")
+            if thought.strip():
+                reasoning_parts.append({"type": "reasoning", "text": thought})
     step_texts = [
         "".join(
             str(part.get("content") or "")
@@ -161,7 +171,9 @@ def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         if content.get("kind") == "response"
     ]
     text = _join_response_texts(step_texts)
-    parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
+    parts: list[dict[str, Any]] = [*reasoning_parts]
+    if text:
+        parts.append({"type": "text", "text": text})
     data_parts: list[dict[str, Any]] = []
     data_index_by_id: dict[str, int] = {}
     for content in contents:

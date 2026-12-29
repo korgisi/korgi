@@ -98,7 +98,7 @@ def _get_retrieval_agent() -> Agent:
         _retrieval_agent = Agent(
             RETRIEVAL_MODEL,
             system_prompt=_RETRIEVAL_SYSTEM_PROMPT,
-            model_settings=openrouter_model_settings(),
+            model_settings=openrouter_model_settings(reasoning_effort="low"),
         )
     return _retrieval_agent
 

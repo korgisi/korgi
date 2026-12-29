@@ -461,6 +461,40 @@ class TestToChatMessages(unittest.TestCase):
         self.assertEqual(messages[1].parts, [{"type": "text", "text": "Partial answer"}])
         self.assertEqual(messages[1].metadata["runStatus"], "failed")
 
+    def test_thinking_parts_are_folded_into_reasoning_ui_parts(self) -> None:
+        rows = [
+            row(
+                "u-think",
+                "user",
+                0,
+                {
+                    "kind": "request",
+                    "parts": [{"part_kind": "user-prompt", "content": "Why?"}],
+                },
+            ),
+            row(
+                "a-think",
+                "assistant",
+                1,
+                {
+                    "kind": "response",
+                    "parts": [
+                        {"part_kind": "thinking", "content": "Analyzing the problem."},
+                        {"part_kind": "thinking", "content": "   "},
+                        {"part_kind": "text", "content": "Because of physics."},
+                    ],
+                },
+            ),
+        ]
+        messages = to_chat_messages(rows)
+        self.assertEqual(
+            messages[1].parts,
+            [
+                {"type": "reasoning", "text": "Analyzing the problem."},
+                {"type": "text", "text": "Because of physics."},
+            ],
+        )
+
 
 class TestRunMessageMetadata(unittest.TestCase):
     def test_no_run_has_no_metadata(self) -> None:

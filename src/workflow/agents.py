@@ -132,7 +132,7 @@ def compaction_agent() -> Agent[None, str]:
         small_model(),
         name="compaction",
         system_prompt=prompts.COMPACTION,
-        model_settings=openrouter_model_settings(),
+        model_settings=openrouter_model_settings(reasoning_effort="none"),
     )
 
 
@@ -151,7 +151,7 @@ def error_explanation_agent() -> Agent[None, str]:
         small_model(),
         name="error_explanation",
         system_prompt=prompts.ERROR_EXPLANATION,
-        model_settings=openrouter_model_settings(),
+        model_settings=openrouter_model_settings(reasoning_effort="none"),
     )
 
 
@@ -162,7 +162,7 @@ def chat_title_agent() -> Agent[None, str]:
         small_model(),
         name="chat_title",
         system_prompt=prompts.CHAT_TITLE,
-        model_settings=openrouter_model_settings(),
+        model_settings=openrouter_model_settings(reasoning_effort="none"),
     )
 
 
@@ -174,5 +174,5 @@ def goal_verifier_agent() -> Agent[None, GoalVerification]:
         name="goal_verifier",
         output_type=GoalVerification,
         system_prompt=prompts.GOAL_VERIFIER,
-        model_settings=openrouter_model_settings(),
+        model_settings=openrouter_model_settings(reasoning_effort="low"),
     )

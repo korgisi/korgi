@@ -106,6 +106,7 @@ class OpenRouterClient:
         self._http: httpx.AsyncClient | None = None
         self._models: list[ModelInfo] | None = None
         self._context_lengths: dict[str, int] = {}
+        self._reasoning_models: dict[str, bool] = {}
         self._models_fetched_at = 0.0
         self._models_lock = asyncio.Lock()
 
@@ -153,6 +154,9 @@ class OpenRouterClient:
                     for model in self._models
                     if isinstance(model.context_length, int) and model.context_length > 0
                 }
+                self._reasoning_models = {
+                    model.id: model.reasoning for model in self._models
+                }
                 self._models_fetched_at = self._clock()
             except OpenRouterError:
                 if self._models is None:
@@ -186,6 +190,17 @@ class OpenRouterClient:
         if length is None and ":" in bare:
             length = self._context_lengths.get(bare.split(":", 1)[0])
         return length
+
+    async def supports_reasoning(self, model_id: str) -> bool:
+        """Whether `model_id` advertises OpenRouter `reasoning` parameter support."""
+        bare = model_id.removeprefix("openrouter:").strip()
+        if not bare:
+            return False
+        await self.list_models()
+        supported = self._reasoning_models.get(bare)
+        if supported is None and ":" in bare:
+            supported = self._reasoning_models.get(bare.split(":", 1)[0])
+        return bool(supported)
 
 
 _openrouter: OpenRouterClient | None = None

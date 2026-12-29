@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 
+from src.core.chat_model import resolve_reasoning_model_settings
 from src.core.run_limits import default_run_limits
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
@@ -107,6 +108,9 @@ async def run_step_loop(
     on_text_start: Callable[[str], Awaitable[None]] | None = None,
     on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
     on_text_end: Callable[[str], Awaitable[None]] | None = None,
+    on_reasoning_start: Callable[[str], Awaitable[None]] | None = None,
+    on_reasoning_delta: Callable[[str, str], Awaitable[None]] | None = None,
+    on_reasoning_end: Callable[[str], Awaitable[None]] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> StepLoopResult:
     """Drive the agent one model step at a time with per-step persistence and
@@ -310,6 +314,9 @@ async def run_step_loop(
     }
     if usage_model_name:
         iter_kwargs["model"] = usage_model_name
+        reasoning_settings = await resolve_reasoning_model_settings(usage_model_name)
+        if reasoning_settings is not None:
+            iter_kwargs["model_settings"] = reasoning_settings
     if deps.deferred_tool_results is not None:
         iter_kwargs["deferred_tool_results"] = deps.deferred_tool_results
     if deps.toolsets:
@@ -401,6 +408,9 @@ async def run_step_loop(
                                 delta_checkpoint if on_text_delta is not None else None
                             ),
                             on_text_end=on_text_end,
+                            on_reasoning_start=on_reasoning_start,
+                            on_reasoning_delta=on_reasoning_delta,
+                            on_reasoning_end=on_reasoning_end,
                             collected=step_text_parts,
                         )
                         next_node = await agent_run.next(node)
