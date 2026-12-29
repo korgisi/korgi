@@ -52,6 +52,9 @@ class WorkflowDeps:
     final_text_collector: list[str]
     """Chat node appends user-facing deltas here. The runner reads this in
     `finally` to persist the assistant message even on early disconnects."""
+    final_reasoning_collector: list[str] = field(default_factory=list)
+    """Chat node appends streamed reasoning deltas here so aborted runs retain
+    the thinking block the user watched before stopping."""
     tool_calls_collector: dict[str, dict] = field(default_factory=dict)
     """Executor nodes populate this keyed by `toolCallId` as they stream tool
     events. The runner serialises it into the assistant message's `meta`

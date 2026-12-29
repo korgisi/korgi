@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ThinkingPart,
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
@@ -146,6 +147,10 @@ async def run_step_loop(
         await on_text_delta(text_id, delta)
         await deps.faults.checkpoint(MID_MODEL_STREAM, deps.run_id)
 
+    async def reasoning_delta_checkpoint(reasoning_id: str, delta: str) -> None:
+        await on_reasoning_delta(reasoning_id, delta)
+        await deps.faults.checkpoint(MID_MODEL_STREAM, deps.run_id)
+
     def remaining_timeout() -> float | None:
         if limits.timeout_seconds is None:
             return None
@@ -156,6 +161,7 @@ async def run_step_loop(
         notice: str | None,
         *,
         partial_text: str = "",
+        partial_reasoning: str = "",
     ) -> StepLoopResult:
         if stop_reason == STOP_USER_ABORT:
             return StepLoopResult(
@@ -167,6 +173,9 @@ async def run_step_loop(
             if deps.goal_verified:
                 stop_reason = STOP_END_TURN
             notice = None
+        response_parts: list[Any] = []
+        if partial_reasoning.strip():
+            response_parts.append(ThinkingPart(content=partial_reasoning))
         if notice:
             rendered = await emit_text_notice(
                 notice,
@@ -178,12 +187,11 @@ async def run_step_loop(
             text = (
                 f"{partial_text}{rendered}" if partial_text else rendered.lstrip("\n")
             )
-            completed_steps.append(ModelResponse(parts=[TextPart(content=text)]))
-            await persist_now()
+            response_parts.append(TextPart(content=text))
         elif partial_text:
-            completed_steps.append(
-                ModelResponse(parts=[TextPart(content=partial_text)])
-            )
+            response_parts.append(TextPart(content=partial_text))
+        if response_parts:
+            completed_steps.append(ModelResponse(parts=response_parts))
             await persist_now()
         deps.new_messages[:] = [prompt_request, *completed_steps]
         return StepLoopResult(
@@ -394,6 +402,7 @@ async def run_step_loop(
                     node = ModelRequestNode(request=steered[-1])
 
                 step_text_parts: list[str] = []
+                step_reasoning_parts: list[str] = []
                 usage_before = (
                     agent_run.usage().input_tokens,
                     agent_run.usage().output_tokens,
@@ -412,9 +421,14 @@ async def run_step_loop(
                             ),
                             on_text_end=on_text_end,
                             on_reasoning_start=on_reasoning_start,
-                            on_reasoning_delta=on_reasoning_delta,
+                            on_reasoning_delta=(
+                                reasoning_delta_checkpoint
+                                if on_reasoning_delta is not None
+                                else None
+                            ),
                             on_reasoning_end=on_reasoning_end,
                             collected=step_text_parts,
+                            collected_reasoning=step_reasoning_parts,
                         )
                         next_node = await agent_run.next(node)
                 except TimeoutError:
@@ -422,6 +436,7 @@ async def run_step_loop(
                         STOP_TIMEOUT,
                         TIMEOUT_NOTICE,
                         partial_text="".join(step_text_parts),
+                        partial_reasoning="".join(step_reasoning_parts),
                     )
                 except UsageLimitExceeded as exc:
                     delta_record = build_usage_delta_record(
@@ -437,6 +452,7 @@ async def run_step_loop(
                         limit_stop.stop_reason,
                         limit_stop.notice,
                         partial_text="".join(step_text_parts),
+                        partial_reasoning="".join(step_reasoning_parts),
                     )
 
                 response: ModelResponse | None = (

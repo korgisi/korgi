@@ -98,11 +98,13 @@ async def stream_model_text(
     on_reasoning_delta: Callable[[str, str], Awaitable[None]] | None = None,
     on_reasoning_end: Callable[[str], Awaitable[None]] | None = None,
     collected: list[str] | None = None,
+    collected_reasoning: list[str] | None = None,
     debounce_by: float = DEFAULT_STREAM_DEBOUNCE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[str]:
     """Stream text and reasoning deltas from a `ModelRequestNode`, emitting start/delta/end."""
     parts = collected if collected is not None else []
+    reasoning_parts = collected_reasoning if collected_reasoning is not None else []
     if on_text_delta is None and on_reasoning_delta is None:
         return parts
 
@@ -112,12 +114,18 @@ async def stream_model_text(
         if not state.pending:
             return
         chunk = "".join(state.pending)
-        state.pending.clear()
         if not chunk:
+            state.pending.clear()
             return
+        if state.kind == "reasoning" and not state.started and not chunk.strip():
+            # Hold leading whitespace until non-whitespace arrives so a
+            # whitespace-only ThinkingPart never emits an empty reasoning block.
+            return
+        state.pending.clear()
         if state.kind == "text":
             if on_text_delta is None:
                 return
+            parts.append(chunk)
             if not state.started:
                 if on_text_start is not None:
                     await on_text_start(state.part_id)
@@ -126,6 +134,7 @@ async def stream_model_text(
         else:
             if on_reasoning_delta is None:
                 return
+            reasoning_parts.append(chunk)
             if not state.started:
                 if on_reasoning_start is not None:
                     await on_reasoning_start(state.part_id)
@@ -136,6 +145,7 @@ async def stream_model_text(
     async def end_part(state: _StreamingPartState) -> None:
         if state.ended:
             return
+        state.pending.clear()
         state.ended = True
         if not state.started:
             return
@@ -150,8 +160,6 @@ async def stream_model_text(
             raise asyncio.CancelledError
         if not delta:
             return
-        if state.kind == "text":
-            parts.append(delta)
         state.pending.append(delta)
         if (
             not state.started
@@ -217,7 +225,11 @@ async def stream_model_text(
                     await flush_part(state)
                     await end_part(state)
         finally:
+            task = asyncio.current_task()
+            externally_cancelled = task is not None and task.cancelling() > 0
             for state in active.values():
                 if not state.ended:
+                    if not externally_cancelled and state.pending:
+                        await flush_part(state)
                     await end_part(state)
     return parts

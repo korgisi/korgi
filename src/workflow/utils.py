@@ -38,6 +38,7 @@ async def emit_reasoning_delta(
     reasoning_id: str,
     delta: str,
 ) -> None:
+    deps.final_reasoning_collector.append(delta)
     await deps.event_queue.put(
         json.dumps(
             {

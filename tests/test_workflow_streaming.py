@@ -221,6 +221,105 @@ class TestStreamModelText(unittest.IsolatedAsyncioTestCase):
             events_seen, ["reasoning-start", "reasoning-delta", "reasoning-end"]
         )
 
+    async def test_skips_whitespace_only_thinking_but_preserves_leading_whitespace(
+        self,
+    ) -> None:
+        emitted: list[tuple[str, str | None]] = []
+        whitespace_only = [
+            PartStartEvent(index=0, part=ThinkingPart(content="  \n")),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta="\t ")),
+            PartEndEvent(index=0, part=ThinkingPart(content="  \n\t ")),
+            PartStartEvent(index=1, part=TextPart(content="Answer")),
+            PartEndEvent(index=1, part=TextPart(content="Answer")),
+        ]
+
+        async def on_r_start(_pid: str) -> None:
+            emitted.append(("r-start", None))
+
+        async def on_r_delta(_pid: str, delta: str) -> None:
+            emitted.append(("r-delta", delta))
+
+        async def on_r_end(_pid: str) -> None:
+            emitted.append(("r-end", None))
+
+        async def on_t_delta(_pid: str, delta: str) -> None:
+            emitted.append(("t-delta", delta))
+
+        collected_reasoning: list[str] = []
+        await stream_model_text(
+            self._fake_node(whitespace_only),
+            run_ctx=None,
+            abort_event=asyncio.Event(),
+            on_text_delta=on_t_delta,
+            on_reasoning_start=on_r_start,
+            on_reasoning_delta=on_r_delta,
+            on_reasoning_end=on_r_end,
+            collected_reasoning=collected_reasoning,
+            debounce_by=0,
+        )
+        self.assertEqual(emitted, [("t-delta", "Answer")])
+        self.assertEqual(collected_reasoning, [])
+
+        # Leading whitespace followed by real thinking text flushes intact.
+        emitted.clear()
+        leading_ws = [
+            PartStartEvent(index=0, part=ThinkingPart(content="\n  ")),
+            PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta="Step 1")),
+            PartEndEvent(index=0, part=ThinkingPart(content="\n  Step 1")),
+        ]
+        await stream_model_text(
+            self._fake_node(leading_ws),
+            run_ctx=None,
+            abort_event=asyncio.Event(),
+            on_reasoning_start=on_r_start,
+            on_reasoning_delta=on_r_delta,
+            on_reasoning_end=on_r_end,
+            collected_reasoning=collected_reasoning,
+            debounce_by=0.015,
+        )
+        self.assertEqual(
+            emitted,
+            [("r-start", None), ("r-delta", "\n  Step 1"), ("r-end", None)],
+        )
+        self.assertEqual(collected_reasoning, ["\n  Step 1"])
+
+    async def test_flushes_debounced_buffer_before_closing_on_abort(
+        self,
+    ) -> None:
+        abort_event = asyncio.Event()
+        collected_text: list[str] = []
+        flushed_text: list[str] = []
+        now = [10.0]
+
+        async def fake_events():
+            yield PartStartEvent(index=0, part=TextPart(content="A"))
+            yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta="B"))
+            abort_event.set()
+            yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta="C"))
+
+        stream_cm = MagicMock()
+        stream_cm.__aenter__ = AsyncMock(return_value=fake_events())
+        stream_cm.__aexit__ = AsyncMock(return_value=None)
+        node = MagicMock()
+        node.stream = MagicMock(return_value=stream_cm)
+
+        async def on_text_delta(_pid: str, delta: str) -> None:
+            flushed_text.append(delta)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await stream_model_text(
+                node,
+                run_ctx=None,
+                abort_event=abort_event,
+                on_text_delta=on_text_delta,
+                collected=collected_text,
+                debounce_by=0.05,
+                clock=lambda: now[0],
+            )
+
+        self.assertEqual(flushed_text, ["A", "B"])
+        self.assertEqual(collected_text, ["A", "B"])
+
 
 class TestTextHelpers(unittest.IsolatedAsyncioTestCase):
     def test_collect_response_text_joins_steps_with_paragraph_breaks(self) -> None:
