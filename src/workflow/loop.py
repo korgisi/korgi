@@ -3,7 +3,8 @@ persistence, explicit post-step decisions, and limit enforcement.
 
 Step-decision policy lives in `src.workflow.step_decision`, crash-safe resume
 and tool-recovery helpers live in `src.workflow.resume`, usage helpers live in
-`src.workflow.payloads`, and stream/text helpers live in `src.workflow.events`.
+`src.workflow.payloads`, custom UI event helpers live in `src.workflow.events`,
+and model text/reasoning stream helpers live in `src.workflow.streaming`.
 """
 
 from __future__ import annotations
@@ -27,10 +28,12 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ThinkingPart,
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
 
+from src.core.chat_model import resolve_reasoning_model_settings
 from src.core.run_limits import default_run_limits
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
@@ -57,10 +60,7 @@ from src.workflow.compaction import (
     response_context_tokens,
 )
 from src.workflow.events import (
-    collect_response_text,
     emit_compaction,
-    emit_text_notice,
-    stream_model_text,
     stream_tool_events,
 )
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
@@ -88,6 +88,11 @@ from src.workflow.step_decision import (
     classify_usage_limit_error,
     decide_next_step,
 )
+from src.workflow.streaming import (
+    collect_response_text,
+    emit_text_notice,
+    stream_model_text,
+)
 from src.workflow.tool_guards import repeats_identical_tool_call
 
 logger = logging.getLogger(__name__)
@@ -108,6 +113,9 @@ async def run_step_loop(
     on_text_start: Callable[[str], Awaitable[None]] | None = None,
     on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
     on_text_end: Callable[[str], Awaitable[None]] | None = None,
+    on_reasoning_start: Callable[[str], Awaitable[None]] | None = None,
+    on_reasoning_delta: Callable[[str, str], Awaitable[None]] | None = None,
+    on_reasoning_end: Callable[[str], Awaitable[None]] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> StepLoopResult:
     """Drive the agent one model step at a time with per-step persistence and
@@ -140,6 +148,10 @@ async def run_step_loop(
         await on_text_delta(text_id, delta)
         await deps.faults.checkpoint(MID_MODEL_STREAM, deps.run_id)
 
+    async def reasoning_delta_checkpoint(reasoning_id: str, delta: str) -> None:
+        await on_reasoning_delta(reasoning_id, delta)
+        await deps.faults.checkpoint(MID_MODEL_STREAM, deps.run_id)
+
     def remaining_timeout() -> float | None:
         if limits.timeout_seconds is None:
             return None
@@ -150,6 +162,7 @@ async def run_step_loop(
         notice: str | None,
         *,
         partial_text: str = "",
+        partial_reasoning: str = "",
     ) -> StepLoopResult:
         if stop_reason == STOP_USER_ABORT:
             return StepLoopResult(
@@ -161,6 +174,9 @@ async def run_step_loop(
             if deps.goal_verified:
                 stop_reason = STOP_END_TURN
             notice = None
+        response_parts: list[Any] = []
+        if partial_reasoning.strip():
+            response_parts.append(ThinkingPart(content=partial_reasoning))
         if notice:
             rendered = await emit_text_notice(
                 notice,
@@ -172,12 +188,11 @@ async def run_step_loop(
             text = (
                 f"{partial_text}{rendered}" if partial_text else rendered.lstrip("\n")
             )
-            completed_steps.append(ModelResponse(parts=[TextPart(content=text)]))
-            await persist_now()
+            response_parts.append(TextPart(content=text))
         elif partial_text:
-            completed_steps.append(
-                ModelResponse(parts=[TextPart(content=partial_text)])
-            )
+            response_parts.append(TextPart(content=partial_text))
+        if response_parts:
+            completed_steps.append(ModelResponse(parts=response_parts))
             await persist_now()
         deps.new_messages[:] = [prompt_request, *completed_steps]
         return StepLoopResult(
@@ -316,6 +331,15 @@ async def run_step_loop(
     }
     if usage_model_name:
         iter_kwargs["model"] = usage_model_name
+        try:
+            async with asyncio.timeout(remaining_timeout()):
+                reasoning_settings = await resolve_reasoning_model_settings(
+                    usage_model_name
+                )
+        except TimeoutError:
+            reasoning_settings = None
+        if reasoning_settings is not None:
+            iter_kwargs["model_settings"] = reasoning_settings
     if deps.deferred_tool_results is not None:
         iter_kwargs["deferred_tool_results"] = deps.deferred_tool_results
     if deps.toolsets:
@@ -391,6 +415,7 @@ async def run_step_loop(
                     node = ModelRequestNode(request=steered[-1])
 
                 step_text_parts: list[str] = []
+                step_reasoning_parts: list[str] = []
                 usage_before = (
                     agent_run.usage().input_tokens,
                     agent_run.usage().output_tokens,
@@ -408,7 +433,15 @@ async def run_step_loop(
                                 delta_checkpoint if on_text_delta is not None else None
                             ),
                             on_text_end=on_text_end,
+                            on_reasoning_start=on_reasoning_start,
+                            on_reasoning_delta=(
+                                reasoning_delta_checkpoint
+                                if on_reasoning_delta is not None
+                                else None
+                            ),
+                            on_reasoning_end=on_reasoning_end,
                             collected=step_text_parts,
+                            collected_reasoning=step_reasoning_parts,
                         )
                         next_node = await agent_run.next(node)
                 except TimeoutError:
@@ -416,6 +449,7 @@ async def run_step_loop(
                         STOP_TIMEOUT,
                         TIMEOUT_NOTICE,
                         partial_text="".join(step_text_parts),
+                        partial_reasoning="".join(step_reasoning_parts),
                     )
                 except UsageLimitExceeded as exc:
                     delta_record = build_usage_delta_record(
@@ -431,6 +465,7 @@ async def run_step_loop(
                         limit_stop.stop_reason,
                         limit_stop.notice,
                         partial_text="".join(step_text_parts),
+                        partial_reasoning="".join(step_reasoning_parts),
                     )
 
                 response: ModelResponse | None = (

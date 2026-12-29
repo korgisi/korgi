@@ -1,0 +1,30 @@
+id: streaming.reasoning-limit-stop
+version: 1
+description: Hitting max_steps after a reasoning+tool step closes the reasoning stream before emitting the limit notice and retains the reasoning block.
+tags: [streaming]
+prompt: Keep computing values forever.
+limits:
+  max_steps: 1
+turns:
+  - thinking: "Step 1 thought before hitting max_steps."
+    tool_calls:
+      - name: calculate
+        args: {expression: "2 + 2"}
+  - text: "Never reached."
+expect:
+  status: completed
+  stop_reason: max_steps
+  model_calls: 1
+  tools_executed: [calculate]
+  final_reasoning_contains: "Step 1 thought before hitting max_steps."
+  persisted_reasoning:
+    - "Step 1 thought before hitting max_steps."
+  stream_types:
+    - reasoning-start
+    - reasoning-delta
+    - reasoning-end
+    - tool-input-available
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end

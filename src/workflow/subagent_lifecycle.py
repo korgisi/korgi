@@ -19,7 +19,6 @@ from src.domain.chat_run.models import (
 )
 from src.domain.chat_run.repository import ChatRunRepository
 from src.workflow.events import (
-    collect_response_text,
     emit_bot_call,
     emit_subagent_status,
 )
@@ -32,6 +31,7 @@ from src.workflow.step_decision import (
     TOOL_FAILURES_NOTICE,
     PendingToolRequest,
 )
+from src.workflow.streaming import collect_response_text
 from src.workflow.subagent_profiles import ChildRunReport
 
 logger = logging.getLogger(__name__)

@@ -415,9 +415,11 @@ async def workflow_sse_source(
         on_run_started()
 
     final_text: list[str] = []
+    final_reasoning: list[str] = []
     new_messages: list = []
     queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=EVENT_QUEUE_MAXSIZE)
     step_text_offset = 0
+    step_reasoning_offset = 0
     finish_reason = "error"
     stop_reason: str | None = None
     # Distinct from `finish_reason == "error"` because that also flips on
@@ -465,10 +467,11 @@ async def workflow_sse_source(
     async def persist_steps(messages: list) -> None:
         """Store the steps completed so far; best effort, the final record
         carries them again."""
-        nonlocal step_text_offset
+        nonlocal step_text_offset, step_reasoning_offset
         steps = list(messages[1:])
         completed_steps[:] = steps
         step_text_offset = len("".join(final_text))
+        step_reasoning_offset = len("".join(final_reasoning))
         checkpoint_steps = list(steps)
         if data_parts and checkpoint_steps:
             checkpoint_steps[-1] = with_ui_data_parts(
@@ -597,6 +600,7 @@ async def workflow_sse_source(
             prompt=prompt,
             context_instructions=context_instructions,
             final_text_collector=final_text,
+            final_reasoning_collector=final_reasoning,
             tool_calls_collector=tool_calls,
             usage_collector=usage,
             message_history=message_history,
@@ -658,6 +662,8 @@ async def workflow_sse_source(
                 trigger=trigger,
                 completed_steps=completed_steps,
                 step_text_offset=step_text_offset,
+                final_reasoning="".join(final_reasoning),
+                step_reasoning_offset=step_reasoning_offset,
                 compacted_count=compacted_step_count,
                 step_identities=step_identities,
                 pending_requests=pending_request_records,

@@ -77,6 +77,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     RetryPromptPart,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -237,6 +238,8 @@ class ScenarioRun:
     retry_tools: list[str] = field(default_factory=list)
     message_kinds: list[str] = field(default_factory=list)
     final_text: str = ""
+    final_reasoning: str = ""
+    persisted_reasoning: list[str] = field(default_factory=list)
     error: str | None = None
     stream_types: list[str] = field(default_factory=list)
     persisted_kinds: list[str] = field(default_factory=list)
@@ -433,6 +436,7 @@ def _build_turns(raw_turns: list[dict[str, Any]]) -> list[ScriptedTurn]:
         turns.append(
             ScriptedTurn(
                 text=str(raw.get("text", "")),
+                thinking=str(raw.get("thinking", "")),
                 tool_calls=calls,
                 input_tokens=int(raw.get("input_tokens", 10)),
                 output_tokens=int(raw.get("output_tokens", 5)),
@@ -450,6 +454,8 @@ def _build_history(raw_history: list[dict[str, Any]]) -> list[ModelMessage]:
         role = str(raw.get("role", "user"))
         if role == "assistant":
             parts: list[Any] = []
+            if raw.get("thinking"):
+                parts.append(ThinkingPart(content=str(raw["thinking"])))
             if raw.get("text"):
                 parts.append(TextPart(content=str(raw["text"])))
             for call_idx, call in enumerate(raw.get("tool_calls", []), start=1):
@@ -1041,6 +1047,7 @@ def _deps(
     *,
     queue: asyncio.Queue[str | None],
     final_text: list[str],
+    final_reasoning: list[str],
     usage: list[dict],
     tool_calls: dict[str, dict],
     persist_steps: Callable[[list], Any],
@@ -1073,6 +1080,7 @@ def _deps(
         prompt=effective_prompt,
         context_instructions=context_instructions,
         final_text_collector=final_text,
+        final_reasoning_collector=final_reasoning,
         tool_calls_collector=tool_calls,
         usage_collector=usage,
         message_history=history,
@@ -1127,6 +1135,16 @@ async def _run_pass(
     async def on_text_end(_tid: str) -> None:
         await deps.event_queue.put(_event("text-end"))
 
+    async def on_reasoning_start(_rid: str) -> None:
+        await deps.event_queue.put(_event("reasoning-start"))
+
+    async def on_reasoning_delta(_rid: str, delta: str) -> None:
+        deps.final_reasoning_collector.append(delta)
+        await deps.event_queue.put(_event("reasoning-delta"))
+
+    async def on_reasoning_end(_rid: str) -> None:
+        await deps.event_queue.put(_event("reasoning-end"))
+
     try:
         with agent.override(model=model):
             result = await run_step_loop(
@@ -1138,6 +1156,9 @@ async def _run_pass(
                 on_text_start=on_text_start,
                 on_text_delta=on_text_delta,
                 on_text_end=on_text_end,
+                on_reasoning_start=on_reasoning_start,
+                on_reasoning_delta=on_reasoning_delta,
+                on_reasoning_end=on_reasoning_end,
             )
     except asyncio.CancelledError:
         # The harness's own abort cancels the step without `task.cancel()`, so
@@ -1187,6 +1208,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     bot_consult_instructions: list[str] = []
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     final_text: list[str] = []
+    final_reasoning: list[str] = []
     usage: list[dict] = []
     tool_calls: dict[str, dict] = {}
     mcp_toolsets, mcp_registry, mcp_tool_metadata = _build_mcp_context(
@@ -1700,6 +1722,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     run,
                     queue=queue,
                     final_text=final_text,
+                    final_reasoning=final_reasoning,
                     usage=usage,
                     tool_calls=tool_calls_from_messages(stored),
                     persist_steps=persist_steps,
@@ -1733,6 +1756,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 run,
                 queue=queue,
                 final_text=final_text,
+                final_reasoning=final_reasoning,
                 usage=usage,
                 tool_calls=tool_calls,
                 persist_steps=persist_steps,
@@ -1819,6 +1843,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                         run,
                         queue=queue,
                         final_text=final_text,
+                        final_reasoning=final_reasoning,
                         usage=usage,
                         tool_calls=tool_calls_from_messages(stored),
                         persist_steps=persist_steps,
@@ -1881,6 +1906,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     run,
                     queue=queue,
                     final_text=final_text,
+                    final_reasoning=final_reasoning,
                     usage=usage,
                     tool_calls=tool_calls_from_messages(stored),
                     persist_steps=persist_steps,
@@ -1991,7 +2017,15 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
+    run.final_reasoning = "".join(final_reasoning)
     if result is not None:
+        run.persisted_reasoning = [
+            part.content
+            for msg in result.messages
+            if isinstance(msg, ModelResponse)
+            for part in msg.parts
+            if isinstance(part, ThinkingPart) and part.content.strip()
+        ]
         run.status = result.status
         run.stop_reason = result.stop_reason
         run.message_kinds = [message.kind for message in result.messages]
@@ -2032,6 +2066,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         compare("tools_executed_counts", actual_counts)
     compare("retry_tools", run.retry_tools)
     compare("message_kinds", run.message_kinds)
+    compare("persisted_reasoning", run.persisted_reasoning)
     compare("stream_types", run.stream_types)
     compare("persisted_kinds", run.persisted_kinds)
     compare("resumed", run.resumed)
@@ -2235,6 +2270,14 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
             f"final_text: expected to contain {expect['final_text_contains']!r}, "
             f"got {run.final_text!r}"
         )
+    if (
+        "final_reasoning_contains" in expect
+        and expect["final_reasoning_contains"] not in run.final_reasoning
+    ):
+        failures.append(
+            f"final_reasoning: expected to contain "
+            f"{expect['final_reasoning_contains']!r}, got {run.final_reasoning!r}"
+        )
     return failures
 
 
@@ -2256,6 +2299,8 @@ def trace_for(
             "retry_tools": run.retry_tools,
             "message_kinds": run.message_kinds,
             "final_text": run.final_text,
+            "final_reasoning": run.final_reasoning,
+            "persisted_reasoning": run.persisted_reasoning,
             "error": run.error,
             "stream_types": run.stream_types,
             "persisted_kinds": run.persisted_kinds,

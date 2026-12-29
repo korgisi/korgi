@@ -59,10 +59,10 @@ from src.workflow.agents import (
     hide_incognito_tools,
 )
 from src.workflow.context import build_chat_instructions
-from src.workflow.events import collect_response_text
 from src.workflow.loop import run_step_loop
 from src.workflow.state import WorkflowDeps
 from src.workflow.step_decision import StepLoopResult
+from src.workflow.streaming import collect_response_text
 from src.workflow.subagent_lifecycle import (
     PERSIST_FINALIZE_ERROR,
     ChildRunLifecycle,

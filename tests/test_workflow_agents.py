@@ -116,6 +116,36 @@ class TestWorkflowAgents(unittest.TestCase):
             compaction_kwargs["model_settings"]["extra_headers"]["X-OpenRouter-Title"],
             "Korgi",
         )
+        # `openrouter_reasoning` is resolved dynamically per `.run()` call so
+        # non-reasoning `SMALL_MODEL`s are not sent unsupported parameters and
+        # `OpenRouterModel.prepare_request` cannot mutate cached `model_settings`.
+        self.assertNotIn("openrouter_reasoning", compaction_kwargs["model_settings"])
+
+    def test_helper_agents_do_not_bake_mutable_reasoning_into_singleton_settings(
+        self,
+    ) -> None:
+        for factory in (
+            agents.compaction_agent,
+            agents.chat_title_agent,
+            agents.error_explanation_agent,
+            agents.goal_verifier_agent,
+        ):
+            factory.cache_clear()
+            self.addCleanup(factory.cache_clear)
+
+        with patch(
+            "src.workflow.agents.Agent",
+            side_effect=lambda *args, **kwargs: _MockAgent(model=args[0], **kwargs),
+        ):
+            for factory in (
+                agents.chat_title_agent,
+                agents.error_explanation_agent,
+                agents.goal_verifier_agent,
+            ):
+                self.assertNotIn(
+                    "openrouter_reasoning",
+                    factory()["model_settings"],
+                )
 
     def test_removed_features_are_gone_from_the_prompt(self) -> None:
         for removed in ("blueprint", "docx", "send_email", "web_search", "web_extract"):

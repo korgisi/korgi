@@ -12,7 +12,12 @@ from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_va
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.core.app_version import parse_app_version
-from src.core.chat_model import DEFAULT_CHAT_MODEL_ID, DEFAULT_SMALL_MODEL_ID
+from src.core.chat_model import (
+    DEFAULT_CHAT_MODEL_ID,
+    DEFAULT_REASONING_EFFORT,
+    DEFAULT_SMALL_MODEL_ID,
+    ReasoningEffort,
+)
 from src.core.config import PACKAGE_DIR, build_database_url
 from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
@@ -70,6 +75,7 @@ class Settings(BaseSettings):
     s3_force_path_style: bool = False
     openrouter_api_key: SecretStr
     openrouter_attribution_enabled: bool = True
+    openrouter_reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
     secret_key: SecretStr
     default_model: str = Field(default=DEFAULT_CHAT_MODEL_ID, min_length=1)
     small_model: str = Field(default=DEFAULT_SMALL_MODEL_ID, min_length=1)
@@ -167,6 +173,14 @@ class Settings(BaseSettings):
     def _blank_openrouter_attribution_is_true(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return True
+        return value
+
+    @field_validator("openrouter_reasoning_effort", mode="before")
+    @classmethod
+    def _normalize_reasoning_effort(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned if cleaned else DEFAULT_REASONING_EFFORT
         return value
 
     @field_validator("secret_key", mode="before")

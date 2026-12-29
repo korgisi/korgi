@@ -51,9 +51,9 @@ class ChatList(ApiModel):
 
 class ChatMessage(ApiModel):
     """One UI message: a user turn, or a whole agent turn folded from its
-    stored rows. `parts` are AI SDK UI message parts (`text`, `file`,
-    `data-*`); an assistant message's `metadata` carries its run's usage and
-    cost and its tool calls with their results."""
+    stored rows. `parts` are AI SDK UI message parts (`reasoning`, `text`,
+    `file`, `data-*`); an assistant message's `metadata` carries its run's
+    usage and cost and its tool calls with their results."""
 
     id: str
     role: Literal["system", "user", "assistant", "data"]
