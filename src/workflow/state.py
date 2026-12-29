@@ -137,6 +137,8 @@ class WorkflowDeps:
     """Optional per-tool metadata/annotations (e.g. MCP `readOnlyHint`)."""
     toolsets: list[Any] = field(default_factory=list)
     """Per-run pydantic-ai toolsets (e.g. enabled user-configured MCP servers)."""
+    mcp_registry: Any | None = None
+    """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
     faults: FaultInjector = NO_FAULTS
     """Called at named loop boundaries; production leaves the no-op default."""
     goal_id: str | None = None

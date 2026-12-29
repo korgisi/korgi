@@ -51,6 +51,8 @@ class RunDeps:
     toolsets: list[Any] = field(default_factory=list)
     """Parent run's already-entered pydantic-ai toolsets (e.g. MCP servers) that
     child runs may borrow in read-only or full mode depending on agent type."""
+    mcp_registry: Any | None = None
+    """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
     child_limits: RunLimits | None = None
     """Optional override for child sub-agent run limits; None uses defaults."""
     persist_child_runs: bool = False

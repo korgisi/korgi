@@ -1,0 +1,55 @@
+id: mcp.lazy-search-and-call
+version: 1
+description: When active MCP tools exceed the eager threshold, the run injects a compact server directory and discovers then executes tools via mcp_search_tools and mcp_call_tool.
+tags: [mcp, critical]
+prompt: Create a Linear issue titled Ship lazy MCP search.
+mcp_eager_threshold: 2
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a new issue in Linear
+        read_only: false
+        input_schema:
+          type: object
+          properties:
+            title:
+              type: string
+          required: [title]
+        result:
+          id: ISS-42
+          title: Ship lazy MCP search
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+  - id: srv-grafana
+    slug: grafana
+    name: Grafana
+    tools:
+      - name: query_prometheus
+        description: Run a PromQL query
+        read_only: true
+turns:
+  - tool_calls:
+      - name: mcp_search_tools
+        args:
+          query: create issue
+          server: linear
+  - tool_calls:
+      - name: mcp_call_tool
+        args:
+          server: linear
+          tool: create_issue
+          arguments:
+            title: Ship lazy MCP search
+  - text: "Created Linear issue ISS-42: Ship lazy MCP search."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [mcp_search_tools, mcp_call_tool]
+  tools_executed: [mcp_search_tools, mcp_call_tool, mcp__linear__create_issue]
+  tool_returns_contain: ["create_issue", "ISS-42"]
+  final_text_contains: "ISS-42"

@@ -1,0 +1,72 @@
+id: mcp.lazy-bot-consult-and-empty-ro
+version: 1
+description: In lazy MCP mode, bot_consult inherits the lazy registry while a research subagent over write-only MCP servers gets an empty read-only view that hides proxy tools.
+tags: [mcp, bots, subagents]
+prompt: Consult Ops bot and run a research check when only write MCP tools exist.
+mcp_eager_threshold: 1
+bots:
+  - id: bot-ops
+    name: Ops
+    description: Operations specialist
+    persona: Handle ops requests cleanly.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        input_schema:
+          type: object
+          properties:
+            title:
+              type: string
+          required: [title]
+        result: "Created OPS-1"
+      - name: update_issue
+        description: Update a Linear issue
+        read_only: false
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Ops
+          prompt: Create an ops ticket.
+      - name: task
+        args:
+          description: Read-only check
+          prompt: Try to search MCP tools in read-only mode.
+          agent_type: research
+  - text: "Ops created OPS-1 and research confirmed no read-only MCP tools."
+bot_turns:
+  - - tool_calls:
+        - name: mcp_search_tools
+          args:
+            query: create issue
+            server: linear
+    - tool_calls:
+        - name: mcp_call_tool
+          args:
+            server: linear
+            tool: create_issue
+            arguments:
+              title: Ops alert
+    - text: "Created OPS-1."
+child_turns:
+  - - tool_calls:
+        - name: mcp_search_tools
+          args:
+            query: issue
+    - text: "No read-only MCP tools available."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [ask_bot, task]
+  tools_executed: [ask_bot, task, mcp__linear__create_issue]
+  child_runs_count: 2
+  child_statuses: [completed, completed]
+  child_stop_reasons: [end_turn, end_turn]
+  child_retry_tools: [mcp_search_tools]
+  final_text_contains: "OPS-1"

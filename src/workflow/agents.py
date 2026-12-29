@@ -32,6 +32,7 @@ from src.core.chat_model import (
 from src.core.config import SKILLS_DIR
 from src.core.openui import supports_openui
 from src.deps import RunDeps
+from src.mcp.discovery import MCP_CALL_TOOL_NAME, MCP_SEARCH_TOOL_NAME
 from src.workflow import prompts
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.tool_errors import ToolErrorRepair
@@ -68,9 +69,19 @@ BOT_ONLY_TOOLS = frozenset({"routine"})
 # Tools exposed only when the connected client supports `openui-lang` v1.
 OPENUI_ONLY_TOOLS = frozenset({"ui_prompt"})
 
+# Tools exposed only when the run is in lazy MCP discovery mode (>25 tools).
+LAZY_MCP_ONLY_TOOLS = frozenset({MCP_SEARCH_TOOL_NAME, MCP_CALL_TOOL_NAME})
+
 
 async def _context_instructions(ctx: RunContext[RunDeps]) -> str:
     return ctx.deps.context_instructions or ""
+
+
+async def _mcp_directory_instructions(ctx: RunContext[RunDeps]) -> str:
+    registry = ctx.deps.mcp_registry
+    if registry is None:
+        return ""
+    return registry.directory_prompt()
 
 
 async def hide_incognito_tools(
@@ -86,6 +97,8 @@ async def hide_incognito_tools(
         hidden.update(BOT_ONLY_TOOLS)
     if not supports_openui(ctx.deps.client_capabilities):
         hidden.update(OPENUI_ONLY_TOOLS)
+    if ctx.deps.mcp_registry is None:
+        hidden.update(LAZY_MCP_ONLY_TOOLS)
     if hidden:
         return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
     return tool_defs
@@ -121,6 +134,7 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
     )
     agent.instructions(_current_datetime_with_timezone_prompt)
     agent.instructions(_context_instructions)
+    agent.instructions(_mcp_directory_instructions)
 
     return agent
 
