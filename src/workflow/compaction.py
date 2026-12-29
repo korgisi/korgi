@@ -15,12 +15,13 @@ from pydantic_ai.messages import (
     ModelResponse,
     RetryPromptPart,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 
-from src.core.chat_model import small_model
+from src.core.chat_model import resolve_reasoning_model_settings, small_model
 from src.core.openrouter import OpenRouterError, get_openrouter
 from src.core.run_limits import (
     DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
@@ -55,9 +56,7 @@ COMPACTION_TRANSCRIPT_MAX_CHARS = 120_000
 COMPACTION_TOOL_RESULT_MAX_CHARS = 4_000
 
 COMPACTION_SUMMARY_PREFIX = "Summary of the conversation so far:\n\n"
-COMPACTION_CONTINUATION_SUFFIX = (
-    "\n\nContinue helping the user from this summary."
-)
+COMPACTION_CONTINUATION_SUFFIX = "\n\nContinue helping the user from this summary."
 
 
 @dataclass(frozen=True)
@@ -94,6 +93,8 @@ def _part_text(part: Any) -> str:
             return "\n".join(item for item in content if isinstance(item, str))
         return ""
     if isinstance(part, TextPart):
+        return part.content or ""
+    if isinstance(part, ThinkingPart):
         return part.content or ""
     if isinstance(part, ToolCallPart):
         args = part.args
@@ -286,9 +287,7 @@ def prune_tool_outputs(
     marker_tokens = estimate_text_tokens(PRUNED_TOOL_OUTPUT_MARKER)
     last_request_index = (
         len(messages) - 1
-        if protect_last_request
-        and messages
-        and isinstance(messages[-1], ModelRequest)
+        if protect_last_request and messages and isinstance(messages[-1], ModelRequest)
         else -1
     )
 
@@ -480,13 +479,20 @@ async def compact_messages(
     if not transcript:
         return None
     prompt = f"Conversation to summarize:\n\n{transcript}"
-    result = await compaction_agent().run(prompt)
+    model_name = small_model()
+    reasoning_settings = await resolve_reasoning_model_settings(
+        model_name, effort="none"
+    )
+    run_kwargs = (
+        {"model_settings": reasoning_settings} if reasoning_settings is not None else {}
+    )
+    result = await compaction_agent().run(prompt, **run_kwargs)
     summary = (result.output or "").strip()
     if not summary:
         return None
     usage = build_agent_call_usage(
         agent_name="compaction",
-        model_name=small_model(),
+        model_name=model_name,
         result=result,
     )
     return CompactionResult(

@@ -11,19 +11,27 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic_ai.models.openrouter import OpenRouterModelSettings
+from pydantic_ai.models.openrouter import OpenRouterModelSettings, OpenRouterReasoning
 
-from src.core.openrouter import openrouter_attribution_headers
+from src.core.openrouter import (
+    OpenRouterError,
+    get_openrouter,
+    openrouter_attribution_headers,
+)
+
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 
 OpenRouterProviderSort = Literal["latency", "throughput", "price"]
 
 DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_OPENROUTER_PROVIDER_SORT: OpenRouterProviderSort = "latency"
+DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium"
 
 _default_model_id = DEFAULT_CHAT_MODEL_ID
 _small_model_id = DEFAULT_SMALL_MODEL_ID
 _openrouter_provider_sort: OpenRouterProviderSort = DEFAULT_OPENROUTER_PROVIDER_SORT
+_reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
 
 
 def configure_models(*, default_model: str, small_model: str) -> None:
@@ -39,6 +47,15 @@ def configure_openrouter_provider_sort(sort: OpenRouterProviderSort) -> None:
 
 def openrouter_provider_sort() -> OpenRouterProviderSort:
     return _openrouter_provider_sort
+
+
+def configure_reasoning_effort(effort: ReasoningEffort) -> None:
+    global _reasoning_effort
+    _reasoning_effort = effort
+
+
+def default_reasoning_effort() -> ReasoningEffort:
+    return _reasoning_effort
 
 
 def to_openrouter_model(model_id: str) -> str:
@@ -58,16 +75,24 @@ def chat_model_id(model_id: str | None) -> str:
     return (model_id or "").strip() or _default_model_id
 
 
+def openrouter_reasoning_config(effort: ReasoningEffort) -> OpenRouterReasoning:
+    """Build an OpenRouter `reasoning` payload for the requested effort level."""
+    if effort == "none":
+        return OpenRouterReasoning(effort="none", exclude=True)
+    return OpenRouterReasoning(effort=effort, exclude=False)
+
+
 def openrouter_model_settings(
     *,
     session_id: str | None = None,
     cache_control: bool = False,
     provider_sort: OpenRouterProviderSort | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
     **overrides: Any,
 ) -> OpenRouterModelSettings:
     """Build fresh `OpenRouterModelSettings` carrying attribution headers,
-    provider sorting, optional prompt-cache breakpoints, and optional sticky
-    `session_id` routing.
+    provider sorting, optional prompt-cache breakpoints, optional reasoning
+    config, and optional sticky `session_id` routing.
 
     Returns new nested `extra_body`/`extra_headers` dicts on every call because
     pydantic-ai's OpenRouter adapter mutates them in place per request.
@@ -82,6 +107,8 @@ def openrouter_model_settings(
         settings.setdefault("openrouter_cache_instructions", True)
         settings.setdefault("openrouter_cache_tool_definitions", True)
         settings.setdefault("openrouter_cache_messages", True)
+    if reasoning_effort is not None and "openrouter_reasoning" not in settings:
+        settings["openrouter_reasoning"] = openrouter_reasoning_config(reasoning_effort)
 
     headers = openrouter_attribution_headers()
     existing_headers = dict(settings.get("extra_headers") or {})
@@ -98,3 +125,26 @@ def openrouter_model_settings(
         settings["extra_headers"] = merged_headers
 
     return OpenRouterModelSettings(**settings)  # type: ignore[return-value]
+
+
+async def resolve_reasoning_model_settings(
+    model_id: str | None,
+    *,
+    effort: ReasoningEffort | None = None,
+) -> OpenRouterModelSettings | None:
+    """Return a per-run `openrouter_reasoning` override when `model_id` supports reasoning."""
+    if not model_id:
+        return None
+    client = get_openrouter()
+    if client is None:
+        return None
+    try:
+        supported = await client.supports_reasoning(model_id)
+    except OpenRouterError:
+        return None
+    if not supported:
+        return None
+    resolved_effort = effort if effort is not None else default_reasoning_effort()
+    return OpenRouterModelSettings(
+        openrouter_reasoning=openrouter_reasoning_config(resolved_effort)
+    )

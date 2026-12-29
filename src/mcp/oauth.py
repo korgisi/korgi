@@ -440,6 +440,7 @@ def _is_dynamically_registered_client(existing: StoredOAuthState) -> bool:
 def _can_reuse_client_info(
     existing: StoredOAuthState | None,
     *,
+    server_url: str,
     redirect_uri: str,
     auth_server_url: str | None,
     oauth_metadata: OAuthMetadata | None,
@@ -455,16 +456,22 @@ def _can_reuse_client_info(
         return None
     if info.redirect_uris and all(str(u) != redirect_uri for u in info.redirect_uris):
         return None
-    if (
-        existing.auth_server_url
-        and auth_server_url
-        and existing.auth_server_url != auth_server_url
+    expected_issuer = auth_server_url or _authorization_base_url(server_url)
+    if info.issuer is not None and not _issuer_matches(info.issuer, expected_issuer):
+        return None
+    if existing.auth_server_url is not None and not _issuer_matches(
+        existing.auth_server_url, expected_issuer
+    ):
+        return None
+    if existing.oauth_metadata is not None and not _issuer_matches(
+        existing.oauth_metadata.issuer, expected_issuer
     ):
         return None
     if (
-        existing.oauth_metadata
-        and oauth_metadata
-        and str(existing.oauth_metadata.issuer) != str(oauth_metadata.issuer)
+        existing.auth_server_url is None
+        and existing.oauth_metadata is None
+        and info.issuer is None
+        and not _issuer_matches(_authorization_base_url(server_url), expected_issuer)
     ):
         return None
     expires_at = info.client_secret_expires_at
@@ -708,10 +715,18 @@ class McpOAuthAuthProvider(OAuthClientProvider):
         if not self.context.client_info or not self.context.client_info.client_id:
             raise OAuthTokenError("No OAuth client information available")
 
+        expected_issuer = self.context.auth_server_url or _authorization_base_url(
+            self.context.server_url
+        )
+        if self.context.client_info.issuer is not None and not _issuer_matches(
+            self.context.client_info.issuer, expected_issuer
+        ):
+            raise McpOAuthError(
+                "OAuth client credentials are bound to a different authorization server; please sign in again"
+            )
+
         if self.context.oauth_metadata is not None:
-            if self.context.auth_server_url and not _issuer_matches(
-                self.context.oauth_metadata.issuer, self.context.auth_server_url
-            ):
+            if not _issuer_matches(self.context.oauth_metadata.issuer, expected_issuer):
                 raise McpOAuthError(
                     "OAuth authorization server metadata issuer mismatch; please sign in again"
                 )
@@ -1302,6 +1317,7 @@ class McpOAuthManager:
             except McpOAuthError as exc:
                 raise McpOAuthDiscoveryError(str(exc)) from exc
 
+            expected_issuer = auth_server_url or _authorization_base_url(server_url)
             client_info: OAuthClientInformationFull | None = None
             client_registration: Literal["dcr", "manual"] | None = None
             if client_id:
@@ -1313,11 +1329,13 @@ class McpOAuthManager:
                         "client_secret_post" if client_secret else "none"
                     ),
                     scope=selected_scope,
+                    issuer=expected_issuer,
                 )
                 client_registration = "manual"
             else:
                 client_info = _can_reuse_client_info(
                     existing_state,
+                    server_url=server_url,
                     redirect_uri=callback_url,
                     auth_server_url=auth_server_url,
                     oauth_metadata=oauth_metadata,
@@ -1373,6 +1391,11 @@ class McpOAuthManager:
                     metadata_updates["logo_uri"] = AnyHttpUrl(self._logo_uri)
                 if client_info.client_uri is None and self._client_uri is not None:
                     metadata_updates["client_uri"] = AnyHttpUrl(self._client_uri)
+                if oauth_metadata is not None and (
+                    oauth_metadata.registration_endpoint is not None
+                    or _authorization_base_url(expected_issuer) == auth_base_url
+                ):
+                    metadata_updates["issuer"] = expected_issuer
                 if metadata_updates:
                     client_info = client_info.model_copy(update=metadata_updates)
 

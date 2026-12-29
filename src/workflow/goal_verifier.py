@@ -21,7 +21,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
-from src.core.chat_model import small_model
+from src.core.chat_model import resolve_reasoning_model_settings, small_model
 from src.workflow.payloads import build_agent_call_usage
 
 logger = logging.getLogger(__name__)
@@ -90,7 +90,10 @@ def build_verification_evidence(
                     assistant_lines.append(_truncate(part.content, 400))
         elif isinstance(msg, ModelRequest):
             for part in msg.parts:
-                if isinstance(part, ToolReturnPart) and part.tool_name != "goal_complete":
+                if (
+                    isinstance(part, ToolReturnPart)
+                    and part.tool_name != "goal_complete"
+                ):
                     content_str = _truncate(_stringify(part.content), 400)
                     tool_lines.append(f"- result {part.tool_name}: {content_str}")
 
@@ -121,7 +124,13 @@ async def verify_goal_completion(
         f"Proposed completion summary:\n{summary.strip()}\n\n"
         f"Recorded evidence:\n{evidence}"
     )
-    result = await goal_verifier_agent().run(prompt, model=model_name)
+    reasoning_settings = await resolve_reasoning_model_settings(
+        model_name, effort="low"
+    )
+    run_kwargs = (
+        {"model_settings": reasoning_settings} if reasoning_settings is not None else {}
+    )
+    result = await goal_verifier_agent().run(prompt, model=model_name, **run_kwargs)
     if usage_collector is not None:
         usage_collector.append(
             build_agent_call_usage(

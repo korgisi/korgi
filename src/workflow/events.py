@@ -19,19 +19,14 @@ Contract:
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
-import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
-    ModelMessage,
-    ModelResponse,
     RetryPromptPart,
-    TextPart,
     ToolReturnPart,
 )
 
@@ -442,51 +437,6 @@ def jsonable_tool_output(part: ToolReturnPart | RetryPromptPart) -> object:
     return items
 
 
-async def emit_text_notice(
-    notice: str,
-    *,
-    final_text_collector: list[str],
-    on_text_start: Callable[[str], Awaitable[None]] | None = None,
-    on_text_delta: Callable[[str, str], Awaitable[None]] | None = None,
-    on_text_end: Callable[[str], Awaitable[None]] | None = None,
-) -> str:
-    """Stream a readable notice to the client and return the rendered text."""
-    has_prior_text = bool("".join(final_text_collector).strip())
-    rendered = f"\n\n{notice}" if has_prior_text else notice
-    if on_text_delta is not None:
-        text_id = str(uuid.uuid4())
-        if on_text_start is not None:
-            await on_text_start(text_id)
-        await on_text_delta(text_id, rendered)
-        if on_text_end is not None:
-            await on_text_end(text_id)
-    else:
-        final_text_collector.append(rendered)
-    return rendered
-
-
-def collect_response_text(messages: Sequence[ModelMessage]) -> str:
-    """Concatenate `TextPart`s across `ModelResponse` steps with paragraph breaks."""
-    result = ""
-    for msg in messages:
-        if not isinstance(msg, ModelResponse):
-            continue
-        chunk = "".join(
-            part.content
-            for part in msg.parts
-            if isinstance(part, TextPart) and part.content
-        )
-        if not chunk:
-            continue
-        if not result:
-            result = chunk
-        elif not result.strip() or not chunk.strip():
-            result += chunk
-        else:
-            result = f"{result.rstrip()}\n\n{chunk.lstrip('\n')}"
-    return result
-
-
 async def stream_tool_events(
     node,  # noqa: ANN001 — CallToolsNode has a generic deps/output type
     run_ctx,  # noqa: ANN001 — agent run context with generic deps/output
@@ -551,5 +501,3 @@ async def stream_tool_events(
                         }
                     )
                 )
-
-

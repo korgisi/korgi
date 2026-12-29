@@ -17,6 +17,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponseStreamEvent,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
@@ -27,6 +28,7 @@ from pydantic_ai.usage import RequestUsage
 @dataclass
 class ScriptedTurn:
     text: str = ""
+    thinking: str = ""
     tool_calls: list[ToolCallPart] = field(default_factory=list)
     input_tokens: int = 10
     output_tokens: int = 5
@@ -57,6 +59,11 @@ class ScriptedStreamedResponse(StreamedResponse):
             input_tokens=self._turn.input_tokens,
             output_tokens=self._turn.output_tokens,
         )
+        if self._turn.thinking:
+            for event in self._parts_manager.handle_thinking_delta(
+                vendor_part_id="r", content=self._turn.thinking
+            ):
+                yield event
         if self._turn.text:
             for event in self._parts_manager.handle_text_delta(
                 vendor_part_id="t", content=self._turn.text
@@ -148,6 +155,8 @@ class ScriptedModel(Model):
         if turn.fault:
             raise RuntimeError(turn.fault)
         parts: list[Any] = []
+        if turn.thinking:
+            parts.append(ThinkingPart(content=turn.thinking))
         if turn.text:
             parts.append(TextPart(content=turn.text))
         parts.extend(turn.tool_calls)

@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ThinkingPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -304,6 +305,8 @@ def build_run_record(
     trigger: str = TRIGGER_USER,
     completed_steps: Sequence[Any] = (),
     step_text_offset: int = 0,
+    final_reasoning: str = "",
+    step_reasoning_offset: int = 0,
     compacted_count: int = 0,
     step_identities: Mapping[int, tuple[str, str]] | None = None,
     pending_requests: Sequence[RunRequestRecord] = (),
@@ -328,12 +331,27 @@ def build_run_record(
         replies = list(completed_steps)
     else:
         replies = list(completed_steps)
+        partial_reasoning = final_reasoning[step_reasoning_offset:]
         partial_text = final_text[step_text_offset:]
-        if error is None and partial_text:
-            replies.append(ModelResponse(parts=[TextPart(content=partial_text)]))
+        # Only persist a reasoning-only partial step on terminal user aborts;
+        # on `interrupted` runs with no answer text yet, leaving it out lets
+        # `POST /runs/{id}/resume` re-call the model instead of treating the
+        # turn as already completed.
+        keep_partial_reasoning = bool(partial_reasoning.strip()) and (
+            status == RUN_ABORTED or bool(partial_text)
+        )
+        if error is None and (keep_partial_reasoning or partial_text):
+            partial_parts: list[Any] = []
+            if keep_partial_reasoning:
+                partial_parts.append(ThinkingPart(content=partial_reasoning))
+            if partial_text:
+                partial_parts.append(TextPart(content=partial_text))
+            replies.append(ModelResponse(parts=partial_parts))
 
     assistant_messages: tuple[MessageRecord, ...] = ()
-    if replies and (final_text or tool_calls or completed_steps):
+    if replies and (
+        final_text or final_reasoning.strip() or tool_calls or completed_steps
+    ):
         files = [
             {"type": "file", **file} for file in extract_generated_files(tool_calls)
         ]
