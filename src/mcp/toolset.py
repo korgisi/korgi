@@ -61,6 +61,10 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     def _entered(self) -> bool:
         return self._enter_count > 0
 
+    @_entered.setter
+    def _entered(self, value: bool) -> None:
+        self._enter_count = max(self._enter_count, 1) if value else 0
+
     def _current_secrets(self) -> tuple[str, ...]:
         if self.secrets_provider is None:
             return self.secrets
