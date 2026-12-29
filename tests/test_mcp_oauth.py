@@ -1594,6 +1594,88 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await redir_mgr.revoke_tokens(stored))
         self.assertNotIn(("POST", "/steal-rev"), redir_transport.request_log)
 
+    async def test_client_credentials_bound_to_issuer_on_dcr_reuse_and_refresh(
+        self,
+    ) -> None:
+        callback = "https://agent.example.test/api/v1/mcp-oauth/callback"
+        transport = FakeOAuthMcpTransport()
+        manager = McpOAuthManager(http_transport=transport)
+
+        started = await manager.start_authorization(
+            server_id="srv-bind",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+        )
+        code = transport.authorize(started.authorization_url)
+        state_key = parse_qs(urlparse(started.authorization_url).query)["state"][0]
+        flow = manager.pop_flow(state_key)
+        assert flow is not None
+        stored = await manager.exchange_code(flow, code)
+        assert stored.client_info is not None
+        self.assertEqual(stored.client_info.issuer, "https://auth.example.test/")
+        self.assertEqual(len(transport.registered_clients), 1)
+
+        # Credentials bound to a different issuer must not be reused on re-auth.
+        mismatched_client_state = stored.model_copy(
+            update={
+                "client_info": stored.client_info.model_copy(
+                    update={"issuer": "https://other-auth.example.test/"}
+                )
+            }
+        )
+        reauth = await manager.start_authorization(
+            server_id="srv-bind",
+            user_id="user-1",
+            server_url="https://mcp.example.test/mcp",
+            callback_url=callback,
+            existing_state=mismatched_client_state,
+        )
+        self.assertEqual(len(transport.registered_clients), 2)
+        reauth_client_id = parse_qs(urlparse(reauth.authorization_url).query)[
+            "client_id"
+        ][0]
+        self.assertNotEqual(reauth_client_id, stored.client_info.client_id)
+
+        # Runtime token refresh must reject credentials bound to a different issuer.
+        expired_mismatched = mismatched_client_state.model_copy(
+            update={"token_expires_at": time.time() - 60}
+        )
+        blob = encrypt_oauth_state("srv-bind", expired_mismatched)
+        saved: list[tuple[str | None, Any, Any]] = []
+
+        async def _load(sid: str) -> str | None:
+            return blob
+
+        async def _save(
+            sid: str,
+            new_blob: str | None,
+            auth_state: Any,
+            last_error: Any,
+            expected: Any = UNSET,
+        ) -> None:
+            saved.append((new_blob, auth_state, last_error))
+
+        storage = EncryptedMcpTokenStorage(
+            "srv-bind",
+            load_blob=_load,
+            save_blob=_save,
+        )
+        provider = McpOAuthAuthProvider(
+            server_id="srv-bind",
+            server_url="https://mcp.example.test/mcp",
+            storage=storage,
+            http_transport=transport,
+        )
+        refresh_count_before = transport.refresh_count
+        async with httpx.AsyncClient(transport=transport, auth=provider) as client:
+            with self.assertRaises(McpOAuthNeedsAuthError):
+                await client.post("https://mcp.example.test/mcp", json={})
+        self.assertEqual(transport.refresh_count, refresh_count_before)
+        self.assertTrue(
+            any(state == MCP_AUTH_STATE_NEEDS_AUTH for _, state, _ in saved)
+        )
+
     async def test_toolset_redacts_tokens_rotated_after_run_started(self) -> None:
         from pydantic_ai import ModelRetry
 
