@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.usage import RunUsage
 
 from src.core.chat_model import (
+    agent_run_model,
     openrouter_model_settings,
     resolve_reasoning_model_settings,
 )
@@ -71,11 +72,6 @@ from src.workflow.compaction import (
 from src.workflow.events import (
     emit_compaction,
     stream_tool_events,
-)
-from src.workflow.streaming import (
-    collect_response_text,
-    emit_text_notice,
-    stream_model_text,
 )
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
 from src.workflow.history import split_trailing_user_prompts_for_deferred_resume
@@ -330,6 +326,7 @@ async def run_step_loop(
                     initial_history = [summary_msg]
                     compacted_since_last_step = True
 
+    agent = agent_factory()
     prior_in, prior_out, prior_cr, prior_cw = usage_totals(deps.usage_collector)
     iter_kwargs: dict[str, Any] = {
         "usage": RunUsage(
@@ -349,7 +346,9 @@ async def run_step_loop(
         ),
     }
     if usage_model_name:
-        iter_kwargs["model"] = usage_model_name
+        resolved_model = agent_run_model(agent, usage_model_name)
+        if resolved_model is not None:
+            iter_kwargs["model"] = resolved_model
         try:
             async with asyncio.timeout(remaining_timeout()):
                 reasoning_settings = await resolve_reasoning_model_settings(
@@ -375,7 +374,7 @@ async def run_step_loop(
     outer_span = trace.get_current_span()
     first_ttft_recorded = False
 
-    async with agent_factory().iter(
+    async with agent.iter(
         None if deps.resuming else prompt,
         message_history=initial_history or None,
         deps=RunDeps(

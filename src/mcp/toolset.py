@@ -56,6 +56,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     _enter_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
     )
+    _prepared_tools: dict[str, ToolsetTool[Any]] | None = field(
+        default=None, init=False, repr=False
+    )
 
     @property
     def _entered(self) -> bool:
@@ -106,6 +109,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             self._enter_count -= 1
             if self._enter_count > 0:
                 return None
+            self._prepared_tools = None
             try:
                 return await self.wrapped.__aexit__(*args)
             except Exception as exc:
@@ -132,26 +136,38 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             if self.max_retries is not None
             else default_run_limits().max_steps
         )
-        raw_annotations = getattr(raw_tool, "annotations", None) if raw_tool is not None else None
+        raw_annotations = (
+            getattr(raw_tool, "annotations", None) if raw_tool is not None else None
+        )
         annotations_dict = (
             raw_annotations.model_dump()
             if hasattr(raw_annotations, "model_dump")
             else ({"readOnlyHint": read_only} if read_only else None)
         )
-        output_schema = getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
+        output_schema = (
+            getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
+        )
         tool_def = ToolDefinition(
             name=namespaced_name,
             description=description,
-            parameters_json_schema=dict(input_schema) if input_schema else {"type": "object", "properties": {}},
+            parameters_json_schema=(
+                dict(input_schema)
+                if input_schema
+                else {"type": "object", "properties": {}}
+            ),
             metadata={
-                "meta": getattr(raw_tool, "meta", None) if raw_tool is not None else None,
+                "meta": getattr(raw_tool, "meta", None)
+                if raw_tool is not None
+                else None,
                 "annotations": annotations_dict,
                 "output_schema": output_schema or None,
                 "mcp": True,
                 "readOnlyHint": read_only,
             },
             return_schema=output_schema or None,
-            include_return_schema=bool(getattr(self.wrapped, "include_return_schema", False)),
+            include_return_schema=bool(
+                getattr(self.wrapped, "include_return_schema", False)
+            ),
         )
         tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
         if callable(tool_for_def):
@@ -170,9 +186,10 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         if not self._entered:
             return {}
+        if self._prepared_tools is not None:
+            return self._prepared_tools
         prefix = f"mcp__{self.slug}__"
-        tool_for_def = getattr(self.wrapped, "tool_for_tool_def", None)
-        if self.cached_raw_tools is not None and callable(tool_for_def):
+        if self.cached_raw_tools is not None:
             raw_tools: dict[str, ToolsetTool[Any]] = {}
             for mcp_tool in self.cached_raw_tools:
                 tool_name = str(mcp_tool.name)
@@ -225,6 +242,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             for key in list(self.tool_metadata):
                 if key.startswith(prefix) and key not in active_names:
                     del self.tool_metadata[key]
+        self._prepared_tools = filtered
         return filtered
 
     async def call_tool(

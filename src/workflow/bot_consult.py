@@ -107,6 +107,7 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
             output_type=[str, DeferredToolRequests],
             tools=list(BOT_CONSULT_TOOLS),
             prepare_tools=hide_incognito_tools,
+            defer_model_check=True,
             capabilities=[ToolErrorRepair()],
             instructions=prompts.BOT_CONSULT,
             model_settings=openrouter_model_settings(
@@ -430,7 +431,9 @@ async def run_bot_consult(
             )
 
         if stop_reason == STOP_END_TURN:
-            answer = result.output.strip() or collect_response_text(result.messages).strip()
+            answer = (
+                result.output.strip() or collect_response_text(result.messages).strip()
+            )
             await lifecycle.emit_status("completed", STOP_END_TURN, answer=answer)
             lifecycle.report(
                 status="completed",

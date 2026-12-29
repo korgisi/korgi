@@ -39,7 +39,11 @@ from evals.live.report import (
     summarize,
 )
 from evals.live.runner import run_suite
-from src.core.chat_model import to_openrouter_model
+from src.core.chat_model import openrouter_model
+from src.core.openrouter import (
+    OpenRouterClient,
+    configure_openrouter,
+)
 
 PACKAGE_DIR = Path(__file__).resolve().parents[2]
 BASELINE_PATH = PACKAGE_DIR / "evals" / "baselines" / "real-model.json"
@@ -133,13 +137,19 @@ async def main_async(args: argparse.Namespace) -> int:
         max_cost_usd=args.max_cost_usd,
         max_seconds=args.max_seconds,
     )
-    result = await run_suite(
-        dataset,
-        models=models,
-        repetitions=args.repetitions,
-        budget=budget,
-        judge_model=to_openrouter_model(args.judge_model),
-    )
+    openrouter = OpenRouterClient(os.environ["OPENROUTER_API_KEY"])
+    configure_openrouter(openrouter)
+    try:
+        result = await run_suite(
+            dataset,
+            models=models,
+            repetitions=args.repetitions,
+            budget=budget,
+            judge_model=openrouter_model(args.judge_model),
+        )
+    finally:
+        configure_openrouter(None)
+        await openrouter.aclose()
     summary = summarize(result, dataset)
     baseline = None
     if args.baseline.exists():

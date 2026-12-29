@@ -14,7 +14,11 @@ import uuid
 
 from pydantic_ai.exceptions import ModelHTTPError
 
-from src.core.chat_model import resolve_reasoning_model_settings, small_model
+from src.core.chat_model import (
+    agent_run_model,
+    resolve_reasoning_model_settings,
+    small_model,
+)
 from src.core.observability import record_span_error
 from src.workflow.agents import error_explanation_agent
 
@@ -126,16 +130,20 @@ async def stream_error_explanation(
     try:
         category = categorise_error(error)
         explainer_prompt = f"User message: {prompt}\n\nError category: {category}"
+        model_name = small_model()
         reasoning_settings = await resolve_reasoning_model_settings(
-            small_model(), effort="none"
+            model_name, effort="none"
         )
         run_kwargs = (
             {"model_settings": reasoning_settings}
             if reasoning_settings is not None
             else {}
         )
-        async with error_explanation_agent().run_stream(
-            explainer_prompt, **run_kwargs
+        agent = error_explanation_agent()
+        async with agent.run_stream(
+            explainer_prompt,
+            model=agent_run_model(agent, model_name),
+            **run_kwargs,
         ) as result:
             async for delta in result.stream_text(delta=True, debounce_by=0.01):
                 await queue.put(

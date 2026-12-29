@@ -21,7 +21,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
-from src.core.chat_model import resolve_reasoning_model_settings, small_model
+from src.core.chat_model import (
+    agent_run_model,
+    resolve_reasoning_model_settings,
+    small_model,
+)
 from src.workflow.payloads import build_agent_call_usage
 
 logger = logging.getLogger(__name__)
@@ -130,7 +134,12 @@ async def verify_goal_completion(
     run_kwargs = (
         {"model_settings": reasoning_settings} if reasoning_settings is not None else {}
     )
-    result = await goal_verifier_agent().run(prompt, model=model_name, **run_kwargs)
+    agent = goal_verifier_agent()
+    result = await agent.run(
+        prompt,
+        model=agent_run_model(agent, model_name),
+        **run_kwargs,
+    )
     if usage_collector is not None:
         usage_collector.append(
             build_agent_call_usage(

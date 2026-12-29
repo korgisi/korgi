@@ -35,7 +35,7 @@ from tenacity import stop_after_attempt, wait_fixed
 from evals.live.config import LIVE_LIMITS, SuiteBudget
 from evals.live.fakes import LiveFakes
 from evals.live.models import LiveDataset, LiveInput, LiveOutput
-from src.core.chat_model import to_openrouter_model
+from src.core.chat_model import openrouter_model
 from src.core.run_limits import RunLimits
 from src.deps import RunDeps
 from src.tools.calculator import calculate
@@ -274,7 +274,7 @@ async def run_suite(
     repetitions: int,
     budget: SuiteBudget,
     judge_model: Any | None = None,
-    model_factory: ModelFactory = to_openrouter_model,
+    model_factory: ModelFactory = openrouter_model,
     limits: RunLimits = LIVE_LIMITS,
     clock: Callable[[], float] = time.perf_counter,
 ) -> SuiteResult:

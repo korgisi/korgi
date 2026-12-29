@@ -225,9 +225,11 @@ class McpServersService:
                 self._validate_oauth_server_url(effective_url, path="body.url")
             if body.url is not None and body.auth_type is None:
                 expected_auth_type = existing.auth_type
-            if (body.auth_type is not None and body.url is None) or (
-                body.headers is not None
-            ) or url_changed:
+            if (
+                (body.auth_type is not None and body.url is None)
+                or (body.headers is not None)
+                or url_changed
+            ):
                 expected_url = existing.url
 
             update_fields: dict[str, object] = {}
@@ -290,6 +292,7 @@ class McpServersService:
                 updated, PoolSnapshot(status=MCP_STATUS_NEEDS_AUTH), updated.tools or ()
             )
 
+        self._pool.invalidate_tools_cache(server_id)
         snapshot, tools = await self._connect_and_sync(updated)
         return mcp_server_response(updated, snapshot, tools)
 

@@ -120,6 +120,7 @@ def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
         output_type=[str, DeferredToolRequests],
         tools=CHAT_TOOLS,
         prepare_tools=hide_incognito_tools,
+        defer_model_check=True,
         capabilities=[
             SkillsCapability(directories=[str(SKILLS_DIR)]),
             ToolErrorRepair(),
@@ -152,6 +153,7 @@ def compaction_agent() -> Agent[None, str]:
         name="compaction",
         system_prompt=prompts.COMPACTION,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )
 
 
@@ -171,6 +173,7 @@ def error_explanation_agent() -> Agent[None, str]:
         name="error_explanation",
         system_prompt=prompts.ERROR_EXPLANATION,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )
 
 
@@ -182,6 +185,7 @@ def chat_title_agent() -> Agent[None, str]:
         name="chat_title",
         system_prompt=prompts.CHAT_TITLE,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )
 
 
@@ -194,4 +198,5 @@ def goal_verifier_agent() -> Agent[None, GoalVerification]:
         output_type=GoalVerification,
         system_prompt=prompts.GOAL_VERIFIER,
         model_settings=openrouter_model_settings(),
+        defer_model_check=True,
     )

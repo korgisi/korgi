@@ -21,7 +21,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from src.core.chat_model import resolve_reasoning_model_settings, small_model
+from src.core.chat_model import (
+    agent_run_model,
+    resolve_reasoning_model_settings,
+    small_model,
+)
 from src.core.openrouter import OpenRouterError, get_openrouter
 from src.core.run_limits import (
     DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
@@ -486,7 +490,12 @@ async def compact_messages(
     run_kwargs = (
         {"model_settings": reasoning_settings} if reasoning_settings is not None else {}
     )
-    result = await compaction_agent().run(prompt, **run_kwargs)
+    agent = compaction_agent()
+    result = await agent.run(
+        prompt,
+        model=agent_run_model(agent, model_name),
+        **run_kwargs,
+    )
     summary = (result.output or "").strip()
     if not summary:
         return None

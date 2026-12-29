@@ -11,11 +11,19 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic_ai.models.openrouter import OpenRouterModelSettings, OpenRouterReasoning
+from pydantic_ai.models import Model
+from pydantic_ai.models.openrouter import (
+    OpenRouterModel,
+    OpenRouterModelSettings,
+    OpenRouterReasoning,
+)
+from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from src.core.openrouter import (
     OpenRouterError,
+    bare_openrouter_model_id,
     get_openrouter,
+    get_openrouter_provider,
     openrouter_attribution_headers,
 )
 
@@ -60,6 +68,33 @@ def default_reasoning_effort() -> ReasoningEffort:
 
 def to_openrouter_model(model_id: str) -> str:
     return model_id if model_id.startswith("openrouter:") else f"openrouter:{model_id}"
+
+
+def openrouter_model(
+    model_id: str,
+    *,
+    provider: OpenRouterProvider | None = None,
+) -> OpenRouterModel | str:
+    """Construct an `OpenRouterModel` bound to the shared HTTP/2
+    `OpenRouterProvider` when configured, falling back to the prefixed model
+    identifier in standalone unit tests without a lifespan provider."""
+    bare = bare_openrouter_model_id(model_id)
+    if not bare:
+        return model_id
+    active_provider = provider if provider is not None else get_openrouter_provider()
+    # `OpenRouterProvider.model_profile` splits on `/` (`provider/model`) and
+    # raises `ValueError` eagerly in `OpenRouterModel.__init__` without one.
+    if active_provider is not None and "/" in bare:
+        return OpenRouterModel(bare, provider=active_provider)
+    return to_openrouter_model(bare)
+
+
+def agent_run_model(agent: Any, model_id: str) -> OpenRouterModel | str | None:
+    """Resolve `model_id` through the shared OpenRouter provider unless `agent`
+    already carries a concrete `Model` instance (e.g. `ScriptedModel` in scenarios)."""
+    if isinstance(getattr(agent, "model", None), Model):
+        return None
+    return openrouter_model(model_id)
 
 
 def default_chat_model() -> str:

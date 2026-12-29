@@ -149,9 +149,7 @@ class BorrowedToolset(WrapperToolset[Any]):
         tool: ToolsetTool[Any],
     ) -> Any:
         if self.read_only_only and not _is_read_only_metadata(tool.tool_def.metadata):
-            raise ModelRetry(
-                f"Tool '{name}' is not available to read-only sub-agents."
-            )
+            raise ModelRetry(f"Tool '{name}' is not available to read-only sub-agents.")
         return await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
@@ -179,7 +177,9 @@ def filter_child_toolsets(
 
 
 @cache
-def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolRequests]:
+def subagent_for(
+    agent_type: SubagentType,
+) -> Agent[RunDeps, str | DeferredToolRequests]:
     """Lazily-instantiated singleton pydantic-ai Agent for each sub-agent type."""
     spec = SUBAGENT_SPECS[agent_type]
     agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
@@ -191,6 +191,7 @@ def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolR
         output_type=[str, DeferredToolRequests],
         tools=list(spec.builtin_tools),
         prepare_tools=hide_incognito_tools,
+        defer_model_check=True,
         capabilities=[ToolErrorRepair()],
         instructions=spec.instructions,
         model_settings=openrouter_model_settings(
