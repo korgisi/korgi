@@ -111,6 +111,7 @@ async def stream_model_text(
     collected_reasoning: list[str] | None = None,
     debounce_by: float = DEFAULT_STREAM_DEBOUNCE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    on_ttft_ms: Callable[[float], None] | None = None,
 ) -> list[str]:
     """Stream text and reasoning deltas from a `ModelRequestNode`, emitting start/delta/end."""
     parts = collected if collected is not None else []
@@ -189,6 +190,7 @@ async def stream_model_text(
         ]
         return min(delays) if delays else None
 
+    request_started, ttft_recorded = clock(), False
     async with node.stream(run_ctx) as request_stream:
         iterator = aiter(request_stream)
         next_task: asyncio.Task[tuple[bool, object]] | None = None
@@ -208,6 +210,10 @@ async def stream_model_text(
                 next_task = None
                 if not has_event:
                     break
+                if not ttft_recorded:
+                    ttft_recorded = True
+                    if on_ttft_ms is not None:
+                        on_ttft_ms(max(0.0, (clock() - request_started) * 1000.0))
 
                 if isinstance(event, PartStartEvent):
                     if isinstance(event.part, TextPart) and on_text_delta is not None:

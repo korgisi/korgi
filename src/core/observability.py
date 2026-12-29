@@ -344,6 +344,35 @@ def run_span(run_id: str, kind: str) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def llm_step_span(*, step: int, model: str) -> Iterator[trace.Span]:
+    """Child span for one model step inside a run, carrying TTFT and cache stats."""
+    with tracer.start_as_current_span(
+        "llm.step",
+        kind=SpanKind.INTERNAL,
+        attributes={"korgi.llm.step": step, "korgi.llm.model": model},
+    ) as span:
+        yield span
+
+
+def record_llm_ttft(ttft_ms: float, *, span: trace.Span | None = None) -> None:
+    """Record time-to-first-token (ms) on the given or current OTel span."""
+    target = span if span is not None else trace.get_current_span()
+    if not target.is_recording():
+        return
+    target.set_attribute("korgi.llm.ttft_ms", round(max(0.0, float(ttft_ms)), 2))
+
+
+def record_llm_cache_read(
+    cache_read_tokens: int, *, span: trace.Span | None = None
+) -> None:
+    """Record prompt cache read tokens on the given or current OTel span."""
+    target = span if span is not None else trace.get_current_span()
+    if not target.is_recording():
+        return
+    target.set_attribute("korgi.run.cache_read_tokens", max(0, int(cache_read_tokens)))
+
+
 def record_run_usage(record: RunRecord) -> None:
     """Stamp a run's outcome, tokens and cost on the current (run) span.
 
@@ -353,9 +382,12 @@ def record_run_usage(record: RunRecord) -> None:
     if not span.is_recording():
         return
     tokens = {"input": 0, "output": 0, "total": 0}
+    cache_read_tokens = 0
     for call in record.usage:
+        call_tokens = call.get("tokens") or {}
         for key in tokens:
-            tokens[key] += int((call.get("tokens") or {}).get(key) or 0)
+            tokens[key] += int(call_tokens.get(key) or 0)
+        cache_read_tokens += int(call_tokens.get("cacheRead") or 0)
     span.set_attributes(
         {
             "korgi.run.id": record.id,
@@ -365,6 +397,7 @@ def record_run_usage(record: RunRecord) -> None:
             "korgi.run.input_tokens": tokens["input"],
             "korgi.run.output_tokens": tokens["output"],
             "korgi.run.total_tokens": tokens["total"],
+            "korgi.run.cache_read_tokens": cache_read_tokens,
         }
     )
 

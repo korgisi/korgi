@@ -14,8 +14,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from src.core.app_version import parse_app_version
 from src.core.chat_model import (
     DEFAULT_CHAT_MODEL_ID,
+    DEFAULT_OPENROUTER_PROVIDER_SORT,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_SMALL_MODEL_ID,
+    OpenRouterProviderSort,
     ReasoningEffort,
 )
 from src.core.config import PACKAGE_DIR, build_database_url
@@ -80,6 +82,7 @@ class Settings(BaseSettings):
     secret_key: SecretStr
     default_model: str = Field(default=DEFAULT_CHAT_MODEL_ID, min_length=1)
     small_model: str = Field(default=DEFAULT_SMALL_MODEL_ID, min_length=1)
+    openrouter_provider_sort: OpenRouterProviderSort = DEFAULT_OPENROUTER_PROVIDER_SORT
     run_max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
     run_max_cost_usd: Decimal = Field(default=DEFAULT_MAX_COST_USD, gt=0)
     run_timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0)
@@ -204,6 +207,13 @@ class Settings(BaseSettings):
                 else DEFAULT_SMALL_MODEL_ID
             )
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("openrouter_provider_sort", mode="before")
+    @classmethod
+    def _normalize_openrouter_provider_sort(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return DEFAULT_OPENROUTER_PROVIDER_SORT
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("admin_username", mode="before")
     @classmethod
