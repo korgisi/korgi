@@ -21,9 +21,9 @@ reviews:
   collapse_walkthrough: true
 
   auto_review:
-    enabled: true
+    enabled: false
     drafts: false
-    auto_incremental_review: true
+    auto_incremental_review: false
 
   path_filters:
     - "!**/uv.lock"
