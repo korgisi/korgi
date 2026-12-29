@@ -23,6 +23,7 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.tools import RunContext
 from referencing import Registry as JsonSchemaRegistry
 
+from src.core.untrusted import frame_mcp_tool_description
 from src.mcp.helpers import namespaced_tool_name
 
 MCP_EAGER_TOOL_THRESHOLD = 25
@@ -311,12 +312,20 @@ class LazyMcpRegistry:
 
     @staticmethod
     def _serialize_match(entry: LazyMcpToolEntry) -> dict[str, Any]:
+        framed_desc = (
+            frame_mcp_tool_description(
+                entry.description,
+                server_slug=entry.server_slug,
+                tool_name=entry.name,
+            )
+            or ""
+        )
         return {
             "server": entry.server_slug,
             "serverName": entry.server_name,
             "tool": entry.name,
             "namespacedName": entry.namespaced_name,
-            "description": entry.description or "",
+            "description": framed_desc,
             "inputSchema": entry.input_schema,
             "readOnlyHint": entry.read_only,
         }

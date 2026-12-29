@@ -264,6 +264,7 @@ class ScenarioRun:
     child_questions_count: int = 0
     memories: list[str] = field(default_factory=list)
     instructions_seen: list[str] = field(default_factory=list)
+    tool_descriptions_seen: dict[str, str] = field(default_factory=dict)
     last_user_prompts_seen: list[str] = field(default_factory=list)
     request_part_sequence: list[list[str]] = field(default_factory=list)
     final_todos: list[dict[str, Any]] = field(default_factory=list)
@@ -885,6 +886,7 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
     executed: list[str]
     faults: list[dict[str, Any]]
     counts: dict[str, int]
+    instructions: str | None = None
 
     @property
     def id(self) -> str | None:
@@ -942,6 +944,10 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
         raise RuntimeError(f"Unknown MCP tool {name}")
 
 
+    async def get_instructions(self, ctx: RunContext[Any]) -> Any:
+        return self.instructions
+
+
 def _build_mcp_context(
     scenario: Scenario,
     executed: list[str],
@@ -965,6 +971,9 @@ def _build_mcp_context(
             executed=executed,
             faults=scenario.tool_faults,
             counts=counts,
+            instructions=(
+                str(raw["instructions"]) if raw.get("instructions") is not None else None
+            ),
         )
         toolset = ResilientMcpToolset(
             wrapped=wrapped,
@@ -1440,6 +1449,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     seen_tool_return_entries: list[dict[str, str]] = []
     seen_tool_return_ids: set[str] = set()
     seen_instructions: list[str] = []
+    seen_tool_descriptions: dict[str, str] = {}
     seen_last_user_prompts: list[str] = []
     current: dict[str, WorkflowDeps] = {}
     snapshot: dict[str, list[ModelMessage]] = {"stored": []}
@@ -1511,10 +1521,15 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             if scenario.abort_after_calls == calls["total"]:
                 current["deps"].abort_event.set()
 
+        def on_tool_defs(tool_defs: list[Any]) -> None:
+            for td in tool_defs:
+                seen_tool_descriptions[str(td.name)] = str(td.description or "")
+
         return ScriptedModel(
             model_turns,
             on_request=on_request,
             on_instructions=seen_instructions.append,
+            on_tool_defs=on_tool_defs,
         )
 
     raw_history = _build_history(scenario.history)
@@ -1955,6 +1970,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         row.content for row in memory_store.rows if row.bot_id == scenario.bot_id
     ]
     run.instructions_seen = list(seen_instructions)
+    run.tool_descriptions_seen = dict(seen_tool_descriptions)
     run.last_user_prompts_seen = list(seen_last_user_prompts)
 
     run.model_calls = calls["total"]
@@ -2148,6 +2164,34 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
                         failures.append(
                             f"instructions_exclude (request {req_idx}): did not expect {needle!r} in {instructions!r}"
                         )
+    if "tool_descriptions_contain" in expect:
+        for spec in expect["tool_descriptions_contain"]:
+            tool_name = str(spec["tool"])
+            desc = run.tool_descriptions_seen.get(tool_name)
+            if desc is None:
+                failures.append(
+                    f"tool_descriptions_contain: tool {tool_name!r} was not exposed to the model"
+                )
+                continue
+            for needle in spec.get("contains", []):
+                if str(needle) not in desc:
+                    failures.append(
+                        f"tool_descriptions_contain ({tool_name}): expected {needle!r} in {desc!r}"
+                    )
+    if "tool_descriptions_exclude" in expect:
+        for spec in expect["tool_descriptions_exclude"]:
+            tool_name = str(spec["tool"])
+            desc = run.tool_descriptions_seen.get(tool_name)
+            if desc is None:
+                failures.append(
+                    f"tool_descriptions_exclude: tool {tool_name!r} was not exposed to the model"
+                )
+                continue
+            for needle in spec.get("excludes", []):
+                if str(needle) in desc:
+                    failures.append(
+                        f"tool_descriptions_exclude ({tool_name}): did not expect {needle!r} in {desc!r}"
+                    )
     if "last_user_prompt_contains" in expect:
         if not run.last_user_prompts_seen:
             failures.append("last_user_prompt_contains: no model requests were observed")

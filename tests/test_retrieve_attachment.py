@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic_ai import DocumentUrl, RunContext
 
+from src.core.untrusted import frame_untrusted_text
 from src.deps import RunDeps
 from src.tools.retrieve_attachment import (
     _MODEL_TEXT_CHARS,
@@ -97,7 +98,9 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
             },
             {
                 "success": True,
-                "content": body,
+                "content": frame_untrusted_text(
+                    body, source="attachment", label=TXT_PATH
+                ),
                 "mime_type": "text/plain",
                 "error": None,
             },
@@ -115,7 +118,10 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "extract")
 
-        self.assertEqual(result.content, body)
+        self.assertEqual(
+            result.content,
+            frame_untrusted_text(body, source="attachment", label=TXT_PATH),
+        )
 
     async def test_utf8_bom_is_stripped(self) -> None:
         with patch(
@@ -124,7 +130,10 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "extract")
 
-        self.assertEqual(result.content, "Hello")
+        self.assertEqual(
+            result.content,
+            frame_untrusted_text("Hello", source="attachment", label=TXT_PATH),
+        )
 
     async def test_markdown_extension_takes_the_text_path(self) -> None:
         """`mimetypes` returns None for `.md`; without the extension table
@@ -139,7 +148,11 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             (result.success, result.content, result.mime_type),
-            (True, "# Title", "text/markdown"),
+            (
+                True,
+                frame_untrusted_text("# Title", source="attachment", label=path),
+                "text/markdown",
+            ),
         )
 
     async def test_large_text_is_condensed_by_the_agent_as_inline_text(self) -> None:
@@ -158,11 +171,20 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "summarize")
 
-        self.assertEqual((result.success, result.content), (True, "A summary."))
+        self.assertEqual(
+            (result.success, result.content),
+            (
+                True,
+                frame_untrusted_text("A summary.", source="attachment", label=TXT_PATH),
+            ),
+        )
         sent = agent.run.await_args.args[0][1]
         # Inline text, never a URL wrapper.
         self.assertIsInstance(sent, str)
-        self.assertEqual(sent, body)
+        self.assertEqual(
+            sent,
+            frame_untrusted_text(body, source="attachment", label=TXT_PATH),
+        )
 
     async def test_oversized_text_is_truncated_with_a_visible_notice(self) -> None:
         overflow = 10
@@ -182,8 +204,9 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
             await retrieve_attachment(_ctx(), TXT_PATH, "summarize")
 
         sent = agent.run.await_args.args[0][1]
-        self.assertTrue(sent.startswith("y" * 100))
+        self.assertIn(f'<untrusted_data source="attachment" label="{TXT_PATH}">\n' + "y" * 100, sent)
         self.assertIn(f"[truncated: {overflow} more characters]", sent)
+        self.assertTrue(sent.endswith("\n</untrusted_data>"))
 
     async def test_empty_text_file_reports_no_content_rather_than_success(
         self,
@@ -229,7 +252,13 @@ class TestBinaryAttachmentsStillUseUrls(unittest.IsolatedAsyncioTestCase):
             result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
 
         self.assertEqual(
-            (result.success, result.content), (True, "Extracted PDF text.")
+            (result.success, result.content),
+            (
+                True,
+                frame_untrusted_text(
+                    "Extracted PDF text.", source="attachment", label=PDF_PATH
+                ),
+            ),
         )
         sent = agent.run.await_args.args[0][1]
         self.assertIsInstance(sent, DocumentUrl)

@@ -20,6 +20,11 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import SchemaValidator
 
 from src.core.run_limits import default_run_limits
+from src.core.untrusted import (
+    frame_mcp_instructions,
+    frame_mcp_tool_description,
+    frame_untrusted_value,
+)
 from src.mcp.helpers import format_mcp_error
 from src.mcp.oauth import find_needs_auth_error
 
@@ -147,9 +152,15 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         output_schema = (
             getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
         )
+        raw_name = namespaced_name.removeprefix(f"mcp__{self.slug}__")
+        framed_description = frame_mcp_tool_description(
+            description,
+            server_slug=self.slug,
+            tool_name=raw_name,
+        )
         tool_def = ToolDefinition(
             name=namespaced_name,
-            description=description,
+            description=framed_description,
             parameters_json_schema=(
                 dict(input_schema)
                 if input_schema
@@ -226,7 +237,20 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             read_only = _read_only_from_metadata(existing_meta)
             existing_meta["mcp"] = True
             existing_meta["readOnlyHint"] = read_only
-            updated_def = replace(tool.tool_def, metadata=existing_meta)
+            updated_description = (
+                tool.tool_def.description
+                if self.cached_raw_tools is not None
+                else frame_mcp_tool_description(
+                    tool.tool_def.description,
+                    server_slug=self.slug,
+                    tool_name=raw_name,
+                )
+            )
+            updated_def = replace(
+                tool.tool_def,
+                description=updated_description,
+                metadata=existing_meta,
+            )
             filtered[name] = replace(
                 tool,
                 tool_def=updated_def,
@@ -263,7 +287,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         try:
-            return await self.wrapped.call_tool(name, tool_args, ctx, tool)
+            raw_result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
+            return frame_untrusted_value(raw_result, source="mcp_tool", label=name)
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
             # credentials and frame the error so models repair invalid arguments
@@ -325,7 +350,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         if not self._entered:
             return None
         try:
-            return await self.wrapped.get_instructions(ctx)
+            raw_instructions = await self.wrapped.get_instructions(ctx)
         except Exception as exc:
             logger.warning(
                 "MCP server %s (%s) failed while reading instructions: %s",
@@ -334,6 +359,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 format_mcp_error(exc, secrets=self._current_secrets()),
             )
             return None
+        return frame_mcp_instructions(raw_instructions, server_slug=self.slug)
 
     async def for_run(self, ctx: RunContext[Any]) -> AbstractToolset[Any]:
         return self

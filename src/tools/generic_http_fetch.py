@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from src.core.auth_profiles import AUTH_PROFILES, AuthProfile, apply_auth_profile
 from src.core.observability import record_span_error
 from src.core.toon import encode_toon
+from src.core.untrusted import frame_untrusted_text
 from src.tools.http_allowlist import (
     ALLOWED_HOSTS,
     AllowlistTransport,
@@ -130,7 +131,11 @@ async def generic_http_fetch(
             status=response.status_code,
             status_text=response.reason_phrase,
             headers=dict(response.headers),
-            body=encode_toon(response_body),
+            body=frame_untrusted_text(
+                encode_toon(response_body),
+                source="http_fetch",
+                label=str(response.url),
+            ),
             url=str(response.url),
         )
     except Exception as exc:
