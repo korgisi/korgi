@@ -56,6 +56,7 @@ from src.workflow.compaction import (
     prune_tool_outputs,
     render_compaction_transcript,
     resolve_context_length,
+    truncate_tool_output,
 )
 from src.workflow.loop import run_step_loop
 from src.workflow.runner import workflow_sse_source
@@ -417,6 +418,7 @@ class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(big_part.tool_call_id, "call-big")
         self.assertEqual(big_part.tool_name, "mcp__docs__list")
         self.assertIsInstance(big_part.content, str)
+        self.assertLessEqual(len(big_part.content), 100)
         self.assertIn("[truncated ", big_part.content)
         self.assertIn(
             "chars; narrow your query or fetch specific range]", big_part.content
@@ -480,6 +482,19 @@ class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
         assert isinstance(restored_retry, RetryPromptPart)
         self.assertEqual(restored_retry.tool_call_id, "call-retry")
         self.assertEqual(restored_retry.tool_name, "mcp__docs__query")
+
+    def test_truncate_tool_output_respects_max_chars_budget_and_short_limits(
+        self,
+    ) -> None:
+        just_over = "a" * 121
+        clipped = truncate_tool_output(just_over, max_chars=120)
+        self.assertLessEqual(len(clipped), 120)
+        self.assertIn("[truncated ", clipped)
+        self.assertIn("chars; narrow your query or fetch specific range]", clipped)
+
+        tiny = truncate_tool_output("b" * 200, max_chars=20)
+        self.assertEqual(len(tiny), 20)
+        self.assertTrue(tiny.startswith("[truncated "))
 
     def test_needs_context_management_uses_step_usage_then_falls_back(self) -> None:
         # 80% of 1000 = 800
@@ -1014,6 +1029,7 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(second_req_returns), 1)
         self.assertEqual(second_req_returns[0].tool_call_id, "c-huge")
+        self.assertLessEqual(len(second_req_returns[0].model_response_str()), 150)
         self.assertIn("[truncated ", second_req_returns[0].model_response_str())
         self.assertIn(
             "chars; narrow your query or fetch specific range]",
@@ -1028,7 +1044,7 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
             if isinstance(part, ToolReturnPart)
         ]
         self.assertEqual(len(persisted_returns), 1)
-        self.assertLess(len(persisted_returns[0].model_response_str()), 300)
+        self.assertLessEqual(len(persisted_returns[0].model_response_str()), 150)
 
     async def test_timeout_recovery_bounds_completed_tool_outputs_before_persistence(
         self,
@@ -1051,9 +1067,11 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         async def fast_huge() -> dict[str, str]:
             return {"payload": "Q" * 2_000}
 
+        never_set = asyncio.Event()
+
         @agent.tool_plain
         async def slow() -> str:
-            await asyncio.sleep(5.0)
+            await never_set.wait()
             return "never"
 
         persisted_snapshots: list[list[ModelMessage]] = []
@@ -1069,7 +1087,7 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         deps.limits = RunLimits(
             max_steps=10,
             max_cost_usd=Decimal("10"),
-            timeout_seconds=0.15,
+            timeout_seconds=1.0,
         )
 
         with agent.override(model=model):
@@ -1092,7 +1110,7 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
         self.assertIn("c-fast", persisted_returns)
         self.assertIn("c-slow", persisted_returns)
         self.assertIn("[truncated ", persisted_returns["c-fast"].model_response_str())
-        self.assertLess(len(persisted_returns["c-fast"].model_response_str()), 300)
+        self.assertLessEqual(len(persisted_returns["c-fast"].model_response_str()), 150)
         self.assertEqual(
             persisted_returns["c-slow"].content,
             {

@@ -7,7 +7,7 @@ description: >-
 tags: [compaction, critical]
 prompt: Check the current time and summarize our progress.
 context_length: 1000000
-compaction_summary: ""
+compaction_summary: " "
 turns:
   - input_tokens: 79000
     output_tokens: 2000

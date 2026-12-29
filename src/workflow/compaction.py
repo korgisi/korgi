@@ -199,14 +199,27 @@ def effective_prune_protect_tokens(
 
 
 def truncate_tool_output(text: str, *, max_chars: int) -> str:
-    """Clip an oversized tool output string and append a clear truncation notice."""
+    """Clip an oversized tool output string so the result (including its
+    truncation notice) fits within `max_chars`."""
     if max_chars <= 0 or len(text) <= max_chars:
         return text
-    omitted = len(text) - max_chars
-    return (
-        f"{text[:max_chars]}\n"
-        f"[truncated {omitted} chars; narrow your query or fetch specific range]"
-    )
+    kept = max_chars
+    for _ in range(4):
+        omitted = len(text) - kept
+        notice = (
+            f"[truncated {omitted} chars; narrow your query or fetch specific range]"
+        )
+        if len(notice) >= max_chars:
+            return notice[:max_chars]
+        next_kept = max(0, max_chars - len(notice) - 1)
+        if next_kept == kept:
+            return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+        kept = next_kept
+    omitted = len(text) - kept
+    notice = f"[truncated {omitted} chars; narrow your query or fetch specific range]"
+    if len(notice) >= max_chars:
+        return notice[:max_chars]
+    return notice if kept == 0 else f"{text[:kept]}\n{notice}"
 
 
 def bound_tool_outputs(
