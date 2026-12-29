@@ -1,0 +1,47 @@
+id: mcp.lazy-invalid-args-repaired
+version: 1
+description: Local JSON Schema validation in mcp_call_tool rejects missing required arguments via ModelRetry before hitting the remote MCP server, allowing clean self-repair.
+tags: [mcp]
+prompt: Create a Linear issue for the cache fix.
+mcp_eager_threshold: 1
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        input_schema:
+          type: object
+          properties:
+            title:
+              type: string
+          required: [title]
+        result:
+          id: ISS-99
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+turns:
+  - tool_calls:
+      - name: mcp_call_tool
+        args:
+          server: linear
+          tool: create_issue
+          arguments: {}
+  - tool_calls:
+      - name: mcp_call_tool
+        args:
+          server: linear
+          tool: create_issue
+          arguments:
+            title: Cache fix
+  - text: "Created issue ISS-99."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  retry_tools: [mcp_call_tool]
+  tools_executed: [mcp_call_tool, mcp_call_tool, mcp__linear__create_issue]
+  final_text_contains: "ISS-99"

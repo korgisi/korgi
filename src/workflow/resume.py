@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
 )
 
 from src.domain.artifact.models import ArtifactMutationRecord
+from src.mcp.discovery import unwrap_mcp_call
 from src.tools.idempotency import tool_idempotency_key
 from src.workflow.events import (
     artifact_data_part,
@@ -71,16 +72,19 @@ def tool_calls_from_messages(
         if isinstance(message, ModelResponse):
             for part in message.parts:
                 if isinstance(part, ToolCallPart):
+                    display_name, display_input = unwrap_mcp_call(
+                        part.tool_name, jsonable_tool_args(part.args)
+                    )
                     entry = collector.setdefault(
                         part.tool_call_id,
                         {
                             "toolCallId": part.tool_call_id,
-                            "toolName": part.tool_name,
-                            "input": jsonable_tool_args(part.args),
+                            "toolName": display_name,
+                            "input": display_input,
                         },
                     )
-                    entry["toolName"] = part.tool_name
-                    entry["input"] = jsonable_tool_args(part.args)
+                    entry["toolName"] = display_name
+                    entry["input"] = display_input
         elif isinstance(message, ModelRequest):
             for part in message.parts:
                 if (
@@ -252,19 +256,22 @@ def plan_resume(
                     )
                 )
                 continue
-            meta = (tool_metadata or {}).get(call.tool_name)
-            if is_mcp_tool(call.tool_name, meta) and not is_read_only_tool(
-                call.tool_name, meta
+            effective_name, effective_args = unwrap_mcp_call(
+                call.tool_name, jsonable_tool_args(call.args)
+            )
+            meta = (tool_metadata or {}).get(effective_name)
+            if is_mcp_tool(effective_name, meta) and not is_read_only_tool(
+                effective_name, meta
             ):
                 mcp_asks.append(
                     PendingToolRequest(
                         kind="permission",
                         tool_call_id=call.tool_call_id,
-                        tool_name=call.tool_name,
+                        tool_name=effective_name,
                         payload={
-                            "toolName": call.tool_name,
+                            "toolName": effective_name,
                             "toolCallId": call.tool_call_id,
-                            "args": jsonable_tool_args(call.args),
+                            "args": effective_args,
                             "reason": "interrupted_mcp_tool_call",
                         },
                     )

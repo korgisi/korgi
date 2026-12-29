@@ -46,6 +46,7 @@ from src.tools.bots import AskBotResult, ask_bot, list_bots, next_bot_call_chain
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.search_chats import search_chats
@@ -54,6 +55,7 @@ from src.workflow import prompts
 from src.workflow.agents import (
     _context_instructions,
     _current_datetime_with_timezone_prompt,
+    _mcp_directory_instructions,
     hide_incognito_tools,
 )
 from src.workflow.context import build_chat_instructions
@@ -85,6 +87,8 @@ BOT_CONSULT_TOOLS: tuple[Callable[..., Any], ...] = (
     list_bots,
     ask_bot,
     ask_parent,
+    mcp_search_tools,
+    mcp_call_tool,
 )
 
 _bot_consult_agent_singleton: Agent[RunDeps, str | DeferredToolRequests] | None = None
@@ -112,6 +116,7 @@ def bot_consult_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
         )
         agent.instructions(_current_datetime_with_timezone_prompt)
         agent.instructions(_context_instructions)
+        agent.instructions(_mcp_directory_instructions)
         _bot_consult_agent_singleton = agent
     return _bot_consult_agent_singleton
 
@@ -293,6 +298,7 @@ async def run_bot_consult(
     lifecycle.mark_active()
     try:
         child_toolsets = filter_child_toolsets(parent_deps.toolsets, "all")
+        child_mcp_registry = parent_deps.mcp_registry
         child_deps = WorkflowDeps(
             event_queue=asyncio.Queue(),
             abort_event=abort_event,
@@ -322,6 +328,7 @@ async def run_bot_consult(
             stream_event_queue=stream_queue,
             bot_consult_runner=parent_deps.bot_consult_runner,
             toolsets=child_toolsets,
+            mcp_registry=child_mcp_registry,
             data_parts_collector=parent_deps.data_parts_collector,
         )
 

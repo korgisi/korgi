@@ -17,11 +17,13 @@ from src.deps import RunDeps
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.task import SubagentType, ask_parent
 from src.workflow import prompts
 from src.workflow.agents import (
     _current_datetime_with_timezone_prompt,
+    _mcp_directory_instructions,
     hide_incognito_tools,
 )
 from src.workflow.tool_errors import ToolErrorRepair
@@ -48,6 +50,8 @@ SUBAGENT_SPECS: dict[SubagentType, SubagentSpec] = {
             generic_http_fetch,
             retrieve_attachment,
             ask_parent,
+            mcp_search_tools,
+            mcp_call_tool,
         ),
         mcp_mode="all",
         instructions=prompts.SUBAGENT_GENERAL,
@@ -60,6 +64,8 @@ SUBAGENT_SPECS: dict[SubagentType, SubagentSpec] = {
             generic_http_fetch,
             retrieve_attachment,
             ask_parent,
+            mcp_search_tools,
+            mcp_call_tool,
         ),
         mcp_mode="read_only",
         instructions=prompts.SUBAGENT_RESEARCH,
@@ -193,4 +199,5 @@ def subagent_for(agent_type: SubagentType) -> Agent[RunDeps, str | DeferredToolR
         ),
     )
     agent.instructions(_current_datetime_with_timezone_prompt)
+    agent.instructions(_mcp_directory_instructions)
     return agent

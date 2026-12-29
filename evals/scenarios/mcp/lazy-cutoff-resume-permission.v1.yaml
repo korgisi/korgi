@@ -1,0 +1,38 @@
+id: mcp.lazy-cutoff-resume-permission
+version: 1
+description: A cut-off non-read-only mcp_call_tool call pauses in waiting_input on resume with a permission request showing the unwrapped native mcp__<slug>__<tool> identity.
+tags: [mcp, recovery, critical]
+prompt: Create a Linear issue.
+resume: true
+mcp_eager_threshold: 1
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+resume_messages:
+  - role: user
+    text: "Create a Linear issue."
+  - role: assistant
+    tool_calls:
+      - id: tc-lazy-write
+        name: mcp_call_tool
+        args:
+          server: linear
+          tool: create_issue
+          arguments:
+            title: Urgent fix
+turns:
+  - text: "Should not run before permission is granted."
+expect:
+  status: waiting_input
+  model_calls: 0
+  tools_executed: []
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__create_issue]
