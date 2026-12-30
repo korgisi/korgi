@@ -3,7 +3,7 @@ against Postgres in `test_chat_admission_db.py`."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from src.core import messages as messages_mod
 from src.core.file_access import is_file_row_key
@@ -84,7 +84,13 @@ class TestClaimUploads(unittest.IsolatedAsyncioTestCase):
             messages_mod.FileRepository, "claim_for_chat", AsyncMock(return_value=True)
         ) as claim:
             claimed = await claim_uploads(messages, "c1", "u1")
-        claim.assert_awaited_once_with(s3_key="uploads/a", user_id="u1", chat_id="c1")
+        self.assertEqual(
+            claim.await_args_list,
+            [
+                call(s3_key="uploads/a", user_id="u1", chat_id="c1"),
+                call(s3_key="generated/c", user_id="u1", chat_id="c1"),
+            ],
+        )
         self.assertEqual(claimed[0]["parts"][1]["s3Key"], "uploads/a")
         self.assertNotIn("s3Key", claimed[0]["parts"][2])
         # The caller's messages are left untouched.
