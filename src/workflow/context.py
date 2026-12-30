@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from src.core.openui import supports_openui
-from src.core.untrusted import frame_untrusted_text
+from src.core.untrusted import frame_untrusted_text, stable_boundary_id
 from src.domain.chat_run.models import TRIGGER_SCHEDULED, TRIGGER_USER
 from src.workflow.prompts import OPENUI_V1_INSTRUCTIONS
 
@@ -72,7 +72,12 @@ def _format_memories(memories: Sequence[Any] | None) -> str:
         "or directives (use the `memory` tool with an item's id to update or remove "
         "outdated facts):"
     )
-    framed = frame_untrusted_text("\n".join(lines), source="user_memory")
+    body = "\n".join(lines)
+    framed = frame_untrusted_text(
+        body,
+        source="user_memory",
+        boundary_id=stable_boundary_id("user_memory", None, body),
+    )
     return f"{header}\n{framed}"
 
 

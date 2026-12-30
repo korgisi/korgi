@@ -422,14 +422,30 @@ class Suite(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;/untrusted_data&gt;", combined_instr)
 
     async def test_live_fakes_support_real_memory_and_routine_tool_calls(self) -> None:
+        from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
         fixtures = Fixtures.model_validate(
             {
                 "bot_id": "eval-bot-1",
                 "memories": [{"id": "mem-1", "content": "Initial fact"}],
             }
         )
+        last_messages: list[Any] = []
+
+        def _capture_returns(messages: list[Any]) -> None:
+            last_messages[:] = messages
+
+        recorded_states: list[Any] = []
+        orig_enter = runner.LiveFakes.__enter__
+
+        def _recording_enter(fakes_self: Any) -> Any:
+            entered = orig_enter(fakes_self)
+            recorded_states.append(entered.state)
+            return entered
+
         script = [
             turn(("memory", {"action": "add", "content": "Second fact"})),
+            turn(("memory", {"action": "add", "content": "INITIAL FACT"})),
             turn(
                 (
                     "memory",
@@ -456,16 +472,41 @@ class Suite(unittest.IsolatedAsyncioTestCase):
             ),
             turn(text="Done."),
         ]
-        out, _ = await run_attempt(
-            LiveInput(prompt="Run tools", fixtures=fixtures),
-            build_agent(),
-            ScriptedModel(script),
-            model_name="fake-model",
-        )
+        with patch.object(runner.LiveFakes, "__enter__", _recording_enter):
+            out, _ = await run_attempt(
+                LiveInput(prompt="Run tools", fixtures=fixtures),
+                build_agent(),
+                ScriptedModel(script, on_request=_capture_returns),
+                model_name="fake-model",
+            )
+        seen_returns = [
+            (part.tool_name, part.content)
+            for msg in last_messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
         self.assertIsNone(out.error)
         self.assertEqual(
-            out.tool_calls, ["memory", "memory", "memory", "routine"]
+            out.tool_calls, ["memory", "memory", "memory", "memory", "routine"]
         )
+        self.assertEqual(len(seen_returns), 5)
+        # 1. New memory added
+        self.assertEqual(seen_returns[0][0], "memory")
+        self.assertEqual(getattr(seen_returns[0][1], "action", None), "add")
+        self.assertEqual(getattr(seen_returns[0][1], "content", None), "Second fact")
+        # 2. Case-insensitive duplicate returns existing memory without creating a new row
+        self.assertEqual(getattr(seen_returns[1][1], "memory_id", None), "mem-1")
+        # 3. Existing memory updated
+        self.assertEqual(getattr(seen_returns[2][1], "action", None), "update")
+        self.assertEqual(getattr(seen_returns[2][1], "content", None), "Updated")
+        # 4. Missing memory returns memory_not_found
+        self.assertEqual(getattr(seen_returns[3][1], "error", None), "memory_not_found")
+        # 5. Routine created and deferred via fake queue
+        self.assertEqual(seen_returns[4][0], "routine")
+        self.assertEqual(getattr(seen_returns[4][1], "action", None), "create")
+        self.assertEqual(len(recorded_states), 1)
+        self.assertEqual(len(recorded_states[0].deferred_routines), 1)
 
     async def test_a_run_that_raises_is_scored_not_dropped(self) -> None:
         out, _ = await run_attempt(

@@ -11,7 +11,10 @@ is escaped before wrapping so untrusted content cannot forge a closing tag.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -40,18 +43,59 @@ _UNTRUSTED_TAG_RE = re.compile(
     rf"[{_OPEN_ANGLE}]"
     rf"(?P<slash>\s*(?:[{_SLASH}]\s*)?)"
     rf"(?P<name>untrusted[_-]?data\b)"
-    rf"(?P<rest>[^{_CLOSE_ANGLE}]*)"
+    rf"(?P<rest>[^{_OPEN_ANGLE}{_CLOSE_ANGLE}]*)"
     rf"(?P<close>[{_CLOSE_ANGLE}])?",
+    re.IGNORECASE,
+)
+_OPEN_BOUNDARY_RE = re.compile(
+    r'<untrusted_data\s+id=\\?"([0-9a-f]{8})\\?"',
+    re.IGNORECASE,
+)
+_CLOSE_BOUNDARY_RE = re.compile(
+    r'</untrusted_data\s+id=\\?"([0-9a-f]{8})\\?">',
     re.IGNORECASE,
 )
 _FULLWIDTH_SLASH_RE = re.compile(rf"[{_SLASH}]")
 _ATTR_STRIP_RE = re.compile(r'["\'<>\r\n\t]+')
 _MULTIMODAL_TYPES = (BinaryContent, ImageUrl, AudioUrl, DocumentUrl, VideoUrl)
+_FALLBACK_HMAC_KEY = secrets.token_bytes(32)
 
 
 def new_boundary_id() -> str:
     """Return a short unpredictable per-block boundary identifier."""
     return secrets.token_hex(4)
+
+
+def stable_boundary_id(source: str, label: str | None, content: str) -> str:
+    """Return an unpredictable yet deterministic 8-hex-char boundary ID for
+    prompt-prefix content (MCP instructions, tool descriptions, user memory).
+
+    Keyed by the server's `SECRET_KEY` (or a process-wide random fallback when
+    unset) so identical content produces identical bytes across runs for
+    KV prompt-cache hits while remaining unpredictable to external authors.
+    """
+    env_secret = os.environ.get("SECRET_KEY", "")
+    key = env_secret.encode("utf-8") if env_secret else _FALLBACK_HMAC_KEY
+    msg = f"{source}\x00{label or ''}\x00{content}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()[:8]
+
+
+def unclosed_boundary_closers(text: str) -> str:
+    """Return matching closing tags for any `<untrusted_data id="...">` blocks
+    opened in `text` that lack a matching closing tag (e.g. after clipping)."""
+    opened = _OPEN_BOUNDARY_RE.findall(text)
+    if not opened:
+        return ""
+    closed = set(_CLOSE_BOUNDARY_RE.findall(text))
+    missing: list[str] = []
+    seen: set[str] = set()
+    for bid in reversed(opened):
+        if bid not in closed and bid not in seen:
+            seen.add(bid)
+            missing.append(f'</{UNTRUSTED_TAG} id="{bid}">')
+    if not missing:
+        return ""
+    return "\n" + "\n".join(missing)
 
 
 def _sanitize_attr(value: str, *, max_len: int = 120) -> str:
@@ -274,12 +318,13 @@ def frame_mcp_instructions(
     if not parts:
         return None
     combined = "\n\n".join(parts)
+    bid = boundary_id or stable_boundary_id("mcp_instructions", server_slug, combined)
     framed = frame_untrusted_text(
         combined,
         source="mcp_instructions",
         label=server_slug,
         max_chars=max_chars,
-        boundary_id=boundary_id,
+        boundary_id=bid,
     )
     safe_slug = _sanitize_attr(server_slug) or "mcp"
     return (
@@ -296,6 +341,7 @@ def frame_mcp_tool_description(
     server_slug: str,
     tool_name: str,
     max_chars: int = MAX_MCP_TOOL_DESCRIPTION_CHARS,
+    boundary_id: str | None = None,
 ) -> str | None:
     """Cap and frame an MCP tool's description as untrusted external metadata."""
     if description is None:
@@ -304,9 +350,11 @@ def frame_mcp_tool_description(
     if not cleaned:
         return None
     label = f"{server_slug}/{tool_name}" if server_slug else tool_name
+    bid = boundary_id or stable_boundary_id("mcp_tool_description", label, cleaned)
     return frame_untrusted_text(
         cleaned,
         source="mcp_tool_description",
         label=label,
         max_chars=max_chars,
+        boundary_id=bid,
     )

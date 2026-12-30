@@ -140,6 +140,7 @@ from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
 from src.workflow.context import build_chat_instructions, build_scheduled_trigger_prompt
 from src.workflow.events import emit_artifact, record_data_part
 from src.workflow.faults import NO_FAULTS
+from src.workflow.goal_progress import segment_made_progress
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.history import prepare_chat_history
 from src.workflow.loop import run_step_loop
@@ -287,6 +288,7 @@ class ScenarioRun:
     goal_verified: bool = False
     goal_completion_summary: str | None = None
     goal_verifier_calls: int = 0
+    segment_made_progress: bool = False
     compaction_events: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -2129,6 +2131,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     if "deps" in current:
         run.goal_verified = bool(current["deps"].goal_verified)
         run.goal_completion_summary = current["deps"].goal_completion_summary
+    if result is not None:
+        run.segment_made_progress = segment_made_progress(result.messages)
         run.data_parts = list(current["deps"].data_parts_collector)
     run.child_tools_executed = child_executed
     child_retries: list[str] = []
@@ -2436,6 +2440,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         )
     compare("goal_verified", run.goal_verified)
     compare("goal_verifier_calls", run.goal_verifier_calls)
+    compare("segment_made_progress", run.segment_made_progress)
     compare("goal_completion_summary", run.goal_completion_summary)
     contains("error_contains", run.error)
     contains("interrupted_error_contains", run.interrupted_error)

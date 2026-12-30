@@ -73,12 +73,13 @@ class _FakeMemoryStore:
         source_chat_id: str | None = None,
         memory_id: str | None = None,
     ) -> AddMemoryResult:
+        chosen_id = memory_id or f"mem-{len(self._rows) + 1}"
+        normalized = content.strip().lower()
+        for existing in self._rows:
+            if existing.id == chosen_id or existing.content.strip().lower() == normalized:
+                return AddMemoryResult(memory=existing, created=False)
         if len(self._rows) >= max_memories:
             return AddMemoryResult(memory=None, created=False, limit_reached=True)
-        chosen_id = memory_id or f"mem-{len(self._rows) + 1}"
-        for existing in self._rows:
-            if existing.id == chosen_id or existing.content == content:
-                return AddMemoryResult(memory=existing, created=False)
         row = SimpleNamespace(id=chosen_id, content=content)
         self._rows.append(row)
         self._state.memory_writes.append({"action": "add", "id": chosen_id, "content": content})

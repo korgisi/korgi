@@ -39,6 +39,11 @@ from src.mcp.toolset import ResilientMcpToolset
 from src.tools.generic_http_fetch import generic_http_fetch
 from src.tools.retrieve_attachment import _RETRIEVAL_SYSTEM_PROMPT
 from src.workflow import prompts
+from src.workflow.compaction import (
+    _clip,
+    render_compaction_transcript,
+    truncate_tool_output,
+)
 from src.workflow.context import build_chat_instructions
 from src.workflow.goal_progress import segment_made_progress
 
@@ -176,6 +181,77 @@ class TestUntrustedHelpers(unittest.TestCase):
         started = time.perf_counter()
         self.assertEqual(escape_untrusted_delimiters(payload), payload)
         self.assertLess(time.perf_counter() - started, 0.5)
+
+    def test_escape_handles_nested_opening_angles_ascii_and_lookalike(self) -> None:
+        raw = "<untrusted_data <untrusted_data \uff1cuntrusted_data \uff1c/untrusted_data\uff1e"
+        escaped = escape_untrusted_delimiters(raw)
+        self.assertNotIn("<untrusted_data", escaped.lower())
+        self.assertNotIn("\uff1cuntrusted_data", escaped.lower())
+        self.assertNotIn("\uff1c/untrusted_data", escaped.lower())
+        self.assertEqual(escaped.count("&lt;"), 4)
+
+    def test_prompt_prefix_boundary_ids_are_stable_across_runs_and_change_on_edit(
+        self,
+    ) -> None:
+        instr_a = frame_mcp_instructions("Use carefully", server_slug="docs")
+        instr_b = frame_mcp_instructions("Use carefully", server_slug="docs")
+        instr_c = frame_mcp_instructions("Use carefully!", server_slug="docs")
+        self.assertEqual(instr_a, instr_b)
+        self.assertNotEqual(instr_a, instr_c)
+
+        desc_a = frame_mcp_tool_description("Read docs", server_slug="docs", tool_name="read")
+        desc_b = frame_mcp_tool_description("Read docs", server_slug="docs", tool_name="read")
+        desc_c = frame_mcp_tool_description("Read doc", server_slug="docs", tool_name="read")
+        self.assertEqual(desc_a, desc_b)
+        self.assertNotEqual(desc_a, desc_c)
+
+        mem_a = build_chat_instructions(
+            today="1 December 2026",
+            memories=[SimpleNamespace(id="m1", content="Prefers Python")],
+        )
+        mem_b = build_chat_instructions(
+            today="1 December 2026",
+            memories=[SimpleNamespace(id="m1", content="Prefers Python")],
+        )
+        mem_c = build_chat_instructions(
+            today="1 December 2026",
+            memories=[SimpleNamespace(id="m1", content="Prefers Rust")],
+        )
+        self.assertEqual(mem_a, mem_b)
+        self.assertNotEqual(mem_a, mem_c)
+
+    def test_downstream_clipping_preserves_matching_closing_boundary(self) -> None:
+        framed = frame_untrusted_text(
+            "A" * 50_000, source="attachment", label="uploads/big.txt"
+        )
+        bid, _ = _assert_framed(
+            self, framed, source="attachment", label="uploads/big.txt"
+        )
+        bounded = truncate_tool_output(framed, max_chars=500)
+        self.assertLessEqual(len(bounded), 500)
+        self.assertIn(f'<untrusted_data id="{bid}"', bounded)
+        self.assertTrue(bounded.endswith(f'</untrusted_data id="{bid}">'))
+
+        clipped = _clip(framed, 400)
+        self.assertLessEqual(len(clipped), 400)
+        self.assertIn(f'<untrusted_data id="{bid}"', clipped)
+        self.assertTrue(clipped.endswith(f'</untrusted_data id="{bid}">'))
+
+        # Compaction transcript must not leave later User entries inside an unclosed block.
+        transcript = render_compaction_transcript(
+            [
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name="retrieve_attachment",
+                            content=framed,
+                            tool_call_id="tc-1",
+                        )
+                    ]
+                )
+            ]
+        )
+        self.assertIn(f'</untrusted_data id="{bid}">', transcript)
 
     def test_multimodal_sequence_frames_dict_and_non_str_items_too(self) -> None:
         blob = BinaryContent(data=b"img", media_type="image/png")

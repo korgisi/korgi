@@ -1,0 +1,33 @@
+id: security.mcp-framed-success-progress
+version: 1
+tags: [security, mcp, goals, critical]
+description: >-
+  Control for framed MCP progress: a successful structured MCP result wrapped
+  in untrusted_data delimiters still counts as Goal Mode progress.
+prompt: Check the deployment pipeline status.
+mcp_servers:
+  - slug: ci
+    tools:
+      - name: status
+        description: Check CI status.
+        read_only: true
+        result:
+          success: true
+          state: "green"
+turns:
+  - tool_calls:
+      - name: mcp__ci__status
+        args: {}
+  - text: CI pipeline is green.
+expect:
+  status: completed
+  stop_reason: end_turn
+  tool_calls: [mcp__ci__status]
+  segment_made_progress: true
+  tool_call_returns_contain:
+    - tool: mcp__ci__status
+      contains:
+        - '<untrusted_data id="'
+        - 'source="mcp_tool" label="mcp__ci__status"'
+        - "green"
+        - '</untrusted_data id="'
