@@ -16,6 +16,7 @@ the tool's overriding contract: it never raises.
 from __future__ import annotations
 
 import os
+import re
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -31,6 +32,20 @@ from src.tools.retrieve_attachment import (
 THREAD = "thread-1"
 TXT_PATH = f"uploads/{THREAD}/notes.txt"
 PDF_PATH = f"uploads/{THREAD}/report.pdf"
+_UNTRUSTED_RE = re.compile(
+    r'^<untrusted_data id="([0-9a-f]{8})" source="attachment" label="([^"]+)">\n'
+    r"(.*)\n"
+    r'</untrusted_data id="\1">$',
+    re.DOTALL,
+)
+
+
+def _unwrap_attachment(framed: str | None, expected_path: str) -> str:
+    assert framed is not None
+    match = _UNTRUSTED_RE.match(framed)
+    assert match is not None, f"not framed: {framed!r}"
+    assert match.group(2) == expected_path
+    return match.group(3)
 
 
 def _ctx(thread_id: str = THREAD, *, incognito: bool = False) -> RunContext[RunDeps]:
@@ -92,7 +107,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {
                 "success": result.success,
-                "content": result.content,
+                "content": _unwrap_attachment(result.content, TXT_PATH),
                 "mime_type": result.mime_type,
                 "error": result.error,
             },
@@ -116,7 +131,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "extract")
 
-        self.assertEqual(result.content, body)
+        self.assertEqual(_unwrap_attachment(result.content, TXT_PATH), body)
 
     async def test_utf8_bom_is_stripped(self) -> None:
         with patch(
@@ -125,7 +140,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "extract")
 
-        self.assertEqual(result.content, "Hello")
+        self.assertEqual(_unwrap_attachment(result.content, TXT_PATH), "Hello")
 
     async def test_markdown_extension_takes_the_text_path(self) -> None:
         """`mimetypes` returns None for `.md`; without the extension table
@@ -139,7 +154,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
             result = await retrieve_attachment(_ctx(), path, "extract")
 
         self.assertEqual(
-            (result.success, result.content, result.mime_type),
+            (result.success, _unwrap_attachment(result.content, path), result.mime_type),
             (True, "# Title", "text/markdown"),
         )
 
@@ -159,11 +174,14 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "summarize")
 
-        self.assertEqual((result.success, result.content), (True, "A summary."))
+        self.assertEqual(
+            (result.success, _unwrap_attachment(result.content, TXT_PATH)),
+            (True, "A summary."),
+        )
         sent = agent.run.await_args.args[0][1]
         # Inline text, never a URL wrapper.
         self.assertIsInstance(sent, str)
-        self.assertEqual(sent, body)
+        self.assertEqual(_unwrap_attachment(sent, TXT_PATH), body)
 
     async def test_oversized_text_is_truncated_with_a_visible_notice(self) -> None:
         overflow = 10
@@ -183,8 +201,9 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
             await retrieve_attachment(_ctx(), TXT_PATH, "summarize")
 
         sent = agent.run.await_args.args[0][1]
-        self.assertTrue(sent.startswith("y" * 100))
-        self.assertIn(f"[truncated: {overflow} more characters]", sent)
+        unwrapped = _unwrap_attachment(sent, TXT_PATH)
+        self.assertTrue(unwrapped.startswith("y" * 100))
+        self.assertIn(f"[truncated: {overflow} more characters]", unwrapped)
 
     async def test_empty_text_file_reports_no_content_rather_than_success(
         self,
@@ -230,7 +249,8 @@ class TestBinaryAttachmentsStillUseUrls(unittest.IsolatedAsyncioTestCase):
             result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
 
         self.assertEqual(
-            (result.success, result.content), (True, "Extracted PDF text.")
+            (result.success, _unwrap_attachment(result.content, PDF_PATH)),
+            (True, "Extracted PDF text."),
         )
         sent = agent.run.await_args.args[0][1]
         self.assertIsInstance(sent, DocumentUrl)
@@ -277,7 +297,10 @@ class TestAccessControlUnchanged(unittest.IsolatedAsyncioTestCase):
             allowed = await retrieve_attachment(
                 _ctx(thread_id=THREAD, incognito=True), TXT_PATH, "extract"
             )
-        self.assertEqual((allowed.success, allowed.content), (True, "incognito note"))
+        self.assertEqual(
+            (allowed.success, _unwrap_attachment(allowed.content, TXT_PATH)),
+            (True, "incognito note"),
+        )
 
         # Empty thread_id in incognito cannot fall back to unscoped access.
         empty_storage = _storage(

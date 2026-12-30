@@ -546,8 +546,12 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
                 arguments={"query": "b"},
             ),
         )
-        self.assertTrue(res_a["ok"])
-        self.assertTrue(res_b["ok"])
+        self.assertIsInstance(res_a, str)
+        self.assertIsInstance(res_b, str)
+        self.assertIn('source="mcp_tool" label="mcp__parallel__search">', res_a)
+        self.assertIn('"ok": true', res_a)
+        self.assertIn('source="mcp_tool" label="mcp__parallel__extract">', res_b)
+        self.assertIn('"ok": true', res_b)
         self.assertEqual((client.enters, client.exits), (2, 1))
         self.assertTrue(client.is_running)
 

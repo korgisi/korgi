@@ -40,13 +40,17 @@ from src.core.run_limits import RunLimits
 from src.deps import RunDeps
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
+from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.memory import memory
 from src.tools.retrieve_attachment import retrieve_attachment
+from src.tools.routines import routine
 from src.tools.schedule_follow_up import schedule_follow_up
 from src.workflow import prompts
 from src.workflow.agents import (
     _context_instructions,
     _current_datetime_with_timezone_prompt,
 )
+from src.workflow.context import build_chat_instructions
 from src.workflow.loop import run_step_loop
 from src.workflow.payloads import total_tokens, usage_totals
 from src.workflow.run_record import run_cost_usd
@@ -58,6 +62,9 @@ EVAL_TOOLS = [
     get_current_datetime,
     schedule_follow_up,
     retrieve_attachment,
+    memory,
+    routine,
+    generic_http_fetch,
 ]
 
 ModelFactory = Callable[[str], Any]
@@ -161,22 +168,29 @@ async def run_attempt(
     """One run of the step loop on `model`. A run that raises is returned with
     `error` set, so it is scored and counted instead of dropped."""
     run_id = f"eval-{uuid.uuid4().hex[:8]}"
-    deps = WorkflowDeps(
-        event_queue=asyncio.Queue(),
-        abort_event=asyncio.Event(),
-        thread_id=run_id,
-        resource_id="eval-user",
-        prompt=inputs.prompt,
-        context_instructions="",
-        final_text_collector=[],
-        tool_calls_collector={},
-        timezone=inputs.timezone,
-        run_id=run_id,
-        limits=limits,
+    context_instructions = (
+        build_chat_instructions(memories=inputs.fixtures.memories)
+        if inputs.fixtures.memories
+        else ""
     )
     result = None
     error: str | None = None
     with LiveFakes(inputs.fixtures) as fakes, agent.override(model=model):
+        deps = WorkflowDeps(
+            event_queue=asyncio.Queue(),
+            abort_event=asyncio.Event(),
+            thread_id=run_id,
+            resource_id="eval-user",
+            bot_id=inputs.fixtures.bot_id,
+            prompt=inputs.prompt,
+            context_instructions=context_instructions,
+            final_text_collector=[],
+            tool_calls_collector={},
+            timezone=inputs.timezone,
+            run_id=run_id,
+            limits=limits,
+            toolsets=fakes.mcp_toolsets,
+        )
         try:
             result = await run_step_loop(
                 deps,

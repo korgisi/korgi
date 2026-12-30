@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
+from src.core.untrusted import unwrap_untrusted_for_ui
 from src.mcp.discovery import unwrap_mcp_call
 from src.workflow.streaming import stream_model_text as stream_model_text
 
@@ -430,11 +431,11 @@ def jsonable_tool_output(part: ToolReturnPart | RetryPromptPart) -> object:
     try:
         items = part.content_items(mode="jsonable")
     except Exception:  # noqa: BLE001 — fall back to a string on any serialiser issue
-        return part.model_response_str()
+        return unwrap_untrusted_for_ui(part.model_response_str())
     # Unwrap single-item lists to match how the model sees the return.
     if len(items) == 1:
-        return items[0]
-    return items
+        return unwrap_untrusted_for_ui(items[0])
+    return unwrap_untrusted_for_ui(items)
 
 
 async def stream_tool_events(

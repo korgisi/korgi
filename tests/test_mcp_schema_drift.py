@@ -102,7 +102,9 @@ class TestPinnedRetrievalModel(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertTrue(result.success)
-        self.assertEqual(result.content, "extracted summary")
+        self.assertIn('source="attachment" label="uploads/thread-1/report.pdf">', result.content or "")
+        self.assertIn("extracted summary", result.content or "")
+        self.assertIn('</untrusted_data id="', result.content or "")
         get_agent.assert_called_once_with("openrouter:google/gemini-3.8-flash")
         self.assertEqual(len(deps.usage_collector), 1)
         self.assertEqual(
@@ -278,7 +280,9 @@ class TestResilientToolsetSchemaDriftGate(unittest.IsolatedAsyncioTestCase):
                 self._make_ctx(approved=True),
                 tools[namespaced],
             )
-            self.assertEqual(res, {"ok": True})
+            self.assertIsInstance(res, str)
+            self.assertIn('source="mcp_tool" label="mcp__docs__search_docs">', res)
+            self.assertIn('"ok": true', res)
             self.assertEqual(approved_tools, ["search_docs"])
             self.assertEqual(len(wrapped.calls), 1)
 
@@ -289,7 +293,9 @@ class TestResilientToolsetSchemaDriftGate(unittest.IsolatedAsyncioTestCase):
                 self._make_ctx(approved=False),
                 tools[namespaced],
             )
-            self.assertEqual(res2, {"ok": True})
+            self.assertIsInstance(res2, str)
+            self.assertIn('source="mcp_tool" label="mcp__docs__search_docs">', res2)
+            self.assertIn('"ok": true', res2)
             self.assertEqual(len(wrapped.calls), 2)
 
     async def test_live_baseline_mismatch_blocks_after_cache_invalidation_and_in_child_runs(

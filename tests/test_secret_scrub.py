@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import unittest
 from typing import Any, Self
@@ -26,6 +27,20 @@ from src.mcp.toolset import ResilientMcpToolset
 from src.tools.generic_http_fetch import generic_http_fetch
 
 _ANY_VALIDATOR = SchemaValidator({"type": "any"})
+_FRAMED_MCP_RE = re.compile(
+    r'^<untrusted_data id="([0-9a-f]{8})" source="mcp_tool" label="([^"]+)">\n'
+    r"(.*)\n"
+    r'</untrusted_data id="\1">$',
+    re.DOTALL,
+)
+
+
+def _unwrap_mcp(framed: Any, expected_label: str) -> str:
+    assert isinstance(framed, str), f"expected framed str, got {type(framed).__name__}"
+    match = _FRAMED_MCP_RE.match(framed)
+    assert match is not None, f"not validly framed: {framed!r}"
+    assert match.group(2) == expected_label
+    return match.group(3)
 
 
 class _StaticMcpClient(AbstractToolset[Any]):
@@ -248,8 +263,9 @@ class TestMcpToolReturnScrubbing(unittest.IsolatedAsyncioTestCase):
             )
         self.assertNotIn(secret, str(result))
         self.assertNotIn(refreshed, str(result))
-        self.assertEqual(result["items"][1:], [42, True])
-        self.assertIn("key-[REDACTED]", result)
+        unwrapped = json.loads(_unwrap_mcp(result, "mcp__tavily__search"))
+        self.assertEqual(unwrapped["items"][1:], [42, True])
+        self.assertIn("key-[REDACTED]", unwrapped)
 
         # ToolReturn dataclass is scrubbed while binary bytes remain intact.
         binary = BinaryContent(data=b"\x89PNG\r\n", media_type="image/png")
@@ -273,8 +289,14 @@ class TestMcpToolReturnScrubbing(unittest.IsolatedAsyncioTestCase):
                 tools["mcp__tavily__search"],
             )
         self.assertIsInstance(tr_result, ToolReturn)
-        self.assertEqual(tr_result.return_value, "raw [REDACTED]")
-        self.assertEqual(tr_result.content[0], "inline [REDACTED]")
+        self.assertEqual(
+            _unwrap_mcp(tr_result.return_value, "mcp__tavily__search"),
+            "raw [REDACTED]",
+        )
+        self.assertEqual(
+            _unwrap_mcp(tr_result.content[0], "mcp__tavily__search"),
+            "inline [REDACTED]",
+        )
         self.assertEqual(tr_result.content[1].data, b"\x89PNG\r\n")
         self.assertEqual(tr_result.metadata, {"trace": "[REDACTED]"})
 
@@ -313,11 +335,12 @@ class TestMcpToolReturnScrubbing(unittest.IsolatedAsyncioTestCase):
                 None,  # type: ignore[arg-type]
                 tools["mcp__tavily__search"],
             )
-        self.assertNotIn("demo", result["prose"])
-        self.assertNotIn("tail", result["prose"])
-        self.assertEqual(result["content_type"], "application/json")
-        self.assertEqual(result["[REDACTED]"], "first")
-        self.assertEqual(result["[REDACTED]_2"], "second")
+        unwrapped = json.loads(_unwrap_mcp(result, "mcp__tavily__search"))
+        self.assertNotIn("demo", unwrapped["prose"])
+        self.assertNotIn("tail", unwrapped["prose"])
+        self.assertEqual(unwrapped["content_type"], "application/json")
+        self.assertEqual(unwrapped["[REDACTED]"], "first")
+        self.assertEqual(unwrapped["[REDACTED]_2"], "second")
 
 
 if __name__ == "__main__":

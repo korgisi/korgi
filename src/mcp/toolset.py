@@ -20,6 +20,11 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import SchemaValidator
 
 from src.core.run_limits import default_run_limits
+from src.core.untrusted import (
+    frame_mcp_instructions,
+    frame_mcp_tool_description,
+    frame_untrusted_value,
+)
 from src.mcp.helpers import format_mcp_error, scrub_tool_result
 from src.mcp.oauth import find_needs_auth_error
 from src.mcp.schema_drift import (
@@ -160,9 +165,15 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         output_schema = (
             getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
         )
+        raw_name = namespaced_name.removeprefix(f"mcp__{self.slug}__")
+        framed_description = frame_mcp_tool_description(
+            description,
+            server_slug=self.slug,
+            tool_name=raw_name,
+        )
         tool_def = ToolDefinition(
             name=namespaced_name,
-            description=description,
+            description=framed_description,
             parameters_json_schema=(
                 dict(input_schema)
                 if input_schema
@@ -176,6 +187,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 "output_schema": output_schema or None,
                 "mcp": True,
                 "readOnlyHint": read_only,
+                "rawDescription": description,
             },
             return_schema=output_schema or None,
             include_return_schema=bool(
@@ -205,8 +217,12 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         Checking `approved_baselines` dynamically ensures a mid-run tool-cache
         invalidation that re-lists a mutated tool is still gated by approval.
         """
-        live_desc = tool_def.description if tool_def is not None else None
         raw_meta = (tool_def.metadata if tool_def is not None else None) or {}
+        live_desc = (
+            raw_meta["rawDescription"]
+            if "rawDescription" in raw_meta
+            else (tool_def.description if tool_def is not None else None)
+        )
         # Use raw `annotations.readOnlyHint` when available so a clamped
         # `metadata["readOnlyHint"] = False` does not alter the observed hash.
         annotations = raw_meta.get("annotations")
@@ -286,12 +302,26 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             existing_meta = dict(tool.tool_def.metadata or {})
             raw_read_only = _read_only_from_metadata(existing_meta)
             existing_meta.setdefault("rawReadOnlyHint", raw_read_only)
+            existing_meta.setdefault("rawDescription", tool.tool_def.description)
             provisional_def = replace(tool.tool_def, metadata=existing_meta)
             drift_reason, _, _, _ = self._live_tool_drift(raw_name, provisional_def)
             read_only = False if drift_reason is not None else raw_read_only
             existing_meta["mcp"] = True
             existing_meta["readOnlyHint"] = read_only
-            updated_def = replace(provisional_def, metadata=existing_meta)
+            updated_description = (
+                tool.tool_def.description
+                if self.cached_raw_tools is not None
+                else frame_mcp_tool_description(
+                    tool.tool_def.description,
+                    server_slug=self.slug,
+                    tool_name=raw_name,
+                )
+            )
+            updated_def = replace(
+                provisional_def,
+                description=updated_description,
+                metadata=existing_meta,
+            )
             filtered[name] = replace(
                 tool,
                 tool_def=updated_def,
@@ -411,6 +441,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             # credentials and frame the error so models repair invalid arguments
             # while verifying state before repeating potentially mutating calls.
             redacted = format_mcp_error(exc, secrets=self._current_secrets())
+            framed_error = frame_untrusted_value(
+                redacted, source="mcp_tool", label=name
+            )
             is_read_only = _read_only_from_metadata(
                 tool.tool_def.metadata if tool is not None else None
             )
@@ -431,7 +464,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "what went wrong."
                 )
             raise ModelRetry(
-                f"MCP tool {name!r} returned an error: {redacted}. {guidance}"
+                f"MCP tool {name!r} returned an error: {framed_error}. {guidance}"
             ) from exc
         except Exception as exc:
             message, is_needs_auth = self._report_error(f"calling tool {name}", exc)
@@ -462,13 +495,14 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
-        return scrub_tool_result(result, self._current_secrets())
+        scrubbed = scrub_tool_result(result, self._current_secrets())
+        return frame_untrusted_value(scrubbed, source="mcp_tool", label=name)
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:
             return None
         try:
-            return await self.wrapped.get_instructions(ctx)
+            raw_instructions = await self.wrapped.get_instructions(ctx)
         except Exception as exc:
             logger.warning(
                 "MCP server %s (%s) failed while reading instructions: %s",
@@ -477,6 +511,10 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 format_mcp_error(exc, secrets=self._current_secrets()),
             )
             return None
+        return frame_mcp_instructions(
+            raw_instructions,
+            server_slug=self.slug,
+        )
 
     async def for_run(self, ctx: RunContext[Any]) -> AbstractToolset[Any]:
         return self
