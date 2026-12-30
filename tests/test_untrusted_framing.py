@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import unittest
@@ -21,6 +22,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_core import SchemaValidator
 
+from src.core.secrets import configure_secrets
 from src.core.untrusted import (
     MAX_MCP_INSTRUCTIONS_CHARS,
     MAX_MCP_TOOL_DESCRIPTION_CHARS,
@@ -29,6 +31,7 @@ from src.core.untrusted import (
     frame_mcp_tool_description,
     frame_untrusted_text,
     frame_untrusted_value,
+    stable_boundary_id,
 )
 from src.mcp.discovery import (
     LazyMcpRegistry,
@@ -219,6 +222,25 @@ class TestUntrustedHelpers(unittest.TestCase):
         )
         self.assertEqual(mem_a, mem_b)
         self.assertNotEqual(mem_a, mem_c)
+
+    def test_stable_boundary_id_uses_configured_secret_store_without_env_var(
+        self,
+    ) -> None:
+        key_a = "a" * 32
+        key_b = "b" * 32
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SECRET_KEY", None)
+                configure_secrets(key_a)
+                bid_a1 = stable_boundary_id("user_memory", None, "Prefers Python")
+                bid_a2 = stable_boundary_id("user_memory", None, "Prefers Python")
+                self.assertEqual(bid_a1, bid_a2)
+
+                configure_secrets(key_b)
+                bid_b = stable_boundary_id("user_memory", None, "Prefers Python")
+                self.assertNotEqual(bid_a1, bid_b)
+        finally:
+            configure_secrets(None)
 
     def test_downstream_clipping_preserves_matching_closing_boundary(self) -> None:
         framed = frame_untrusted_text(

@@ -30,6 +30,8 @@ from pydantic_ai.messages import (
     VideoUrl,
 )
 
+from src.core.secrets import get_boundary_hmac_key
+
 UNTRUSTED_TAG = "untrusted_data"
 
 MAX_MCP_INSTRUCTIONS_CHARS = 2_000
@@ -70,12 +72,16 @@ def stable_boundary_id(source: str, label: str | None, content: str) -> str:
     """Return an unpredictable yet deterministic 8-hex-char boundary ID for
     prompt-prefix content (MCP instructions, tool descriptions, user memory).
 
-    Keyed by the server's `SECRET_KEY` (or a process-wide random fallback when
-    unset) so identical content produces identical bytes across runs for
-    KV prompt-cache hits while remaining unpredictable to external authors.
+    Keyed from the configured `SecretStore` (HKDF-derived from `SECRET_KEY`,
+    falling back to `SECRET_KEY` in `os.environ` or a process-wide random key
+    when unconfigured) so identical content produces identical bytes across
+    runs for KV prompt-cache hits while remaining unpredictable to external
+    authors.
     """
-    env_secret = os.environ.get("SECRET_KEY", "")
-    key = env_secret.encode("utf-8") if env_secret else _FALLBACK_HMAC_KEY
+    key = get_boundary_hmac_key()
+    if key is None:
+        env_secret = os.environ.get("SECRET_KEY", "").strip()
+        key = env_secret.encode("utf-8") if env_secret else _FALLBACK_HMAC_KEY
     msg = f"{source}\x00{label or ''}\x00{content}".encode("utf-8")
     return hmac.new(key, msg, hashlib.sha256).hexdigest()[:8]
 
