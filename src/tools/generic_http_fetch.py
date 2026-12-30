@@ -8,7 +8,9 @@ from pydantic import BaseModel, Field
 
 from src.core.auth_profiles import AUTH_PROFILES, AuthProfile, apply_auth_profile
 from src.core.observability import record_span_error
+from src.core.secret_scrub import scrub_exception
 from src.core.toon import encode_toon
+from src.core.untrusted import frame_untrusted_text
 from src.tools.http_allowlist import (
     ALLOWED_HOSTS,
     AllowlistTransport,
@@ -88,6 +90,7 @@ async def generic_http_fetch(
     GET/POST/PUT/DELETE/PATCH/HEAD and returns
     {ok, status, status_text, headers, body, body_format}.
     """
+    final_headers: dict[str, str] = dict(headers or {})
     try:
         if not is_allowed_https_url(url):
             parsed = urlparse(url)
@@ -171,7 +174,11 @@ async def generic_http_fetch(
             status=status_code,
             status_text=reason_phrase,
             headers=response_headers,
-            body=encoded_body,
+            body=frame_untrusted_text(
+                encoded_body,
+                source="http_fetch",
+                label=response_url,
+            ),
             url=response_url,
             truncated=truncated,
         )
@@ -188,5 +195,10 @@ async def generic_http_fetch(
             status=0,
             status_text="Fetch error",
             headers={},
-            body=encode_toon({"error": str(exc), "name": type(exc).__name__}),
+            body=encode_toon(
+                {
+                    "error": scrub_exception(exc, extra_secrets=final_headers.values()),
+                    "name": type(exc).__name__,
+                }
+            ),
         )

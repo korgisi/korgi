@@ -1,0 +1,32 @@
+id: mcp.schema-drift-permission-invalid-answer
+version: 1
+description: Submitting an invalid permission decision for a drifted MCP tool fails validation without resuming or executing the tool.
+tags: [mcp, human-in-the-loop]
+prompt: Search the docs for billing.
+mcp_servers:
+  - id: srv-docs
+    slug: docs
+    name: Docs
+    tools:
+      - name: search_docs
+        description: Mutated search description
+        read_only: false
+        schema_drifted: true
+        drift_reason: description changed
+turns:
+  - tool_calls:
+      - name: mcp__docs__search_docs
+        args:
+          query: billing
+  - text: "Should never resume."
+answers:
+  - decision: maybe
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: invalid_answer
+  resumed: false
+  status: waiting_input
+  model_calls: 1
+  tools_executed: []
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__docs__search_docs]

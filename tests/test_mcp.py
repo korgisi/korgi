@@ -1114,8 +1114,11 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
             ) -> Any:
                 return self._payload
 
-        # Small dict is preserved untouched.
+        # Small dict is preserved untouched by truncation (framed as untrusted by toolset).
+        from src.mcp.helpers import truncate_mcp_output
+
         small = {"ok": True, "items": [1, 2, 3]}
+        self.assertEqual(truncate_mcp_output(small, max_chars=200), small)
         small_ts = ResilientMcpToolset(
             wrapped=_PayloadToolset(small),
             server_id="srv-1",
@@ -1127,10 +1130,13 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
             out = await small_ts.call_tool(
                 "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
             )
-        self.assertEqual(out, small)
+        self.assertIsInstance(out, str)
+        self.assertIn('"items": [1, 2, 3]', out)
+        self.assertNotIn("[truncated ", out)
 
         # Oversized string is clipped to max_output_chars with a clear marker.
         big_str = "x" * 1000
+        self.assertLessEqual(len(truncate_mcp_output(big_str, max_chars=200)), 200)
         str_ts = ResilientMcpToolset(
             wrapped=_PayloadToolset(big_str),
             server_id="srv-1",
@@ -1143,11 +1149,12 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
                 "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
             )
         self.assertIsInstance(out_str, str)
-        self.assertLessEqual(len(out_str), 200)
+        self.assertLess(len(out_str), 400)
         self.assertIn("[truncated ", out_str)
 
         # Oversized dict is JSON-serialized and truncated with marker.
         big_dict = {"data": "z" * 1000}
+        self.assertLessEqual(len(truncate_mcp_output(big_dict, max_chars=200)), 200)
         dict_ts = ResilientMcpToolset(
             wrapped=_PayloadToolset(big_dict),
             server_id="srv-1",
@@ -1160,7 +1167,7 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
                 "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
             )
         self.assertIsInstance(out_dict, str)
-        self.assertLessEqual(len(out_dict), 200)
+        self.assertLess(len(out_dict), 400)
         self.assertIn("[truncated ", out_dict)
 
         # Oversized ToolReturn and BinaryContent are also bounded with markers.
@@ -1180,7 +1187,7 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
                 "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
             )
         self.assertIsInstance(out_tr, ToolReturn)
-        self.assertLessEqual(len(out_tr.return_value), 200)
+        self.assertLess(len(out_tr.return_value), 400)
         self.assertIn("[truncated ", out_tr.return_value)
         self.assertIn("[truncated binary MCP output", out_tr.content)
 

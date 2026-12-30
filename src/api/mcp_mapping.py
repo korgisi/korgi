@@ -23,14 +23,20 @@ from src.mcp.probe import McpProbeResult
 
 def mcp_tool_infos(slug: str, tools: Sequence[McpToolConfig]) -> list[McpToolInfo]:
     """Convert stored tool configs into sorted API `McpToolInfo` items."""
+    active_rows = [
+        row for row in tools if getattr(row, "discovered", None) is not False
+    ]
     return [
         McpToolInfo(
             name=row.tool_name,
             namespaced_name=namespaced_tool_name(slug, row.tool_name),
             description=row.description,
             enabled=row.enabled,
+            schema_drifted=bool(getattr(row, "schema_drifted", False)),
+            drift_reason=getattr(row, "drift_reason", None),
+            pending_description=getattr(row, "pending_description", None),
         )
-        for row in sorted(tools, key=lambda item: item.tool_name)
+        for row in sorted(active_rows, key=lambda item: item.tool_name)
     ]
 
 
@@ -40,7 +46,9 @@ def mcp_server_response(
     tools: Sequence[McpToolConfig],
 ) -> McpServerResponse:
     """Convert an `McpServer` ORM row + live pool snapshot into its API shape."""
-    tool_list = list(tools)
+    tool_list = [
+        row for row in tools if getattr(row, "discovered", None) is not False
+    ]
     return McpServerResponse(
         id=server.id,
         name=server.name,
@@ -55,6 +63,9 @@ def mcp_server_response(
         error=snapshot.error,
         tool_count=len(tool_list),
         enabled_tool_count=sum(1 for t in tool_list if t.enabled),
+        drifted_tool_count=sum(
+            1 for t in tool_list if getattr(t, "schema_drifted", False)
+        ),
         created_at=server.created_at,
         updated_at=server.updated_at,
     )

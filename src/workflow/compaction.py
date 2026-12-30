@@ -34,6 +34,7 @@ from src.core.run_limits import (
     default_compaction_limits,
 )
 from src.core.toon import encode_toon
+from src.core.untrusted import unclosed_boundary_closers
 from src.workflow.agents import compaction_agent
 from src.workflow.payloads import build_agent_call_usage
 
@@ -209,22 +210,35 @@ def truncate_tool_output(text: str, *, max_chars: int) -> str:
     if max_chars <= 0 or len(text) <= max_chars:
         return text
     kept = max_chars
-    for _ in range(4):
+    for _ in range(6):
         omitted = len(text) - kept
         notice = (
             f"[truncated {omitted} chars; narrow your query or fetch specific range]"
         )
-        if len(notice) >= max_chars:
+        prefix = text[:kept]
+        closers = unclosed_boundary_closers(prefix)
+        tail = f"{notice}{closers}"
+        if len(tail) >= max_chars:
+            if closers and len(closers) < max_chars:
+                head_budget = max_chars - len(closers)
+                return f"{notice[:head_budget]}{closers}"
             return notice[:max_chars]
-        next_kept = max(0, max_chars - len(notice) - 1)
+        next_kept = max(0, max_chars - len(tail) - 1)
         if next_kept == kept:
-            return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+            return tail if kept == 0 else f"{prefix}\n{tail}"
         kept = next_kept
     omitted = len(text) - kept
     notice = f"[truncated {omitted} chars; narrow your query or fetch specific range]"
-    if len(notice) >= max_chars:
-        return notice[:max_chars]
-    return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+    prefix = text[:kept]
+    closers = unclosed_boundary_closers(prefix)
+    tail = f"{notice}{closers}"
+    candidate = tail if kept == 0 else f"{prefix}\n{tail}"
+    if len(candidate) <= max_chars:
+        return candidate
+    fallback_notice = (
+        f"[truncated {len(text)} chars; narrow your query or fetch specific range]"
+    )
+    return fallback_notice[:max_chars]
 
 
 def bound_tool_outputs(
@@ -391,7 +405,15 @@ def _to_toon(value: Any) -> str:
 def _clip(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
-    return text[:max_chars] + "\n…[truncated]"
+    suffix = "\n…[truncated]"
+    prefix = text[:max_chars]
+    closers = unclosed_boundary_closers(prefix)
+    if closers:
+        budget = max(0, max_chars - len(suffix) - len(closers))
+        prefix = text[:budget]
+        closers = unclosed_boundary_closers(prefix)
+        return f"{prefix}{suffix}{closers}"
+    return prefix + suffix
 
 
 def render_compaction_transcript(messages: Sequence[ModelMessage]) -> str:

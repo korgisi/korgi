@@ -26,6 +26,7 @@ class DiscoveredTool:
     name: str
     description: str | None = None
     read_only: bool = False
+    input_schema: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

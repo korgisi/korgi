@@ -64,7 +64,10 @@ from src.domain.message.models import (
     CancelQueuedOutcome,
 )
 from src.domain.message.repository import MessageRepository
-from src.domain.run_request.models import REQUEST_KIND_QUESTION
+from src.domain.run_request.models import (
+    REQUEST_KIND_PERMISSION,
+    REQUEST_KIND_QUESTION,
+)
 from src.domain.run_request.repository import RunRequestRepository
 from src.runs.admission import Rejected, admit_run, prepare_user_prompt
 from src.runs.chunks import DONE, error_chunks
@@ -103,6 +106,7 @@ from src.workflow.run_record import (
 )
 from src.workflow.run_requests import (
     build_deferred_tool_results,
+    normalize_permission_answer,
     normalize_question_answer,
     request_push_preview,
     resolved_tool_call_ids,
@@ -426,6 +430,8 @@ class RunEngine:
         def normalize(req: RunRequest) -> dict[str, Any]:
             if req.kind == REQUEST_KIND_QUESTION:
                 return normalize_question_answer(req.payload, answer)
+            if req.kind == REQUEST_KIND_PERMISSION:
+                return normalize_permission_answer(answer)
             raise ValueError(
                 f"Answering '{req.kind}' requests is not supported by this endpoint"
             )

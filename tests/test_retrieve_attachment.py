@@ -15,6 +15,8 @@ the tool's overriding contract: it never raises.
 
 from __future__ import annotations
 
+import os
+import re
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,10 +32,24 @@ from src.tools.retrieve_attachment import (
 THREAD = "thread-1"
 TXT_PATH = f"uploads/{THREAD}/notes.txt"
 PDF_PATH = f"uploads/{THREAD}/report.pdf"
+_UNTRUSTED_RE = re.compile(
+    r'^<untrusted_data id="([0-9a-f]{8})" source="attachment" label="([^"]+)">\n'
+    r"(.*)\n"
+    r'</untrusted_data id="\1">$',
+    re.DOTALL,
+)
 
 
-def _ctx(thread_id: str = THREAD) -> RunContext[RunDeps]:
-    deps = RunDeps(thread_id=thread_id, resource_id="user-1")
+def _unwrap_attachment(framed: str | None, expected_path: str) -> str:
+    assert framed is not None
+    match = _UNTRUSTED_RE.match(framed)
+    assert match is not None, f"not framed: {framed!r}"
+    assert match.group(2) == expected_path
+    return match.group(3)
+
+
+def _ctx(thread_id: str = THREAD, *, incognito: bool = False) -> RunContext[RunDeps]:
+    deps = RunDeps(thread_id=thread_id, resource_id="user-1", incognito=incognito)
     return RunContext(
         deps=deps,
         model=MagicMock(),
@@ -91,7 +107,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {
                 "success": result.success,
-                "content": result.content,
+                "content": _unwrap_attachment(result.content, TXT_PATH),
                 "mime_type": result.mime_type,
                 "error": result.error,
             },
@@ -115,7 +131,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "extract")
 
-        self.assertEqual(result.content, body)
+        self.assertEqual(_unwrap_attachment(result.content, TXT_PATH), body)
 
     async def test_utf8_bom_is_stripped(self) -> None:
         with patch(
@@ -124,7 +140,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "extract")
 
-        self.assertEqual(result.content, "Hello")
+        self.assertEqual(_unwrap_attachment(result.content, TXT_PATH), "Hello")
 
     async def test_markdown_extension_takes_the_text_path(self) -> None:
         """`mimetypes` returns None for `.md`; without the extension table
@@ -138,7 +154,7 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
             result = await retrieve_attachment(_ctx(), path, "extract")
 
         self.assertEqual(
-            (result.success, result.content, result.mime_type),
+            (result.success, _unwrap_attachment(result.content, path), result.mime_type),
             (True, "# Title", "text/markdown"),
         )
 
@@ -158,11 +174,14 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
         ):
             result = await retrieve_attachment(_ctx(), TXT_PATH, "summarize")
 
-        self.assertEqual((result.success, result.content), (True, "A summary."))
+        self.assertEqual(
+            (result.success, _unwrap_attachment(result.content, TXT_PATH)),
+            (True, "A summary."),
+        )
         sent = agent.run.await_args.args[0][1]
         # Inline text, never a URL wrapper.
         self.assertIsInstance(sent, str)
-        self.assertEqual(sent, body)
+        self.assertEqual(_unwrap_attachment(sent, TXT_PATH), body)
 
     async def test_oversized_text_is_truncated_with_a_visible_notice(self) -> None:
         overflow = 10
@@ -182,8 +201,9 @@ class TestTextAttachments(unittest.IsolatedAsyncioTestCase):
             await retrieve_attachment(_ctx(), TXT_PATH, "summarize")
 
         sent = agent.run.await_args.args[0][1]
-        self.assertTrue(sent.startswith("y" * 100))
-        self.assertIn(f"[truncated: {overflow} more characters]", sent)
+        unwrapped = _unwrap_attachment(sent, TXT_PATH)
+        self.assertTrue(unwrapped.startswith("y" * 100))
+        self.assertIn(f"[truncated: {overflow} more characters]", unwrapped)
 
     async def test_empty_text_file_reports_no_content_rather_than_success(
         self,
@@ -229,7 +249,8 @@ class TestBinaryAttachmentsStillUseUrls(unittest.IsolatedAsyncioTestCase):
             result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
 
         self.assertEqual(
-            (result.success, result.content), (True, "Extracted PDF text.")
+            (result.success, _unwrap_attachment(result.content, PDF_PATH)),
+            (True, "Extracted PDF text."),
         )
         sent = agent.run.await_args.args[0][1]
         self.assertIsInstance(sent, DocumentUrl)
@@ -251,6 +272,112 @@ class TestAccessControlUnchanged(unittest.IsolatedAsyncioTestCase):
             (result.success, result.error),
             (False, "Access denied: unknown attachment"),
         )
+
+    async def test_incognito_cannot_read_attachments_from_other_chats(self) -> None:
+        other_chat_file = "uploads/other-thread/secret.txt"
+        with patch(
+            "src.tools.retrieve_attachment.get_storage",
+            return_value=_storage(
+                get=AsyncMock(side_effect=AssertionError("ACL must block foreign chat"))
+            ),
+        ):
+            denied = await retrieve_attachment(
+                _ctx(thread_id=THREAD, incognito=True), other_chat_file, "extract"
+            )
+        self.assertEqual(
+            (denied.success, denied.error),
+            (False, "Access denied: unknown attachment"),
+        )
+
+        # Same chat's own attachment remains readable in incognito.
+        with patch(
+            "src.tools.retrieve_attachment.get_storage",
+            return_value=_storage(get=AsyncMock(return_value=b"incognito note")),
+        ):
+            allowed = await retrieve_attachment(
+                _ctx(thread_id=THREAD, incognito=True), TXT_PATH, "extract"
+            )
+        self.assertEqual(
+            (allowed.success, _unwrap_attachment(allowed.content, TXT_PATH)),
+            (True, "incognito note"),
+        )
+
+        # Empty thread_id in incognito cannot fall back to unscoped access.
+        empty_storage = _storage(
+            get=AsyncMock(side_effect=AssertionError("ACL must block missing thread"))
+        )
+        with patch(
+            "src.tools.retrieve_attachment.get_storage",
+            return_value=empty_storage,
+        ):
+            denied_empty = await retrieve_attachment(
+                _ctx(thread_id="", incognito=True), TXT_PATH, "extract"
+            )
+        self.assertEqual(
+            (denied_empty.success, denied_empty.error),
+            (False, "Access denied: unknown attachment"),
+        )
+        empty_storage.get.assert_not_awaited()
+
+
+class TestErrorScrubbing(unittest.IsolatedAsyncioTestCase):
+    async def test_agent_failure_scrubs_presigned_url_and_api_key(self) -> None:
+        presigned = (
+            "https://s3.example/bucket/report.pdf"
+            "?X-Amz-Signature=deadbeef9999&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE"
+        )
+        agent = MagicMock()
+        agent.run = AsyncMock(
+            side_effect=RuntimeError(
+                f"Cannot fetch {presigned} with key sk-or-v1-secretkey998877665544"
+            )
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"OPENROUTER_API_KEY": "sk-or-v1-secretkey998877665544"},
+            ),
+            patch(
+                "src.tools.retrieve_attachment.get_storage",
+                return_value=_storage(sign=AsyncMock(return_value=presigned)),
+            ),
+            patch(
+                "src.tools.retrieve_attachment._get_retrieval_agent",
+                return_value=agent,
+            ),
+        ):
+            result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
+
+        self.assertFalse(result.success)
+        assert result.error is not None
+        self.assertNotIn("deadbeef9999", result.error)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", result.error)
+        self.assertNotIn("sk-or-v1-secretkey998877665544", result.error)
+        self.assertIn("[REDACTED]", result.error)
+
+    async def test_presign_failure_scrubs_s3_credentials(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"S3_SECRET_ACCESS_KEY": "s3-super-secret-access-key-value"},
+            ),
+            patch(
+                "src.tools.retrieve_attachment.get_storage",
+                return_value=_storage(
+                    sign=AsyncMock(
+                        side_effect=RuntimeError(
+                            "Invalid signature for s3-super-secret-access-key-value"
+                        )
+                    )
+                ),
+            ),
+        ):
+            result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
+
+        self.assertFalse(result.success)
+        assert result.error is not None
+        self.assertNotIn("s3-super-secret-access-key-value", result.error)
+        self.assertIn("[REDACTED]", result.error)
 
 
 class TestRetrieveAttachmentCountsTowardRunCostLimit(unittest.IsolatedAsyncioTestCase):
