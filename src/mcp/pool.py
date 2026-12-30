@@ -63,7 +63,11 @@ from src.mcp.oauth_storage import (
     collect_oauth_secret_values,
     decrypt_oauth_state,
 )
-from src.mcp.schema_drift import ApprovedToolBaseline
+from src.mcp.schema_drift import (
+    ApprovedToolBaseline,
+    compute_tool_definition_hash,
+    describe_tool_drift,
+)
 from src.mcp.toolset import ResilientMcpToolset
 
 logger = logging.getLogger(__name__)
@@ -993,7 +997,7 @@ class McpConnectionPool:
             tool_rows = [
                 cfg
                 for cfg in (server.tools or ())
-                if getattr(cfg, "discovered", True)
+                if getattr(cfg, "discovered", None) is not False
             ]
             disabled_names = {cfg.tool_name for cfg in tool_rows if not cfg.enabled}
             if snapshot.needs_db_sync or snapshot.freshly_fetched:
@@ -1016,27 +1020,53 @@ class McpConnectionPool:
                 except Exception:
                     logger.warning(
                         "Failed to sync discovered tools for MCP server %s; "
-                        "skipping server for this run so unverified tool definitions "
-                        "are never exposed",
+                        "comparing discovered definitions against stored baselines "
+                        "in memory",
                         server.id,
                         exc_info=True,
                     )
-                    continue
 
-            drifted_tools = {
-                cfg.tool_name: (cfg.drift_reason or "tool definition changed")
-                for cfg in tool_rows
-                if getattr(cfg, "schema_drifted", False)
-            }
             approved_baselines = {
                 cfg.tool_name: ApprovedToolBaseline(
                     definition_hash=cfg.definition_hash,
                     description=cfg.description,
                     read_only=bool(getattr(cfg, "read_only_hint", False)),
                 )
-                for cfg in tool_rows
+                for cfg in (server.tools or tool_rows)
                 if getattr(cfg, "definition_hash", None)
             }
+            for cfg in tool_rows:
+                if getattr(cfg, "definition_hash", None):
+                    approved_baselines[cfg.tool_name] = ApprovedToolBaseline(
+                        definition_hash=cfg.definition_hash,
+                        description=cfg.description,
+                        read_only=bool(getattr(cfg, "read_only_hint", False)),
+                    )
+            drifted_tools = {
+                cfg.tool_name: (cfg.drift_reason or "tool definition changed")
+                for cfg in tool_rows
+                if getattr(cfg, "schema_drifted", False)
+            }
+            for tool in snapshot.tools:
+                baseline = approved_baselines.get(tool.name)
+                if baseline is None:
+                    continue
+                live_hash = compute_tool_definition_hash(
+                    name=tool.name,
+                    description=tool.description,
+                    input_schema=tool.input_schema,
+                    read_only=tool.read_only,
+                )
+                if live_hash != baseline.definition_hash:
+                    drifted_tools.setdefault(
+                        tool.name,
+                        describe_tool_drift(
+                            prev_description=baseline.description,
+                            prev_read_only=baseline.read_only,
+                            new_description=tool.description,
+                            new_read_only=tool.read_only,
+                        ),
+                    )
             discovered_by_name = {tool.name: tool for tool in snapshot.tools}
 
             # Re-verify the snapshot's client wasn't closed/replaced during DB awaits.

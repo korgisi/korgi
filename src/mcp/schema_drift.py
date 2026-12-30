@@ -23,6 +23,14 @@ class ApprovedToolBaseline:
     read_only: bool = False
 
 
+def _canonical_input_schema(
+    input_schema: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if not isinstance(input_schema, Mapping) or not input_schema:
+        return {"type": "object", "properties": {}}
+    return dict(input_schema)
+
+
 def compute_tool_definition_hash(
     *,
     name: str,
@@ -35,7 +43,7 @@ def compute_tool_definition_hash(
     payload = {
         "name": name,
         "description": description or "",
-        "inputSchema": dict(input_schema) if isinstance(input_schema, Mapping) else {},
+        "inputSchema": _canonical_input_schema(input_schema),
         "readOnlyHint": bool(read_only),
     }
     canonical = json.dumps(

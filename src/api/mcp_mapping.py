@@ -24,7 +24,7 @@ from src.mcp.probe import McpProbeResult
 def mcp_tool_infos(slug: str, tools: Sequence[McpToolConfig]) -> list[McpToolInfo]:
     """Convert stored tool configs into sorted API `McpToolInfo` items."""
     active_rows = [
-        row for row in tools if getattr(row, "discovered", True)
+        row for row in tools if getattr(row, "discovered", None) is not False
     ]
     return [
         McpToolInfo(
@@ -47,7 +47,7 @@ def mcp_server_response(
 ) -> McpServerResponse:
     """Convert an `McpServer` ORM row + live pool snapshot into its API shape."""
     tool_list = [
-        row for row in tools if getattr(row, "discovered", True)
+        row for row in tools if getattr(row, "discovered", None) is not False
     ]
     return McpServerResponse(
         id=server.id,

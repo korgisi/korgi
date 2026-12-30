@@ -856,7 +856,7 @@ class McpToolConfig(TimestampsMixin, Base):
     # a tool disappears so omitting and re-adding a tool cannot reset its
     # approved `definition_hash` baseline.
     discovered: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true")
+        Boolean, nullable=False, default=True, server_default=text("true")
     )
     # SHA-256 of the last approved canonical tool definition (`name`,
     # `description`, `inputSchema`, `readOnlyHint`). Null on legacy rows until
@@ -864,12 +864,12 @@ class McpToolConfig(TimestampsMixin, Base):
     definition_hash: Mapped[str | None] = mapped_column(Text)
     # Last approved `readOnlyHint` annotation for drift comparison.
     read_only_hint: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("false")
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     # True when a subsequent `tools/list` mutated the tool's definition
     # (description, `readOnlyHint`, or `inputSchema`) since approval.
     schema_drifted: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("false")
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     drift_reason: Mapped[str | None] = mapped_column(Text)
     pending_definition_hash: Mapped[str | None] = mapped_column(Text)
