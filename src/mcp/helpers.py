@@ -14,6 +14,12 @@ import httpx
 from pydantic import BaseModel
 from pydantic_ai.messages import BinaryContent, ToolReturn
 
+from src.core.json_truncation import (
+    dump_json,
+    truncate_json_text,
+    truncate_json_value,
+    truncate_plain_text,
+)
 from src.core.secret_scrub import expand_secret_needles
 from src.core.secrets import (
     SecretDecryptionError,
@@ -329,34 +335,27 @@ def encrypt_oauth_blob(server_id: str, plaintext: str) -> str:
 
 def truncate_mcp_text(text: str, *, max_chars: int) -> str:
     """Clip an oversized MCP text payload so the result (including its
-    truncation marker) fits within `max_chars`."""
+    truncation marker) fits within `max_chars`.
+
+    When `text` is a serialized JSON object or array, performs structure-aware
+    JSON truncation so syntax, top-level keys, and pagination cursors remain
+    intact.
+    """
     if max_chars <= 0 or len(text) <= max_chars:
         return text
-    kept = max_chars
-    for _ in range(4):
-        omitted = len(text) - kept
-        notice = (
-            f"[truncated {omitted} chars; narrow your query or fetch specific range]"
-        )
-        if len(notice) >= max_chars:
-            return notice[:max_chars]
-        next_kept = max(0, max_chars - len(notice) - 1)
-        if next_kept == kept:
-            return notice if kept == 0 else f"{text[:kept]}\n{notice}"
-        kept = next_kept
-    omitted = len(text) - kept
-    notice = f"[truncated {omitted} chars; narrow your query or fetch specific range]"
-    if len(notice) >= max_chars:
-        return notice[:max_chars]
-    return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+    shrunk_json = truncate_json_text(text, max_chars=max_chars)
+    if shrunk_json is not None:
+        return shrunk_json
+    return truncate_plain_text(text, max_chars=max_chars)
 
 
 def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
     """Bound an MCP tool return payload before it enters SSE or model history.
 
     Returns small payloads unchanged (preserving structured dicts/lists and
-    `ToolReturn` objects) and clips oversized payloads with a clear truncation
-    marker.
+    `ToolReturn` objects) and uses structure-aware JSON truncation on oversized
+    dicts/lists so pagination cursors, top-level metadata keys, and valid JSON
+    structure survive.
     """
     if max_chars <= 0 or result is None:
         return result
@@ -405,14 +404,17 @@ def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
             elif isinstance(bounded, str):
                 remaining -= len(bounded)
             else:
-                remaining -= len(json.dumps(bounded, ensure_ascii=False, default=str))
+                remaining -= len(dump_json(bounded))
         return bounded_items if changed else result
-    if isinstance(result, (dict, list)):
-        serialized = json.dumps(result, ensure_ascii=False, default=str)
+    if isinstance(result, (Mapping, list, tuple)):
+        serialized = dump_json(result)
         if len(serialized) <= max_chars:
             return result
-        return truncate_mcp_text(serialized, max_chars=max_chars)
+        shrunk = truncate_json_value(result, max_chars=max_chars)
+        if shrunk is not None:
+            return shrunk
+        return truncate_plain_text(serialized, max_chars=max_chars)
     rendered = str(result)
     if len(rendered) <= max_chars:
         return result
-    return truncate_mcp_text(rendered, max_chars=max_chars)
+    return truncate_plain_text(rendered, max_chars=max_chars)

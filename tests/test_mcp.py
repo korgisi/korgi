@@ -1191,6 +1191,151 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[truncated ", out_tr.return_value)
         self.assertIn("[truncated binary MCP output", out_tr.content)
 
+    async def test_structure_aware_json_truncation_preserves_pagination_and_ui_json(
+        self,
+    ) -> None:
+        import json
+
+        from pydantic_ai.messages import ModelRequest, ToolReturn, ToolReturnPart
+
+        from src.core.json_truncation import dump_json
+        from src.core.run_limits import CompactionLimits, configure_compaction_limits
+        from src.core.untrusted import unwrap_untrusted_for_ui
+        from src.mcp.helpers import truncate_mcp_output, truncate_mcp_text
+        from src.workflow.compaction import bound_tool_outputs
+
+        class _PayloadToolset(AbstractToolset[Any]):
+            def __init__(self, payload: Any) -> None:
+                self._payload = payload
+
+            @property
+            def id(self) -> str | None:
+                return "payload"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
+                tool_def = ToolDefinition(
+                    name="mcp__srv__list",
+                    description="List items",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                    metadata={"readOnlyHint": True},
+                )
+                return {
+                    "mcp__srv__list": ToolsetTool(
+                        toolset=self,
+                        tool_def=tool_def,
+                        max_retries=1,
+                        args_validator=SchemaValidator({"type": "any"}),
+                    )
+                }
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: Any, tool: Any
+            ) -> Any:
+                return self._payload
+
+        paginated = {
+            "items": [
+                {"id": f"item-{idx}", "summary": f"Entry {idx} " + ("x" * 60)}
+                for idx in range(40)
+            ],
+            "pageInfo": {"endCursor": "cursor_page_2", "hasNextPage": True},
+            "nextCursor": "cursor_page_2",
+            "hasMore": True,
+            "totalCount": 40,
+        }
+        shrunk = truncate_mcp_output(paginated, max_chars=700)
+        self.assertIsInstance(shrunk, dict)
+        self.assertLessEqual(len(dump_json(shrunk)), 700)
+        self.assertEqual(shrunk["nextCursor"], "cursor_page_2")
+        self.assertTrue(shrunk["hasMore"])
+        self.assertEqual(shrunk["totalCount"], 40)
+        self.assertEqual(
+            shrunk["pageInfo"],
+            {"endCursor": "cursor_page_2", "hasNextPage": True},
+        )
+        self.assertGreater(len(shrunk["items"]), 1)
+        self.assertEqual(shrunk["items"][0], paginated["items"][0])
+        self.assertIn("items", shrunk["items"][-1])
+        self.assertIn("[truncated ", shrunk["items"][-1])
+
+        # Serialized JSON text (TextContent style) also preserves valid JSON + cursor.
+        raw_json_str = dump_json(paginated)
+        shrunk_str = truncate_mcp_text(raw_json_str, max_chars=700)
+        self.assertLessEqual(len(shrunk_str), 700)
+        parsed_str = json.loads(shrunk_str)
+        self.assertEqual(parsed_str["nextCursor"], "cursor_page_2")
+        self.assertTrue(parsed_str["hasMore"])
+        self.assertIn("[truncated ", parsed_str["items"][-1])
+
+        # High-key-count object preserves trailing priority cursor and adds `_truncated`.
+        many_keys: dict[str, Any] = {f"field_{idx}": f"val_{idx}" for idx in range(120)}
+        many_keys["nextCursor"] = "cursor_tail"
+        many_keys["totalCount"] = 120
+        shrunk_many = truncate_mcp_output(many_keys, max_chars=450)
+        self.assertIsInstance(shrunk_many, dict)
+        self.assertLessEqual(len(dump_json(shrunk_many)), 450)
+        self.assertEqual(shrunk_many["nextCursor"], "cursor_tail")
+        self.assertEqual(shrunk_many["totalCount"], 120)
+        self.assertIn("_truncated", shrunk_many)
+
+        # Oversized error mapping still keeps failure metadata after framing.
+        err_payload = {"error": "invalid_filter", "details": "d" * 2000}
+        err_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(err_payload),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=300,
+        )
+        async with err_ts:
+            tools = await err_ts.get_tools(None)  # type: ignore[arg-type]
+            err_out = await err_ts.call_tool(
+                "mcp__srv__list", {}, None, tools["mcp__srv__list"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(err_out, ToolReturn)
+        self.assertEqual(err_out.metadata, {"tool_succeeded": False})
+
+        # Default toolset headroom avoids a second raw slice in `bound_tool_outputs`
+        # and unwraps cleanly back into a structured dict for UI rendering.
+        prev_limits = CompactionLimits()
+        try:
+            configure_compaction_limits(
+                CompactionLimits(tool_output_max_chars=1_200)
+            )
+            default_ts = ResilientMcpToolset(
+                wrapped=_PayloadToolset(paginated),
+                server_id="srv-1",
+                slug="srv",
+            )
+            async with default_ts:
+                tools = await default_ts.get_tools(None)  # type: ignore[arg-type]
+                framed_out = await default_ts.call_tool(
+                    "mcp__srv__list", {}, None, tools["mcp__srv__list"]  # type: ignore[arg-type]
+                )
+            self.assertIsInstance(framed_out, str)
+            self.assertLessEqual(len(framed_out), 1_200)
+            req = ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="mcp__srv__list",
+                        tool_call_id="tc-1",
+                        content=framed_out,
+                    )
+                ]
+            )
+            _bounded_req, re_truncated = bound_tool_outputs(req, max_chars=1_200)
+            self.assertEqual(re_truncated, 0)
+            ui_unwrapped = unwrap_untrusted_for_ui(framed_out)
+            self.assertIsInstance(ui_unwrapped, dict)
+            self.assertEqual(ui_unwrapped["nextCursor"], "cursor_page_2")
+        finally:
+            configure_compaction_limits(prev_limits)
+
 
 if __name__ == "__main__":
     unittest.main()
