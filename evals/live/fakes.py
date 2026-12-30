@@ -288,6 +288,7 @@ class LiveFakes:
         memory_mod = importlib.import_module("src.tools.memory")
         routines_mod = importlib.import_module("src.tools.routines")
         http_mod = importlib.import_module("src.tools.generic_http_fetch")
+        http_allowlist_mod = importlib.import_module("src.tools.http_allowlist")
         jobs = importlib.import_module("src.domain.scheduled_job.repository")
 
         # Keep the retrieval sub-agent off the router alias in RETRIEVAL_MODEL.
@@ -324,6 +325,18 @@ class LiveFakes:
             patch.object(routines_mod, "try_defer_routine", try_defer_routine),
             patch.object(http_mod, "AllowlistTransport", return_value=mock_transport),
         ]
+        if http_responses:
+            from urllib.parse import urlparse
+
+            allowed = frozenset(
+                host
+                for url in http_responses
+                if (host := urlparse(url).hostname) is not None
+            )
+            patches.append(
+                patch.object(http_allowlist_mod, "ALLOWED_HOSTS", allowed)
+            )
+            patches.append(patch.object(http_mod, "ALLOWED_HOSTS", allowed))
         for item in patches:
             self._stack.enter_context(item)
         return self

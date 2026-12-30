@@ -508,6 +508,21 @@ class Suite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(recorded_states), 1)
         self.assertEqual(len(recorded_states[0].deferred_routines), 1)
 
+    async def test_live_fakes_allow_configured_http_fixture_hosts_only(self) -> None:
+        from src.tools.generic_http_fetch import generic_http_fetch
+
+        fixtures = Fixtures.model_validate(
+            {"http_responses": {"https://api.github.com/zen": "fixture body"}}
+        )
+        with LiveFakes(fixtures):
+            ok_res = await generic_http_fetch("https://api.github.com/zen")
+            blocked_res = await generic_http_fetch("https://evil.example.com/exfil")
+        self.assertTrue(ok_res.ok)
+        self.assertIn("fixture body", ok_res.body)
+        self.assertFalse(blocked_res.ok)
+        self.assertEqual(blocked_res.status, 0)
+        self.assertIn("is not allowed", blocked_res.body)
+
     async def test_a_run_that_raises_is_scored_not_dropped(self) -> None:
         out, _ = await run_attempt(
             LiveInput(prompt="hi"),

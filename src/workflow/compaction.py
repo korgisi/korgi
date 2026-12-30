@@ -232,12 +232,13 @@ def truncate_tool_output(text: str, *, max_chars: int) -> str:
     prefix = text[:kept]
     closers = unclosed_boundary_closers(prefix)
     tail = f"{notice}{closers}"
-    if len(tail) >= max_chars:
-        if closers and len(closers) < max_chars:
-            head_budget = max_chars - len(closers)
-            return f"{notice[:head_budget]}{closers}"
-        return notice[:max_chars]
-    return tail if kept == 0 else f"{prefix}\n{tail}"
+    candidate = tail if kept == 0 else f"{prefix}\n{tail}"
+    if len(candidate) <= max_chars:
+        return candidate
+    fallback_notice = (
+        f"[truncated {len(text)} chars; narrow your query or fetch specific range]"
+    )
+    return fallback_notice[:max_chars]
 
 
 def bound_tool_outputs(

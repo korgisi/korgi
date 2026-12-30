@@ -1700,6 +1700,20 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     return_value=retrieval_agent,
                 )
             )
+        else:
+
+            def _missing_retrieval_fixture() -> Any:
+                raise RuntimeError(
+                    "Scenario invoked attachment extraction without attachment_extraction_output"
+                )
+
+            stack.enter_context(
+                patch.object(
+                    attachment_mod,
+                    "_get_retrieval_agent",
+                    _missing_retrieval_fixture,
+                )
+            )
         bot_names_by_id = {
             str(b["id"]): str(b["name"])
             for b in scenario.bots
@@ -2134,9 +2148,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     if "deps" in current:
         run.goal_verified = bool(current["deps"].goal_verified)
         run.goal_completion_summary = current["deps"].goal_completion_summary
+        run.data_parts = list(current["deps"].data_parts_collector)
     if result is not None:
         run.segment_made_progress = segment_made_progress(result.messages)
-        run.data_parts = list(current["deps"].data_parts_collector)
     run.child_tools_executed = child_executed
     child_retries: list[str] = []
     for report in child_reports:

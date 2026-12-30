@@ -293,6 +293,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             # credentials and frame the error so models repair invalid arguments
             # while verifying state before repeating potentially mutating calls.
             redacted = format_mcp_error(exc, secrets=self._current_secrets())
+            framed_error = frame_untrusted_value(
+                redacted, source="mcp_tool", label=name
+            )
             is_read_only = _read_only_from_metadata(
                 tool.tool_def.metadata if tool is not None else None
             )
@@ -313,7 +316,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "what went wrong."
                 )
             raise ModelRetry(
-                f"MCP tool {name!r} returned an error: {redacted}. {guidance}"
+                f"MCP tool {name!r} returned an error: {framed_error}. {guidance}"
             ) from exc
         except Exception as exc:
             message, is_needs_auth = self._report_error(f"calling tool {name}", exc)
