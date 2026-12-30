@@ -57,6 +57,12 @@ _CLOSE_BOUNDARY_RE = re.compile(
     r'</untrusted_data\s+id=\\?"([0-9a-f]{8})\\?">',
     re.IGNORECASE,
 )
+_FRAMED_BLOCK_RE = re.compile(
+    r'^<untrusted_data id="([0-9a-f]{8})" source="([^"]+)"(?: label="[^"]*")?>\n'
+    r"(.*)\n"
+    r'</untrusted_data id="\1">$',
+    re.DOTALL,
+)
 _FULLWIDTH_SLASH_RE = re.compile(rf"[{_SLASH}]")
 _ATTR_STRIP_RE = re.compile(r'["\'<>\r\n\t]+')
 _MULTIMODAL_TYPES = (BinaryContent, ImageUrl, AudioUrl, DocumentUrl, VideoUrl)
@@ -364,3 +370,30 @@ def frame_mcp_tool_description(
         max_chars=max_chars,
         boundary_id=bid,
     )
+
+
+def unwrap_untrusted_for_ui(value: Any) -> Any:
+    """Strip `<untrusted_data>` framing from tool outputs for UI/API rendering.
+
+    The LLM and persisted `ModelMessage` rows keep `<untrusted_data>` tags;
+    UI serializers strip them so structured MCP results (citations, error
+    payloads) and card previews render cleanly without raw wrapper tags.
+    """
+    if isinstance(value, str):
+        match = _FRAMED_BLOCK_RE.match(value)
+        if match is None:
+            return value
+        source, inner = match.group(2), match.group(3)
+        if source == "mcp_tool":
+            stripped = inner.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    return json.loads(stripped)
+                except ValueError:
+                    return inner
+        return inner
+    if isinstance(value, dict):
+        return {k: unwrap_untrusted_for_ui(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [unwrap_untrusted_for_ui(item) for item in value]
+    return value
