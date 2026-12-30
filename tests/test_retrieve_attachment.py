@@ -280,16 +280,21 @@ class TestAccessControlUnchanged(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((allowed.success, allowed.content), (True, "incognito note"))
 
         # Empty thread_id in incognito cannot fall back to unscoped access.
+        empty_storage = _storage(
+            get=AsyncMock(side_effect=AssertionError("ACL must block missing thread"))
+        )
         with patch(
             "src.tools.retrieve_attachment.get_storage",
-            return_value=_storage(
-                get=AsyncMock(side_effect=AssertionError("ACL must block missing thread"))
-            ),
+            return_value=empty_storage,
         ):
             denied_empty = await retrieve_attachment(
                 _ctx(thread_id="", incognito=True), TXT_PATH, "extract"
             )
-        self.assertFalse(denied_empty.success)
+        self.assertEqual(
+            (denied_empty.success, denied_empty.error),
+            (False, "Access denied: unknown attachment"),
+        )
+        empty_storage.get.assert_not_awaited()
 
 
 class TestErrorScrubbing(unittest.IsolatedAsyncioTestCase):

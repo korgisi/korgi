@@ -189,9 +189,30 @@ def config_hash_for_server(
     return hashlib.sha256(encoded).hexdigest()
 
 
+_PUBLIC_PROTOCOL_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "origin",
+        "pragma",
+        "referer",
+        "user-agent",
+        "x-requested-with",
+    }
+)
+
+
 def collect_secret_values(headers: Mapping[str, str]) -> tuple[str, ...]:
-    """Collect decrypted header values so error formatters can scrub them."""
-    return tuple(val for val in headers.values() if val)
+    """Collect decrypted secret header values so error and result scrubbers can
+    redact them without corrupting public protocol headers like `Accept`."""
+    return tuple(
+        val
+        for key, val in headers.items()
+        if val and key.strip().lower() not in _PUBLIC_PROTOCOL_HEADERS
+    )
 
 
 def _scrub_text_with_needles(text: str, needles: tuple[str, ...]) -> str:
@@ -223,10 +244,19 @@ def _scrub_value(value: Any, needles: tuple[str, ...], seen: set[int]) -> Any:
     if isinstance(value, dict):
         seen.add(obj_id)
         try:
-            return {
-                _scrub_value(k, needles, seen): _scrub_value(v, needles, seen)
-                for k, v in value.items()
-            }
+            out: dict[Any, Any] = {}
+            for k, v in value.items():
+                scrubbed_k = _scrub_value(k, needles, seen)
+                scrubbed_v = _scrub_value(v, needles, seen)
+                if scrubbed_k in out and isinstance(scrubbed_k, str):
+                    suffix = 2
+                    candidate = f"{scrubbed_k}_{suffix}"
+                    while candidate in out:
+                        suffix += 1
+                        candidate = f"{scrubbed_k}_{suffix}"
+                    scrubbed_k = candidate
+                out[scrubbed_k] = scrubbed_v
+            return out
         finally:
             seen.discard(obj_id)
     if isinstance(value, list):

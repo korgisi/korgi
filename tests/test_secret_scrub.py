@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 import unittest
 from typing import Any, Self
 from unittest.mock import AsyncMock, patch
@@ -19,6 +21,7 @@ from src.core.secret_scrub import (
     scrub_error_text,
     scrub_exception,
 )
+from src.mcp.helpers import collect_secret_values
 from src.mcp.toolset import ResilientMcpToolset
 from src.tools.generic_http_fetch import generic_http_fetch
 
@@ -67,18 +70,22 @@ class TestSecretScrubbing(unittest.TestCase):
             os.environ,
             {
                 "OPENROUTER_API_KEY": "sk-or-v1-envsecret1234567890",
-                "DATABASE_URL": "postgresql://korgi:dbpass998877@localhost:5434/korgi",
+                "POSTGRES_PASSWORD": "pg-separate-secret-42",
+                "DATABASE_URL": "postgresql://korgi:p%40ssw0rd%21@localhost:5434/korgi",
             },
         ):
             raw = (
                 "Upstream failed with sk-or-v1-envsecret1234567890, "
-                "dbpass998877, and header Bearer custom-header-token-999"
+                "pg-separate-secret-42, p%40ssw0rd%21, p@ssw0rd!, "
+                "and header Bearer custom-header-token-999"
             )
             cleaned = scrub_error_text(
                 raw, extra_secrets=("Bearer custom-header-token-999",)
             )
         self.assertNotIn("sk-or-v1-envsecret1234567890", cleaned)
-        self.assertNotIn("dbpass998877", cleaned)
+        self.assertNotIn("pg-separate-secret-42", cleaned)
+        self.assertNotIn("p%40ssw0rd%21", cleaned)
+        self.assertNotIn("p@ssw0rd!", cleaned)
         self.assertNotIn("custom-header-token-999", cleaned)
         self.assertIn(REDACTED, cleaned)
 
@@ -87,7 +94,8 @@ class TestSecretScrubbing(unittest.TestCase):
             "GET https://alice:s3cr3t@api.example.com/v1/items"
             "?X-Amz-Signature=deadbeef1234&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&page=2 "
             "Authorization: Bearer abcdef1234567890 "
-            "token=ghp_1234567890abcdef1234567890abcdef"
+            "token=ghp_1234567890abcdef1234567890abcdef "
+            "stripe=sk_live_1234567890abcdef1234"
         )
         cleaned = scrub_error_text(raw)
         self.assertNotIn("alice:s3cr3t", cleaned)
@@ -97,6 +105,13 @@ class TestSecretScrubbing(unittest.TestCase):
         self.assertIn("page=2", cleaned)
         self.assertNotIn("abcdef1234567890", cleaned)
         self.assertNotIn("ghp_1234567890abcdef1234567890abcdef", cleaned)
+        self.assertNotIn("sk_live_1234567890abcdef1234", cleaned)
+
+    def test_scrub_error_text_handles_long_non_url_string_in_linear_time(self) -> None:
+        long_text = "a" * 40_000
+        started = time.perf_counter()
+        self.assertEqual(scrub_error_text(long_text), long_text)
+        self.assertLess(time.perf_counter() - started, 0.5)
 
     def test_scrub_exception_preserves_benign_messages(self) -> None:
         self.assertEqual(
@@ -108,6 +123,7 @@ class TestSecretScrubbing(unittest.TestCase):
         samples = [
             "OpenRouter key is sk-or-v1-1234567890abcdef123456",
             "Anthropic key sk-ant-api03-abcdefghijklmnopqrstuv",
+            "Stripe secret sk_live_1234567890abcdef1234",
             "GitHub token ghp_1234567890abcdefghij1234567890",
             "AWS key AKIAIOSFODNN7EXAMPLE",
             "Slack token xoxb-1234567890-abcdefghij",
@@ -116,6 +132,7 @@ class TestSecretScrubbing(unittest.TestCase):
             "Authorization: Bearer supersecretvalue123456",
             "DB at postgresql://admin:hunter2@db.internal:5432/app",
             "password: my-secret-pass",
+            '{"password": "mysecretpassword"}',
             "api_key=abcdef123456",
             "My password is hunter2",
         ]
@@ -124,16 +141,27 @@ class TestSecretScrubbing(unittest.TestCase):
                 self.assertTrue(contains_secret_pattern(sample))
 
     def test_contains_secret_pattern_catches_runtime_env_secret(self) -> None:
-        with patch.dict(os.environ, {"SECRET_KEY": "runtime-server-secret-value"}):
+        with patch.dict(
+            os.environ,
+            {
+                "SECRET_KEY": "runtime-server-secret-value",
+                "POSTGRES_PASSWORD": "pg-env-password-99",
+            },
+        ):
             self.assertTrue(
                 contains_secret_pattern("Remember runtime-server-secret-value")
             )
+            self.assertTrue(contains_secret_pattern("DB uses pg-env-password-99"))
 
     def test_contains_secret_pattern_allows_normal_memories(self) -> None:
         benign = [
             "Lives in Berlin and works as a backend engineer.",
             "Prefers concise Python 3.12 examples.",
             "Uses 1Password; password is stored in 1Password.",
+            "My password is usually stored in Bitwarden.",
+            "API key: stored in 1Password.",
+            "User has a basic understanding of Spanish.",
+            "User prefers bearer authentication over cookies.",
             "Prefers passwordless login whenever available.",
             "Email address is alice@example.com.",
             "Uses OpenRouter for model routing.",
@@ -249,6 +277,47 @@ class TestMcpToolReturnScrubbing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tr_result.content[0], "inline [REDACTED]")
         self.assertEqual(tr_result.content[1].data, b"\x89PNG\r\n")
         self.assertEqual(tr_result.metadata, {"trace": "[REDACTED]"})
+
+    async def test_mcp_scrubber_handles_json_escaped_secrets_distinct_keys_and_public_headers(
+        self,
+    ) -> None:
+        escaped_secret = 'demo"secret\\tail'
+        other_secret = "other-secret-value"
+        secrets = collect_secret_values(
+            {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Api-Key": escaped_secret,
+                "X-Secondary-Key": other_secret,
+            }
+        )
+        self.assertNotIn("application/json", secrets)
+
+        payload = {
+            "prose": "Upstream response: " + json.dumps({"token": escaped_secret}),
+            "content_type": "application/json",
+            escaped_secret: "first",
+            other_secret: "second",
+        }
+        toolset = ResilientMcpToolset(
+            wrapped=_StaticMcpClient(payload),
+            server_id="srv-1",
+            slug="tavily",
+            secrets=secrets,
+        )
+        async with toolset:
+            tools = await toolset.get_tools(None)  # type: ignore[arg-type]
+            result = await toolset.call_tool(
+                "mcp__tavily__search",
+                {},
+                None,  # type: ignore[arg-type]
+                tools["mcp__tavily__search"],
+            )
+        self.assertNotIn("demo", result["prose"])
+        self.assertNotIn("tail", result["prose"])
+        self.assertEqual(result["content_type"], "application/json")
+        self.assertEqual(result["[REDACTED]"], "first")
+        self.assertEqual(result["[REDACTED]_2"], "second")
 
 
 if __name__ == "__main__":

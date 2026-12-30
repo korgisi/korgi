@@ -127,16 +127,31 @@ class TestMemoryToolUnit(unittest.IsolatedAsyncioTestCase):
                 action="add",
                 content="My OpenRouter API key is sk-or-v1-1234567890abcdef123456",
             )
+            added_json = await memory(
+                _ctx(),
+                action="add",
+                content='{"password": "mysecretpassword"}',
+            )
             updated = await memory(
                 _ctx(),
                 action="update",
                 memory_id="mem-1",
                 content="password: super-secret-password",
             )
+            updated_json = await memory(
+                _ctx(),
+                action="update",
+                memory_id="mem-1",
+                content='{"api_key": "mysecretapikey"}',
+            )
         self.assertIsInstance(added, MemoryError)
         self.assertEqual(added.error, "secret_content_rejected")
+        self.assertIsInstance(added_json, MemoryError)
+        self.assertEqual(added_json.error, "secret_content_rejected")
         self.assertIsInstance(updated, MemoryError)
         self.assertEqual(updated.error, "secret_content_rejected")
+        self.assertIsInstance(updated_json, MemoryError)
+        self.assertEqual(updated_json.error, "secret_content_rejected")
         add_mock.assert_not_awaited()
         update_mock.assert_not_awaited()
 
