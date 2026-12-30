@@ -20,7 +20,7 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import SchemaValidator
 
 from src.core.run_limits import default_run_limits
-from src.mcp.helpers import format_mcp_error
+from src.mcp.helpers import format_mcp_error, scrub_tool_result
 from src.mcp.oauth import find_needs_auth_error
 
 logger = logging.getLogger(__name__)
@@ -263,7 +263,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         try:
-            return await self.wrapped.call_tool(name, tool_args, ctx, tool)
+            result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
             # credentials and frame the error so models repair invalid arguments
@@ -320,6 +320,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
+        return scrub_tool_result(result, self._current_secrets())
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:

@@ -48,6 +48,7 @@ from src.core.mime import (
     resolve_mime_type,
 )
 from src.core.openrouter import get_openrouter_provider
+from src.core.secret_scrub import scrub_exception
 from src.core.storage import get_storage
 from src.core.text import decode_text_bytes
 from src.deps import RunDeps
@@ -183,7 +184,7 @@ async def _retrieve_text(
             mime_type,
         )
         return _failure(
-            str(exc),
+            scrub_exception(exc),
             s3_path,
             mime_type,
             detail=f"thread_id={thread_id} stage=read_text",
@@ -287,8 +288,14 @@ async def retrieve_attachment(
         _preview(instruction),
     )
 
+    incognito = bool(getattr(ctx.deps, "incognito", False))
     try:
-        allowed = await key_is_readable(s3_path)
+        if incognito and not thread_id:
+            allowed = False
+        else:
+            allowed = await key_is_readable(
+                s3_path, chat_id=thread_id if incognito else None
+            )
     except Exception:
         logger.exception(
             "%s access check failed thread_id=%s s3_path=%s",
@@ -337,7 +344,7 @@ async def retrieve_attachment(
             s3_path,
         )
         return _failure(
-            str(exc),
+            scrub_exception(exc),
             s3_path,
             effective_mime,
             detail=f"thread_id={thread_id} stage=presign",
@@ -356,7 +363,7 @@ async def retrieve_attachment(
             effective_mime,
         )
         return _failure(
-            str(exc),
+            scrub_exception(exc, extra_secrets=(presigned_url,)),
             s3_path,
             effective_mime,
             detail=f"thread_id={thread_id} stage=wrap_file",
@@ -394,6 +401,7 @@ async def retrieve_attachment(
         mime_type=effective_mime,
         thread_id=thread_id,
         started=started,
+        extra_secrets=(presigned_url,),
     )
 
 
@@ -406,6 +414,7 @@ async def _extract_with_agent(
     mime_type: str,
     thread_id: str | None,
     started: float,
+    extra_secrets: tuple[str, ...] = (),
 ) -> AttachmentResult:
     """Run the retrieval sub-agent over `file_content` and shape the result.
 
@@ -453,7 +462,7 @@ async def _extract_with_agent(
         # Hard failure — surface to the main agent as structured data so it
         # can decide how to recover (vs. raising and aborting the run).
         return _failure(
-            str(exc),
+            scrub_exception(exc, extra_secrets=extra_secrets),
             s3_path,
             mime_type,
             detail=f"thread_id={thread_id} stage=agent_run",

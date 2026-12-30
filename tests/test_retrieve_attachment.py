@@ -15,6 +15,7 @@ the tool's overriding contract: it never raises.
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,8 +33,8 @@ TXT_PATH = f"uploads/{THREAD}/notes.txt"
 PDF_PATH = f"uploads/{THREAD}/report.pdf"
 
 
-def _ctx(thread_id: str = THREAD) -> RunContext[RunDeps]:
-    deps = RunDeps(thread_id=thread_id, resource_id="user-1")
+def _ctx(thread_id: str = THREAD, *, incognito: bool = False) -> RunContext[RunDeps]:
+    deps = RunDeps(thread_id=thread_id, resource_id="user-1", incognito=incognito)
     return RunContext(
         deps=deps,
         model=MagicMock(),
@@ -251,6 +252,104 @@ class TestAccessControlUnchanged(unittest.IsolatedAsyncioTestCase):
             (result.success, result.error),
             (False, "Access denied: unknown attachment"),
         )
+
+    async def test_incognito_cannot_read_attachments_from_other_chats(self) -> None:
+        other_chat_file = "uploads/other-thread/secret.txt"
+        with patch(
+            "src.tools.retrieve_attachment.get_storage",
+            return_value=_storage(
+                get=AsyncMock(side_effect=AssertionError("ACL must block foreign chat"))
+            ),
+        ):
+            denied = await retrieve_attachment(
+                _ctx(thread_id=THREAD, incognito=True), other_chat_file, "extract"
+            )
+        self.assertEqual(
+            (denied.success, denied.error),
+            (False, "Access denied: unknown attachment"),
+        )
+
+        # Same chat's own attachment remains readable in incognito.
+        with patch(
+            "src.tools.retrieve_attachment.get_storage",
+            return_value=_storage(get=AsyncMock(return_value=b"incognito note")),
+        ):
+            allowed = await retrieve_attachment(
+                _ctx(thread_id=THREAD, incognito=True), TXT_PATH, "extract"
+            )
+        self.assertEqual((allowed.success, allowed.content), (True, "incognito note"))
+
+        # Empty thread_id in incognito cannot fall back to unscoped access.
+        with patch(
+            "src.tools.retrieve_attachment.get_storage",
+            return_value=_storage(
+                get=AsyncMock(side_effect=AssertionError("ACL must block missing thread"))
+            ),
+        ):
+            denied_empty = await retrieve_attachment(
+                _ctx(thread_id="", incognito=True), TXT_PATH, "extract"
+            )
+        self.assertFalse(denied_empty.success)
+
+
+class TestErrorScrubbing(unittest.IsolatedAsyncioTestCase):
+    async def test_agent_failure_scrubs_presigned_url_and_api_key(self) -> None:
+        presigned = (
+            "https://s3.example/bucket/report.pdf"
+            "?X-Amz-Signature=deadbeef9999&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE"
+        )
+        agent = MagicMock()
+        agent.run = AsyncMock(
+            side_effect=RuntimeError(
+                f"Cannot fetch {presigned} with key sk-or-v1-secretkey998877665544"
+            )
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"OPENROUTER_API_KEY": "sk-or-v1-secretkey998877665544"},
+            ),
+            patch(
+                "src.tools.retrieve_attachment.get_storage",
+                return_value=_storage(sign=AsyncMock(return_value=presigned)),
+            ),
+            patch(
+                "src.tools.retrieve_attachment._get_retrieval_agent",
+                return_value=agent,
+            ),
+        ):
+            result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
+
+        self.assertFalse(result.success)
+        assert result.error is not None
+        self.assertNotIn("deadbeef9999", result.error)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", result.error)
+        self.assertNotIn("sk-or-v1-secretkey998877665544", result.error)
+        self.assertIn("[REDACTED]", result.error)
+
+    async def test_presign_failure_scrubs_s3_credentials(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"S3_SECRET_ACCESS_KEY": "s3-super-secret-access-key-value"},
+            ),
+            patch(
+                "src.tools.retrieve_attachment.get_storage",
+                return_value=_storage(
+                    sign=AsyncMock(
+                        side_effect=RuntimeError(
+                            "Invalid signature for s3-super-secret-access-key-value"
+                        )
+                    )
+                ),
+            ),
+        ):
+            result = await retrieve_attachment(_ctx(), PDF_PATH, "extract")
+
+        self.assertFalse(result.success)
+        assert result.error is not None
+        self.assertNotIn("s3-super-secret-access-key-value", result.error)
+        self.assertIn("[REDACTED]", result.error)
 
 
 if __name__ == "__main__":

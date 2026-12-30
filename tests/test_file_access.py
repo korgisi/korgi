@@ -34,6 +34,24 @@ class TestFileAccess(SharedDbTestCase):
         await self._add("fork", "uploads/x")
         self.assertTrue(await key_is_readable("uploads/x"))
 
+    async def test_chat_scoped_readability_isolates_other_chats(self):
+        await self._add("c1", "uploads/c1-only")
+        await self._add("fork", "uploads/fork-only")
+        await FileRepository.create(
+            s3_key="uploads/unattached",
+            user_id="u1",
+            chat_id=None,
+            filename="unattached",
+        )
+        self.assertTrue(await key_is_readable("uploads/c1-only", chat_id="c1"))
+        self.assertFalse(await key_is_readable("uploads/c1-only", chat_id="fork"))
+        self.assertTrue(await key_is_readable("uploads/fork-only", chat_id="fork"))
+        self.assertFalse(await key_is_readable("uploads/fork-only", chat_id="c1"))
+        self.assertFalse(await key_is_readable("uploads/unattached", chat_id="c1"))
+        # Unscoped reads continue to allow any key backed by a file row.
+        self.assertTrue(await key_is_readable("uploads/c1-only"))
+        self.assertTrue(await key_is_readable("uploads/fork-only"))
+
     async def test_traversal_keys_are_refused_even_with_a_row(self):
         await self._add("c1", "uploads/../secret")
         self.assertFalse(await key_is_readable("uploads/../secret"))
