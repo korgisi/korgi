@@ -14,6 +14,7 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 from src.core.chat_model import default_chat_model, openrouter_model_settings
 from src.deps import RunDeps
+from src.mcp.policy import is_safe_read_only_metadata
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
@@ -106,12 +107,7 @@ class ChildRunReport:
 
 
 def _is_read_only_metadata(metadata: dict[str, Any] | None) -> bool:
-    if not isinstance(metadata, dict):
-        return False
-    if metadata.get("readOnlyHint") is True or metadata.get("read_only") is True:
-        return True
-    annotations = metadata.get("annotations")
-    return isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+    return is_safe_read_only_metadata(metadata)
 
 
 @dataclass

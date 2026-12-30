@@ -5,6 +5,7 @@ tags: [mcp, critical]
 prompt: Create an issue in Core.
 mcp_servers:
   - slug: linear
+    approval_policy: allow
     tools:
       - name: save_issue
         description: Create or update a Linear issue

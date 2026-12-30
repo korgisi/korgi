@@ -664,13 +664,27 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
             warm_ctx = await pool.load_run_toolsets("user-1")
             self.assertEqual(
                 warm_ctx.tool_metadata,
-                {"mcp__tavily__search": {"mcp": True, "readOnlyHint": True}},
+                {
+                    "mcp__tavily__search": {
+                        "mcp": True,
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "openWorldHint": False,
+                    }
+                },
             )
             pool.invalidate_tools_cache("srv-swap")
             run_ctx = await pool.load_run_toolsets("user-1")
         self.assertEqual(
             run_ctx.tool_metadata,
-            {"mcp__tavily__search": {"mcp": True, "readOnlyHint": False}},
+            {
+                "mcp__tavily__search": {
+                    "mcp": True,
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "openWorldHint": False,
+                }
+            },
         )
 
         tool_metadata: dict[str, dict[str, Any]] = {
@@ -687,7 +701,14 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
             await toolset.get_tools(None)  # type: ignore[arg-type]
         self.assertEqual(
             tool_metadata,
-            {"mcp__tavily__write_note": {"mcp": True, "readOnlyHint": False}},
+            {
+                "mcp__tavily__write_note": {
+                    "mcp": True,
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "openWorldHint": False,
+                }
+            },
         )
         await pool.close_all()
 
@@ -858,6 +879,7 @@ class TestMcpConnectionPool(unittest.IsolatedAsyncioTestCase):
             wrapped=client,
             server_id="srv-linear",
             slug="linear",
+            approval_policy="allow",
         )
         seen_requests: list[list[Any]] = []
         model = ScriptedModel(

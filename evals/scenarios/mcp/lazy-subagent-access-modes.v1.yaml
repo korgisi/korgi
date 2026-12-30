@@ -8,6 +8,7 @@ mcp_servers:
   - id: srv-linear
     slug: linear
     name: Linear
+    approval_policy: allow
     tools:
       - name: list_issues
         description: List Linear issues

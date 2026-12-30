@@ -402,6 +402,7 @@ async def run_step_loop(
             bot_consult_runner=getattr(deps, "bot_consult_runner", None),
             enqueue_bot_handoff=getattr(deps, "enqueue_bot_handoff", None),
             goal_id=getattr(deps, "goal_id", None),
+            trigger=getattr(deps, "trigger", "user"),
             goal_objective=getattr(deps, "goal_objective", None),
             goal_verifier=getattr(deps, "goal_verifier", None),
             on_goal_verified=on_goal_verified

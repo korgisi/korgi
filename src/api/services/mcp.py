@@ -183,6 +183,7 @@ class McpServersService:
                 enabled=body.enabled,
                 auth_type=auth_type,
                 auth_state=auth_state,
+                approval_policy=body.approval_policy,
             )
         )
 
@@ -257,6 +258,8 @@ class McpServersService:
                 update_fields["enabled"] = body.enabled
             if body.auth_type is not None:
                 update_fields["auth_type"] = body.auth_type
+            if body.approval_policy is not None:
+                update_fields["approval_policy"] = body.approval_policy
 
             updated = await McpServerRepository.update(
                 server_id,

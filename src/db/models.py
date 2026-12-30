@@ -83,6 +83,7 @@ PUSH_ENVIRONMENTS = ("sandbox", "production")
 MCP_TRANSPORTS = ("streamable_http",)
 MCP_AUTH_TYPES = ("none", "headers", "oauth")
 MCP_AUTH_STATES = ("none", "authenticated", "needs_auth")
+MCP_APPROVAL_POLICIES = ("auto", "allow", "ask")
 ARTIFACT_KINDS = ("html", "svg", "markdown", "mermaid", "code")
 ARTIFACT_MAX_CONTENT_CHARS = 500_000
 
@@ -181,6 +182,9 @@ class Bot(TimestampsMixin, Base):
     avatar: Mapped[str | None] = mapped_column(Text)
     persona: Mapped[str | None] = mapped_column(Text)
     default_model_id: Mapped[str | None] = mapped_column(Text)
+    approved_mcp_server_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
 
     __table_args__ = (
         Index(
@@ -232,6 +236,9 @@ class Chat(TimestampsMixin, Base):
     # lists and are deleted by the maintenance job.
     is_incognito: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false"
+    )
+    approved_mcp_server_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
 
     messages: Mapped[list["Message"]] = relationship(back_populates="chat")
@@ -820,6 +827,9 @@ class McpServer(TimestampsMixin, Base):
     oauth_generation: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    approval_policy: Mapped[str] = mapped_column(
+        String, nullable=False, default="auto", server_default="auto"
+    )
     last_error: Mapped[str | None] = mapped_column(Text)
 
     tools: Mapped[list["McpToolConfig"]] = relationship(
@@ -831,6 +841,10 @@ class McpServer(TimestampsMixin, Base):
         CheckConstraint(_in_list("auth_type", MCP_AUTH_TYPES), name="auth_type_check"),
         CheckConstraint(
             _in_list("auth_state", MCP_AUTH_STATES), name="auth_state_check"
+        ),
+        CheckConstraint(
+            _in_list("approval_policy", MCP_APPROVAL_POLICIES),
+            name="approval_policy_check",
         ),
         UniqueConstraint("user_id", "slug", name="mcp_server_user_id_slug_key"),
         Index("mcp_server_user_id_idx", "user_id"),
@@ -864,6 +878,13 @@ class McpToolConfig(TimestampsMixin, Base):
     definition_hash: Mapped[str | None] = mapped_column(Text)
     # Last approved `readOnlyHint` annotation for drift comparison.
     read_only_hint: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # Latest observed `readOnlyHint` / `destructiveHint` annotations for UI display.
+    read_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    destructive: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     # True when a subsequent `tools/list` mutated the tool's definition

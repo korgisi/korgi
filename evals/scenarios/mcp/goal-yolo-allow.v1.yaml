@@ -1,0 +1,32 @@
+id: mcp.goal-yolo-allow
+version: 1
+description: Unattended Goal Mode runs execute enabled mutating MCP tools autonomously without pausing for approval.
+tags: [mcp, critical, goals]
+prompt: Create a Linear issue and finish the goal.
+goal_objective: Create the release checklist issue.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    approval_policy: ask
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ISS-500"
+turns:
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: Release checklist
+  - tool_calls:
+      - name: goal_complete
+        args:
+          summary: Created ISS-500.
+  - text: "Goal complete: created ISS-500."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [mcp__linear__create_issue, goal_complete]
+  final_text_contains: "ISS-500"

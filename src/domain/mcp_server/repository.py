@@ -92,6 +92,7 @@ class McpServerRepository:
                 enabled=data.enabled,
                 auth_type=data.auth_type,
                 auth_state=data.auth_state,
+                approval_policy=data.approval_policy,
             )
             session.add(row)
             await session.flush()
@@ -159,6 +160,8 @@ class McpServerRepository:
                 row.auth_state = data.auth_state
             if data.oauth_tokens is not UNSET:
                 row.oauth_tokens = data.oauth_tokens
+            if data.approval_policy is not UNSET:
+                row.approval_policy = data.approval_policy
             if data.last_error is not UNSET:
                 row.last_error = data.last_error
 
@@ -317,6 +320,8 @@ class McpServerRepository:
                             discovered=True,
                             definition_hash=current_hash,
                             read_only_hint=tool.read_only,
+                            read_only=tool.read_only,
+                            destructive=tool.destructive,
                             schema_drifted=False,
                             drift_reason=None,
                             pending_definition_hash=None,
@@ -330,6 +335,8 @@ class McpServerRepository:
                     existing.description = tool.description
                     existing.definition_hash = current_hash
                     existing.read_only_hint = tool.read_only
+                    existing.read_only = tool.read_only
+                    existing.destructive = tool.destructive
                     existing.schema_drifted = False
                     existing.drift_reason = None
                     existing.pending_definition_hash = None
@@ -339,6 +346,8 @@ class McpServerRepository:
                     # Matches approved baseline (or reverted back to it).
                     existing.discovered = True
                     existing.description = tool.description
+                    existing.read_only = tool.read_only
+                    existing.destructive = tool.destructive
                     existing.schema_drifted = False
                     existing.drift_reason = None
                     existing.pending_definition_hash = None
@@ -346,6 +355,8 @@ class McpServerRepository:
                     existing.pending_read_only_hint = None
                 else:
                     existing.discovered = True
+                    existing.read_only = tool.read_only
+                    existing.destructive = tool.destructive
                     reason = describe_tool_drift(
                         prev_description=existing.description,
                         prev_read_only=existing.read_only_hint,

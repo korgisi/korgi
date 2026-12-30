@@ -22,7 +22,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
 from src.db.engine import session_scope
-from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob, Todo
+from src.db.models import (
+    Bot,
+    Chat,
+    ChatRun,
+    File,
+    McpServer,
+    Message,
+    RunRequest,
+    ScheduledJob,
+    Todo,
+)
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_FAILED,
@@ -41,6 +51,7 @@ from src.domain.chat_run.models import (
     RunStart,
     UsageRow,
 )
+from src.domain.mcp_server.models import MCP_APPROVAL_ALLOW
 from src.domain.message.models import (
     QUEUE_STATUS_DELIVERED,
     QUEUE_STATUS_QUEUED,
@@ -574,6 +585,86 @@ class ChatRunRepository:
             req.status = REQUEST_STATUS_ANSWERED
             req.answer = normalized
             req.answered_at = now
+
+            if (
+                req.kind == "permission"
+                and normalized.get("approved") is True
+                and isinstance(req.payload, dict)
+                and req.payload.get("reason") == "mcp_tool_approval"
+            ):
+                raw_scope = normalized.get("scope", "once")
+                raw_server_id = req.payload.get("serverId")
+                server_id = (
+                    raw_server_id.strip()
+                    if isinstance(raw_server_id, str) and raw_server_id.strip()
+                    else None
+                )
+                if server_id and raw_scope in ("chat", "bot", "server"):
+                    chat_row = await session.scalar(
+                        select(Chat)
+                        .where(Chat.id == chat_run.chat_id, Chat.user_id == user_id)
+                        .with_for_update()
+                    )
+                    if (
+                        raw_scope == "bot"
+                        and chat_row is not None
+                        and chat_row.bot_id is not None
+                    ):
+                        bot_row = await session.scalar(
+                            select(Bot)
+                            .where(Bot.id == chat_row.bot_id, Bot.user_id == user_id)
+                            .with_for_update()
+                        )
+                        if bot_row is not None:
+                            current = list(bot_row.approved_mcp_server_ids or ())
+                            if server_id not in current:
+                                bot_row.approved_mcp_server_ids = [*current, server_id]
+                                bot_row.updated_at = now
+                    elif raw_scope in ("chat", "bot") and chat_row is not None:
+                        current = list(chat_row.approved_mcp_server_ids or ())
+                        if server_id not in current:
+                            chat_row.approved_mcp_server_ids = [*current, server_id]
+                    elif raw_scope == "server" and (
+                        chat_row is None or not chat_row.is_incognito
+                    ):
+                        await session.execute(
+                            update(McpServer)
+                            .where(
+                                McpServer.id == server_id,
+                                McpServer.user_id == user_id,
+                            )
+                            .values(
+                                approval_policy=MCP_APPROVAL_ALLOW,
+                                updated_at=now,
+                            )
+                        )
+                    # Auto-approve any sibling pending MCP approval requests on
+                    # this same run for the newly trusted server so parallel
+                    # tool calls in one step never require repeated taps.
+                    sibling_pending = list(
+                        await session.scalars(
+                            select(RunRequest)
+                            .where(
+                                RunRequest.run_id == run_id,
+                                RunRequest.id != req.id,
+                                RunRequest.kind == "permission",
+                                RunRequest.status == REQUEST_STATUS_PENDING,
+                            )
+                            .with_for_update()
+                        )
+                    )
+                    for sibling in sibling_pending:
+                        sib_payload = (
+                            sibling.payload if isinstance(sibling.payload, dict) else {}
+                        )
+                        if (
+                            sib_payload.get("reason") == "mcp_tool_approval"
+                            and sib_payload.get("serverId") == server_id
+                        ):
+                            sibling.status = REQUEST_STATUS_ANSWERED
+                            sibling.answer = dict(normalized)
+                            sibling.answered_at = now
+
             await session.flush()
 
             has_remaining = bool(

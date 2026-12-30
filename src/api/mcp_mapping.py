@@ -32,6 +32,8 @@ def mcp_tool_infos(slug: str, tools: Sequence[McpToolConfig]) -> list[McpToolInf
             namespaced_name=namespaced_tool_name(slug, row.tool_name),
             description=row.description,
             enabled=row.enabled,
+            read_only=bool(getattr(row, "read_only", False)),
+            destructive=bool(getattr(row, "destructive", False)),
             schema_drifted=bool(getattr(row, "schema_drifted", False)),
             drift_reason=getattr(row, "drift_reason", None),
             pending_description=getattr(row, "pending_description", None),
@@ -59,6 +61,7 @@ def mcp_server_response(
         enabled=server.enabled,
         auth_type=server.auth_type,  # type: ignore[arg-type]
         auth_state=server.auth_state,  # type: ignore[arg-type]
+        approval_policy=getattr(server, "approval_policy", "auto") or "auto",  # type: ignore[arg-type]
         status=snapshot.status,
         error=snapshot.error,
         tool_count=len(tool_list),

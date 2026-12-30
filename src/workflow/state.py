@@ -150,6 +150,8 @@ class WorkflowDeps:
     """Called at named loop boundaries; production leaves the no-op default."""
     goal_id: str | None = None
     """Active goal id when running inside a Goal Mode segment."""
+    trigger: str = "user"
+    """Run trigger (`user`, `scheduled`, `goal`, `subagent`, `bot_consult`)."""
     goal_objective: str | None = None
     """Objective of the active goal."""
     goal_active: bool = False

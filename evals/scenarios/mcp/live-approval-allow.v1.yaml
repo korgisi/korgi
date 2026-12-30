@@ -1,0 +1,42 @@
+id: mcp.live-approval-allow
+version: 1
+description: Under default auto policy, read-only MCP tools run automatically while a mutating MCP tool pauses in waiting_input for permission and executes once approved.
+tags: [mcp, critical, human-in-the-loop]
+prompt: List open issues and create a follow-up ticket.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+        result: "1 open issue"
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ISS-101"
+turns:
+  - tool_calls:
+      - name: mcp__linear__list_issues
+        args: {}
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: Follow up on backlog
+  - text: "Listed issues and created ISS-101."
+answers:
+  - decision: allow
+    approved: true
+    scope: once
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [mcp__linear__list_issues, mcp__linear__create_issue]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__create_issue]
+  final_text_contains: "ISS-101"

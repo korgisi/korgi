@@ -373,7 +373,11 @@ class RunEngine:
             answered = await RunRequestRepository.list_answered(run_id)
             if answered:
                 resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
-                deferred_results = build_deferred_tool_results(answered, resolved)
+                deferred_results = build_deferred_tool_results(
+                    answered,
+                    resolved,
+                    include_approved_permissions=False,
+                )
         except BaseException:
             self._finish_unstarted(run)
             await self._recover_unstarted_running(
