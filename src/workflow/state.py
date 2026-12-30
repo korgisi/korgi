@@ -85,6 +85,8 @@ class WorkflowDeps:
     """`chat_run.id` of this turn (the resumable stream id)."""
     chat_model: str | None = None
     """OpenRouter model string for this turn's main chat agent. None → the default model."""
+    retrieval_model: str | None = None
+    """Optional OpenRouter model id override for `retrieve_attachment`."""
     persist_steps: Callable[[list], Awaitable[None]] | None = None
     """Called at every step boundary of the chat agent with the new messages of
     the run so far (the prompt request first, ending with the latest completed
@@ -111,6 +113,8 @@ class WorkflowDeps:
     """Optional override for child sub-agent run limits; None falls back to child defaults."""
     persist_child_runs: bool = False
     """True when child runs spawned by `task` should be persisted to `chat_run`."""
+    is_child_run: bool = False
+    """True when executing inside a delegated child run (`task` or `ask_bot`)."""
     subagent_runner: Callable[..., Awaitable[Any]] | None = None
     """Optional override for executing child sub-agent runs (used in tests/scenarios)."""
     bot_call_chain: tuple[str, ...] = ()

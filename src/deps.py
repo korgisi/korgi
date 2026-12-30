@@ -46,6 +46,8 @@ class RunDeps:
     check for None before use (e.g. in tests or non-streaming calls)."""
     chat_model: str | None = None
     """OpenRouter model string used by the current turn (inherited by child runs)."""
+    retrieval_model: str | None = None
+    """Optional OpenRouter model id override for `retrieve_attachment`."""
     abort_event: asyncio.Event | None = None
     """Parent run's abort signal, propagated to child sub-agent runs."""
     toolsets: list[Any] = field(default_factory=list)
@@ -57,6 +59,8 @@ class RunDeps:
     """Optional override for child sub-agent run limits; None uses defaults."""
     persist_child_runs: bool = False
     """True inside workflow runs backed by Postgres so child runs are persisted."""
+    is_child_run: bool = False
+    """True when executing inside a delegated child run (`task` or `ask_bot`)."""
     subagent_runner: Callable[..., Awaitable[Any]] | None = None
     """Optional override for executing a child sub-agent (used by deterministic
     scenarios and unit tests to inject scripted models)."""

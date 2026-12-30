@@ -16,6 +16,7 @@ from src.core.chat_model import (
     DEFAULT_CHAT_MODEL_ID,
     DEFAULT_OPENROUTER_PROVIDER_SORT,
     DEFAULT_REASONING_EFFORT,
+    DEFAULT_RETRIEVAL_MODEL_ID,
     DEFAULT_SMALL_MODEL_ID,
     OpenRouterProviderSort,
     ReasoningEffort,
@@ -82,6 +83,7 @@ class Settings(BaseSettings):
     secret_key: SecretStr
     default_model: str = Field(default=DEFAULT_CHAT_MODEL_ID, min_length=1)
     small_model: str = Field(default=DEFAULT_SMALL_MODEL_ID, min_length=1)
+    retrieval_model: str = Field(default=DEFAULT_RETRIEVAL_MODEL_ID, min_length=1)
     openrouter_provider_sort: OpenRouterProviderSort = DEFAULT_OPENROUTER_PROVIDER_SORT
     run_max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
     run_max_cost_usd: Decimal = Field(default=DEFAULT_MAX_COST_USD, gt=0)
@@ -197,15 +199,16 @@ class Settings(BaseSettings):
         validate_secret_key(value.get_secret_value())
         return value
 
-    @field_validator("default_model", "small_model", mode="before")
+    @field_validator("default_model", "small_model", "retrieval_model", mode="before")
     @classmethod
     def _blank_model_is_default(cls, value: object, info: ValidationInfo) -> object:
         if isinstance(value, str) and not value.strip():
-            return (
-                DEFAULT_CHAT_MODEL_ID
-                if info.field_name == "default_model"
-                else DEFAULT_SMALL_MODEL_ID
-            )
+            defaults = {
+                "default_model": DEFAULT_CHAT_MODEL_ID,
+                "small_model": DEFAULT_SMALL_MODEL_ID,
+                "retrieval_model": DEFAULT_RETRIEVAL_MODEL_ID,
+            }
+            return defaults[info.field_name]
         return value.strip() if isinstance(value, str) else value
 
     @field_validator("openrouter_provider_sort", mode="before")

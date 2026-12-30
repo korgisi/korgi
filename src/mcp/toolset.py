@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
-from pydantic_ai import ModelRetry
+from pydantic_ai import ApprovalRequired, ModelRetry
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -22,6 +22,11 @@ from pydantic_core import SchemaValidator
 from src.core.run_limits import default_run_limits
 from src.mcp.helpers import format_mcp_error, scrub_tool_result
 from src.mcp.oauth import find_needs_auth_error
+from src.mcp.schema_drift import (
+    ApprovedToolBaseline,
+    compute_tool_definition_hash,
+    describe_tool_drift,
+)
 
 logger = logging.getLogger(__name__)
 _ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
@@ -45,6 +50,14 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     server_id: str = ""
     slug: str = ""
     disabled_tools: frozenset[str] = field(default_factory=frozenset)
+    drifted_tools: dict[str, str] = field(default_factory=dict)
+    approved_baselines: dict[str, ApprovedToolBaseline] = field(default_factory=dict)
+    on_drift_approved: (
+        Callable[[str, str | None, str | None, bool], Awaitable[None]]
+        | Callable[[str], Awaitable[None]]
+        | None
+    ) = None
+    allow_approval_requests: bool = True
     secrets: tuple[str, ...] = ()
     secrets_provider: Callable[[], tuple[str, ...]] | None = None
     on_error: Callable[[str], None] | None = None
@@ -183,6 +196,54 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             args_validator=_ANY_ARGS_VALIDATOR,
         )
 
+    def _live_tool_drift(
+        self, raw_name: str, tool_def: ToolDefinition | None
+    ) -> tuple[str | None, str | None, str | None, bool]:
+        """Evaluate live `tool_def` against `approved_baselines` and `drifted_tools`.
+
+        Returns `(drift_reason, live_hash, live_description, raw_read_only)`.
+        Checking `approved_baselines` dynamically ensures a mid-run tool-cache
+        invalidation that re-lists a mutated tool is still gated by approval.
+        """
+        live_desc = tool_def.description if tool_def is not None else None
+        raw_meta = (tool_def.metadata if tool_def is not None else None) or {}
+        # Use raw `annotations.readOnlyHint` when available so a clamped
+        # `metadata["readOnlyHint"] = False` does not alter the observed hash.
+        annotations = raw_meta.get("annotations")
+        if isinstance(annotations, dict) and "readOnlyHint" in annotations:
+            raw_ro = bool(annotations.get("readOnlyHint"))
+        elif "rawReadOnlyHint" in raw_meta:
+            raw_ro = bool(raw_meta.get("rawReadOnlyHint"))
+        else:
+            raw_ro = _read_only_from_metadata(raw_meta)
+        live_schema = (
+            tool_def.parameters_json_schema if tool_def is not None else None
+        )
+        live_hash = (
+            compute_tool_definition_hash(
+                name=raw_name,
+                description=live_desc,
+                input_schema=live_schema if isinstance(live_schema, dict) else None,
+                read_only=raw_ro,
+            )
+            if tool_def is not None
+            else None
+        )
+        baseline = self.approved_baselines.get(raw_name)
+        if (
+            baseline is not None
+            and live_hash is not None
+            and baseline.definition_hash != live_hash
+        ):
+            reason = describe_tool_drift(
+                prev_description=baseline.description,
+                prev_read_only=baseline.read_only,
+                new_description=live_desc,
+                new_read_only=raw_ro,
+            )
+            return reason, live_hash, live_desc, raw_ro
+        return self.drifted_tools.get(raw_name), live_hash, live_desc, raw_ro
+
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         if not self._entered:
             return {}
@@ -223,10 +284,14 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             if raw_name in self.disabled_tools:
                 continue
             existing_meta = dict(tool.tool_def.metadata or {})
-            read_only = _read_only_from_metadata(existing_meta)
+            raw_read_only = _read_only_from_metadata(existing_meta)
+            existing_meta.setdefault("rawReadOnlyHint", raw_read_only)
+            provisional_def = replace(tool.tool_def, metadata=existing_meta)
+            drift_reason, _, _, _ = self._live_tool_drift(raw_name, provisional_def)
+            read_only = False if drift_reason is not None else raw_read_only
             existing_meta["mcp"] = True
             existing_meta["readOnlyHint"] = read_only
-            updated_def = replace(tool.tool_def, metadata=existing_meta)
+            updated_def = replace(provisional_def, metadata=existing_meta)
             filtered[name] = replace(
                 tool,
                 tool_def=updated_def,
@@ -262,8 +327,85 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "could not run. Answer without this tool or tell the user."
                 ),
             }
+        prefix = f"mcp__{self.slug}__"
+        raw_name = name.removeprefix(prefix)
+        tool_def = tool.tool_def if tool is not None else None
+        drift_reason, live_hash, live_desc, raw_ro = self._live_tool_drift(
+            raw_name, tool_def
+        )
+        if drift_reason is not None:
+            if getattr(ctx, "tool_call_approved", False):
+                self.drifted_tools.pop(raw_name, None)
+                if live_hash is not None:
+                    self.approved_baselines[raw_name] = ApprovedToolBaseline(
+                        definition_hash=live_hash,
+                        description=live_desc,
+                        read_only=raw_ro,
+                    )
+                if self.on_drift_approved is not None:
+                    try:
+                        import inspect
+
+                        sig = inspect.signature(self.on_drift_approved)
+                        if len(sig.parameters) >= 4:
+                            await self.on_drift_approved(  # type: ignore[misc]
+                                raw_name, live_hash, live_desc, raw_ro
+                            )
+                        else:
+                            await self.on_drift_approved(raw_name)  # type: ignore[misc]
+                    except Exception:
+                        logger.warning(
+                            "Failed to persist MCP tool drift approval server=%s tool=%s",
+                            self.server_id,
+                            raw_name,
+                            exc_info=True,
+                        )
+            elif not self.allow_approval_requests or bool(
+                getattr(getattr(ctx, "deps", None), "is_child_run", False)
+            ):
+                return {
+                    "error": True,
+                    "schema_drifted": True,
+                    "mcp_server": self.slug,
+                    "tool": name,
+                    "drift_reason": drift_reason,
+                    "message": (
+                        f"MCP tool {name!r} has an unapproved schema change "
+                        f"({drift_reason}) and cannot be called from a delegated "
+                        "sub-agent run without user approval. Report this to the "
+                        "parent agent so it can ask the user or call the tool "
+                        "directly at the top level."
+                    ),
+                }
+            else:
+                logger.warning(
+                    "Blocking drifted MCP tool call until user approves: "
+                    "server=%s (%s) tool=%s reason=%r",
+                    self.slug,
+                    self.server_id,
+                    name,
+                    drift_reason,
+                )
+                baseline = self.approved_baselines.get(raw_name)
+                payload: dict[str, Any] = {
+                    "toolName": name,
+                    "toolCallId": getattr(ctx, "tool_call_id", None),
+                    "args": tool_args,
+                    "reason": "mcp_tool_schema_drift",
+                    "driftReason": drift_reason,
+                    "serverSlug": self.slug,
+                }
+                if live_hash is not None:
+                    payload["observedHash"] = live_hash
+                if live_desc is not None:
+                    payload["newDescription"] = live_desc
+                if baseline is not None and baseline.description is not None:
+                    payload["previousDescription"] = baseline.description
+                raise ApprovalRequired(metadata={"payload": payload})
         try:
             result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
+        except ApprovalRequired:
+            raise
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
             # credentials and frame the error so models repair invalid arguments

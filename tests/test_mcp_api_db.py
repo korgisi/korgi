@@ -273,12 +273,18 @@ class McpApiDbCase(MigratedDbTestCase):
                     "namespacedName": "mcp__tavily__extract",
                     "description": "Extract page contents",
                     "enabled": True,
+                    "schemaDrifted": False,
+                    "driftReason": None,
+                    "pendingDescription": None,
                 },
                 {
                     "name": "search",
                     "namespacedName": "mcp__tavily__search",
                     "description": "Search the web",
                     "enabled": True,
+                    "schemaDrifted": False,
+                    "driftReason": None,
+                    "pendingDescription": None,
                 },
             ],
         )

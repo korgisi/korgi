@@ -7,7 +7,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from pydantic_ai import DeferredToolRequests, DeferredToolResults
+from pydantic_ai import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    ToolApproved,
+    ToolDenied,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -385,6 +390,49 @@ def resolved_tool_call_ids(messages: Sequence[ModelMessage]) -> set[str]:
     return resolved
 
 
+def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
+    """Validate and normalise a client-submitted answer for a `permission` request."""
+    approved: bool | None = None
+    note: str | None = None
+    if isinstance(raw_answer, bool):
+        approved = raw_answer
+    elif isinstance(raw_answer, str):
+        cleaned = raw_answer.strip().lower()
+        if cleaned in ("allow", "approve", "approved", "yes", "true"):
+            approved = True
+        elif cleaned in ("deny", "denied", "reject", "rejected", "no", "false"):
+            approved = False
+    elif isinstance(raw_answer, dict):
+        raw_decision = raw_answer.get("decision")
+        raw_approved = raw_answer.get("approved")
+        if isinstance(raw_decision, str):
+            decision = raw_decision.strip().lower()
+            if decision in ("allow", "approve"):
+                approved = True
+            elif decision in ("deny", "reject"):
+                approved = False
+            else:
+                raise ValueError("Permission decision must be 'allow' or 'deny'")
+        if isinstance(raw_approved, bool):
+            if approved is not None and approved != raw_approved:
+                raise ValueError("Permission 'decision' and 'approved' disagree")
+            approved = raw_approved
+        raw_note = raw_answer.get("note")
+        if isinstance(raw_note, str) and raw_note.strip():
+            note = raw_note.strip()
+    if approved is None:
+        raise ValueError(
+            "Permission answer must specify 'allow' or 'deny' (or boolean 'approved')"
+        )
+    result: dict[str, Any] = {
+        "decision": "allow" if approved else "deny",
+        "approved": approved,
+    }
+    if note:
+        result["note"] = note
+    return result
+
+
 def build_deferred_tool_results(
     answered_requests: Sequence[Any],
     already_resolved_ids: set[str],
@@ -392,17 +440,32 @@ def build_deferred_tool_results(
     """Build pydantic-ai `DeferredToolResults` for answered requests whose tool
     calls do not yet have a stored return row."""
     calls: dict[str, Any] = {}
+    approvals: dict[str, ToolApproved | ToolDenied] = {}
     for req in answered_requests:
         call_id = getattr(req, "tool_call_id", None)
         if not call_id or call_id in already_resolved_ids:
             continue
-        if getattr(req, "kind", None) == REQUEST_KIND_QUESTION:
+        kind = getattr(req, "kind", None)
+        if kind == REQUEST_KIND_QUESTION:
             payload = req.payload if isinstance(req.payload, dict) else {}
             answer = req.answer if isinstance(req.answer, dict) else {}
             calls[call_id] = format_question_tool_result(payload, answer)
-    if not calls:
+        elif kind == REQUEST_KIND_PERMISSION:
+            answer = req.answer if isinstance(req.answer, dict) else {}
+            approved = bool(answer.get("approved")) or answer.get("decision") == "allow"
+            if approved:
+                approvals[call_id] = ToolApproved()
+            else:
+                note = answer.get("note")
+                reason = (
+                    f"The user denied permission to run this tool: {note}"
+                    if isinstance(note, str) and note.strip()
+                    else "The user denied permission to run this tool."
+                )
+                approvals[call_id] = ToolDenied(reason)
+    if not calls and not approvals:
         return None
-    return DeferredToolResults(calls=calls)
+    return DeferredToolResults(calls=calls, approvals=approvals)
 
 
 def request_push_preview(request: Any) -> str | None:

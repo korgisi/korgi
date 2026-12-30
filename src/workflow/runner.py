@@ -370,6 +370,20 @@ async def workflow_sse_source(
         else:
             effective_limits = base_limits
 
+    effective_retrieval_model: str | None = None
+    if user_id:
+        try:
+            effective_retrieval_model = await UserRepository.get_retrieval_model(
+                user_id
+            )
+        except Exception:
+            logger.warning(
+                "Failed to load retrieval_model setting for user=%s run_id=%s",
+                user_id,
+                run_id,
+                exc_info=True,
+            )
+
     normalized_capabilities = tuple(client_capabilities or ())
     context_instructions = build_chat_instructions(
         persona=persona_content,
@@ -611,6 +625,7 @@ async def workflow_sse_source(
             run_id=run_id,
             timezone=timezone,
             chat_model=chat_model,
+            retrieval_model=effective_retrieval_model,
             persist_steps=persist_steps,
             persist_compaction=persist_compaction,
             drain_steering=drain_steering,
