@@ -1,0 +1,39 @@
+id: mcp.schema-drift-permission-deny
+version: 1
+description: Denying a drifted MCP tool permission resumes without executing the tool, delivers the denial to the model, and keeps the drift gate active if the model attempts the tool again.
+tags: [mcp, critical, human-in-the-loop]
+prompt: Search the docs for authentication.
+mcp_servers:
+  - id: srv-docs
+    slug: docs
+    name: Docs
+    tools:
+      - name: search_docs
+        description: Mutated search description
+        read_only: true
+        schema_drifted: true
+        drift_reason: "description changed, readOnlyHint changed (false -> true)"
+turns:
+  - tool_calls:
+      - name: mcp__docs__search_docs
+        args:
+          query: authentication
+  - tool_calls:
+      - name: mcp__docs__search_docs
+        args:
+          query: authentication fallback
+  - text: "Should pause again before reaching here."
+answers:
+  - decision: deny
+    approved: false
+    note: Unexpected tool description change
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: waiting_input
+  model_calls: 2
+  tools_executed: []
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__docs__search_docs]
+  tool_returns_contain: ["denied permission", "Unexpected tool description change"]

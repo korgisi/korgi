@@ -330,6 +330,9 @@ class McpServersService:
             namespaced_name=namespaced_tool_name(server.slug, row.tool_name),
             description=row.description,
             enabled=row.enabled,
+            schema_drifted=bool(getattr(row, "schema_drifted", False)),
+            drift_reason=getattr(row, "drift_reason", None),
+            pending_description=getattr(row, "pending_description", None),
         )
 
     async def test(self, server_id: str, user_id: str) -> McpTestResponse:
@@ -561,10 +564,11 @@ class McpServersService:
                 "OAuth credentials changed during disconnect; please try again",
             )
 
+        tools = list(updated.tools or ())
         if not updated.enabled:
             snapshot = PoolSnapshot(status=MCP_STATUS_DISABLED)
         elif updated.auth_state == MCP_AUTH_STATE_NEEDS_AUTH:
             snapshot = PoolSnapshot(status=MCP_STATUS_NEEDS_AUTH)
         else:
-            snapshot, _ = await self._connect_and_sync(updated)
-        return mcp_server_response(updated, snapshot, updated.tools or ())
+            snapshot, tools = await self._connect_and_sync(updated)
+        return mcp_server_response(updated, snapshot, tools)

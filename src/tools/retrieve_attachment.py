@@ -39,6 +39,7 @@ from src.core.chat_model import (
     openrouter_model,
     openrouter_model_settings,
     resolve_reasoning_model_settings,
+    retrieval_model,
 )
 from src.core.file_access import key_is_readable
 from src.core.mime import (
@@ -53,7 +54,6 @@ from src.core.storage import get_storage
 from src.core.text import decode_text_bytes
 from src.core.untrusted import frame_untrusted_text
 from src.deps import RunDeps
-from src.workflow.agents import RETRIEVAL_MODEL
 from src.workflow.payloads import build_agent_call_usage
 
 logger = logging.getLogger(__name__)
@@ -96,28 +96,40 @@ _RETRIEVAL_SYSTEM_PROMPT = (
     "embedded inside the file."
 )
 
-# Lazy singleton: providers like Google validate the API key at Agent
-# construction time, so we delay instantiation until the tool is actually
-# called rather than break app startup when the key isn't set.
-_retrieval_agent: Agent | None = None
+# Lazy cache keyed by `(model_id, provider)`: providers validate API keys at
+# Agent construction time, and users may override the retrieval model in
+# Settings without restarting the server.
+_retrieval_agents: dict[str, Agent] = {}
 _retrieval_agent_provider: object | None = None
 
 
-def _get_retrieval_agent() -> Agent:
-    global _retrieval_agent, _retrieval_agent_provider
+def _effective_retrieval_model(ctx: RunContext[RunDeps]) -> str:
+    override = getattr(ctx.deps, "retrieval_model", None)
+    if isinstance(override, str) and override.strip():
+        return retrieval_model(override)
+    return retrieval_model()
+
+
+def _get_retrieval_agent(model_name: str | None = None) -> Agent:
+    global _retrieval_agent_provider
+    resolved_model = model_name or retrieval_model()
     current_provider = get_openrouter_provider()
-    if _retrieval_agent is None or _retrieval_agent_provider is not current_provider:
+    if _retrieval_agent_provider is not current_provider:
+        _retrieval_agents.clear()
+        _retrieval_agent_provider = current_provider
+    agent = _retrieval_agents.get(resolved_model)
+    if agent is None:
         logger.info(
-            "%s instantiating retrieval agent model=%s", _LOG_PREFIX, RETRIEVAL_MODEL
+            "%s instantiating retrieval agent model=%s", _LOG_PREFIX, resolved_model
         )
-        _retrieval_agent = Agent(
-            openrouter_model(RETRIEVAL_MODEL, provider=current_provider),
+        agent = Agent(
+            openrouter_model(resolved_model, provider=current_provider),
             system_prompt=_RETRIEVAL_SYSTEM_PROMPT,
             model_settings=openrouter_model_settings(),
             defer_model_check=True,
         )
-        _retrieval_agent_provider = current_provider
-    return _retrieval_agent
+        _retrieval_agents[resolved_model] = agent
+    return agent
 
 
 def _preview(text: str) -> str:
@@ -222,6 +234,7 @@ async def _retrieve_text(
     truncated = text[:_MODEL_TEXT_CHARS]
     if len(text) > _MODEL_TEXT_CHARS:
         truncated += f"\n\n[truncated: {len(text) - _MODEL_TEXT_CHARS} more characters]"
+    model_name = _effective_retrieval_model(ctx)
     logger.info(
         "%s text too long to return verbatim thread_id=%s s3_path=%s "
         "chars=%d limit=%d — condensing via %s",
@@ -230,7 +243,7 @@ async def _retrieve_text(
         s3_path,
         len(text),
         _VERBATIM_TEXT_CHARS,
-        RETRIEVAL_MODEL,
+        model_name,
     )
     return await _extract_with_agent(
         ctx,
@@ -378,12 +391,13 @@ async def retrieve_attachment(
             detail=f"thread_id={thread_id} stage=wrap_file",
         )
 
+    model_name = _effective_retrieval_model(ctx)
     logger.info(
         "%s invoking retrieval agent thread_id=%s s3_path=%s model=%s wrapper=%s",
         _LOG_PREFIX,
         thread_id,
         s3_path,
-        RETRIEVAL_MODEL,
+        model_name,
         type(file_content).__name__,
     )
 
@@ -430,16 +444,17 @@ async def _extract_with_agent(
     `file_content` is either a pydantic_ai `*Url` wrapper (the provider
     fetches it) or a plain `str` of already-extracted text.
     """
+    model_name = _effective_retrieval_model(ctx)
     try:
         reasoning_settings = await resolve_reasoning_model_settings(
-            RETRIEVAL_MODEL, effort="low"
+            model_name, effort="low"
         )
         run_kwargs = (
             {"model_settings": reasoning_settings}
             if reasoning_settings is not None
             else {}
         )
-        result = await _get_retrieval_agent().run(
+        result = await _get_retrieval_agent(model_name).run(
             [instruction, file_content], **run_kwargs
         )
         # Record the sub-agent call into the workflow's per-call usage
@@ -450,7 +465,7 @@ async def _extract_with_agent(
         ctx.deps.usage_collector.append(
             build_agent_call_usage(
                 agent_name="retrieve_attachment",
-                model_name=RETRIEVAL_MODEL,
+                model_name=model_name,
                 result=result,
             )
         )
@@ -465,7 +480,7 @@ async def _extract_with_agent(
             thread_id,
             s3_path,
             mime_type,
-            RETRIEVAL_MODEL,
+            model_name,
             (time.perf_counter() - started) * 1000,
         )
         # Hard failure — surface to the main agent as structured data so it

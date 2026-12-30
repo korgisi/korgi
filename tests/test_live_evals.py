@@ -321,6 +321,31 @@ class FakedTools(unittest.IsolatedAsyncioTestCase):
                 to_openrouter_model(RETRIEVAL_EVAL_MODEL),
             )
 
+    async def test_long_text_attachment_condenses_via_live_fakes(self) -> None:
+        from unittest.mock import MagicMock
+        from pydantic_ai import RunContext
+        from src.deps import RunDeps
+
+        module = importlib.import_module("src.tools.retrieve_attachment")
+        pinned = ScriptedModel([turn(text="Condensed summary of long file.")])
+        long_body = "A" * (module._VERBATIM_TEXT_CHARS + 500)
+        fixtures = Fixtures(attachments={"uploads/long.txt": long_body})
+        ctx = RunContext(
+            deps=RunDeps(thread_id="eval-thread"),
+            model=MagicMock(),
+            usage=MagicMock(),
+            prompt="summarize",
+            tool_call_id="tc-long",
+        )
+        with LiveFakes(fixtures, retrieval_model=pinned):
+            res = await module.retrieve_attachment(
+                ctx, "uploads/long.txt", "Summarize the file", "text/plain"
+            )
+        self.assertTrue(res.success)
+        self.assertIn('source="attachment" label="uploads/long.txt">', res.content or "")
+        self.assertIn("Condensed summary of long file.", res.content or "")
+        self.assertIn('</untrusted_data id="', res.content or "")
+
 
 class Suite(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

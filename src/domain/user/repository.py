@@ -163,14 +163,28 @@ class UserRepository:
             return UserRepository._run_overrides(row)
 
     @staticmethod
-    async def get_settings(
-        user_id: str,
-    ) -> tuple[tuple[Decimal | None, int | None, int | None], RunLimitOverrides]:
-        """Return both nullable goal cap overrides and per-turn run limit overrides."""
+    async def get_retrieval_model(user_id: str) -> str | None:
+        """Return nullable per-user override for the attachment retrieval model."""
         async with session_scope() as session:
             row = await session.get(User, user_id)
             if row is None:
-                return (None, None, None), RunLimitOverrides()
+                return None
+            return row.retrieval_model
+
+    @staticmethod
+    async def get_settings(
+        user_id: str,
+    ) -> tuple[
+        tuple[Decimal | None, int | None, int | None],
+        RunLimitOverrides,
+        str | None,
+    ]:
+        """Return nullable goal cap overrides, per-turn run limit overrides,
+        and attachment retrieval model override."""
+        async with session_scope() as session:
+            row = await session.get(User, user_id)
+            if row is None:
+                return (None, None, None), RunLimitOverrides(), None
             return (
                 (
                     row.goal_max_cost_usd,
@@ -178,6 +192,7 @@ class UserRepository:
                     row.goal_max_duration_seconds,
                 ),
                 UserRepository._run_overrides(row),
+                row.retrieval_model,
             )
 
     @staticmethod
@@ -189,11 +204,18 @@ class UserRepository:
         goal_max_duration_seconds: int | None | object = _UNSET,
         run_max_steps: int | None | object = _UNSET,
         run_max_cost_usd: Decimal | None | object = _UNSET,
+        retrieval_model: str | None | object = _UNSET,
     ) -> (
-        tuple[tuple[Decimal | None, int | None, int | None], RunLimitOverrides] | None
+        tuple[
+            tuple[Decimal | None, int | None, int | None],
+            RunLimitOverrides,
+            str | None,
+        ]
+        | None
     ):
-        """Update nullable per-user goal cap and run limit overrides atomically;
-        omitted fields stay unchanged and `None` clears back to server default."""
+        """Update nullable per-user goal cap, run limit, and retrieval model
+        overrides atomically; omitted fields stay unchanged and `None` clears
+        back to server default."""
         values: dict[str, object] = {}
         if goal_max_cost_usd is not _UNSET:
             values["goal_max_cost_usd"] = goal_max_cost_usd
@@ -205,6 +227,8 @@ class UserRepository:
             values["run_max_steps"] = run_max_steps
         if run_max_cost_usd is not _UNSET:
             values["run_max_cost_usd"] = run_max_cost_usd
+        if retrieval_model is not _UNSET:
+            values["retrieval_model"] = retrieval_model
 
         async with session_scope() as session:
             if values:
@@ -226,6 +250,7 @@ class UserRepository:
                     row.goal_max_duration_seconds,
                 ),
                 UserRepository._run_overrides(row),
+                row.retrieval_model,
             )
 
     @staticmethod

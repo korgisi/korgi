@@ -318,12 +318,14 @@ async def run_bot_consult(
             bot_name=target_bot.name,
             run_id=child_run_id,
             chat_model=model_name,
+            retrieval_model=parent_deps.retrieval_model,
             persist_steps=lifecycle.persist_usage if lifecycle.started_in_db else None,
             persist_compaction=None,
             drain_steering=None,
             limits=limits,
             child_limits=limits,
             persist_child_runs=parent_deps.persist_child_runs,
+            is_child_run=True,
             subagent_runner=parent_deps.subagent_runner,
             bot_call_chain=next_chain,
             stream_event_queue=stream_queue,
@@ -357,6 +359,38 @@ async def run_bot_consult(
 
         if result.status == RUN_WAITING_INPUT:
             questions = extract_questions(result.pending_requests)
+            permission_tools = [
+                req.tool_name
+                for req in result.pending_requests
+                if getattr(req, "kind", None) == "permission" and req.tool_name
+            ]
+            if permission_tools and not questions:
+                perm_msg = (
+                    "Consulted bot paused because tool approval is required at "
+                    f"the top level for: {', '.join(permission_tools)}."
+                )
+                await lifecycle.finish(
+                    status=RUN_FAILED,
+                    stop_reason=STOP_ERROR,
+                    error=perm_msg,
+                )
+                await lifecycle.emit_status("failed", STOP_ERROR, error=perm_msg)
+                lifecycle.report(
+                    status="failed",
+                    stop_reason=STOP_ERROR,
+                    messages=result.messages,
+                    error=perm_msg,
+                )
+                return AskBotResult(
+                    success=False,
+                    run_id=child_run_id,
+                    bot_id=target_bot.id,
+                    bot_name=target_bot.name,
+                    status="failed",
+                    stop_reason=STOP_ERROR,
+                    error_code="permission_required",
+                    error=perm_msg,
+                )
             partial = collect_response_text(result.messages).strip() or None
             finalized = await lifecycle.finish(
                 status=RUN_COMPLETED,
