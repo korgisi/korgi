@@ -1661,7 +1661,10 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     raise FileNotFoundError(key)
                 return scenario_attachments[key].encode("utf-8")[:max_bytes]
 
-        async def _scenario_key_is_readable(s3_key: str) -> bool:
+        async def _scenario_key_is_readable(
+            s3_key: str, *, chat_id: str | None = None
+        ) -> bool:
+            del chat_id
             return s3_key in scenario_attachments
 
         stack.enter_context(

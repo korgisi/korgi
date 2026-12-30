@@ -25,7 +25,7 @@ from src.core.untrusted import (
     frame_mcp_tool_description,
     frame_untrusted_value,
 )
-from src.mcp.helpers import format_mcp_error
+from src.mcp.helpers import format_mcp_error, scrub_tool_result
 from src.mcp.oauth import find_needs_auth_error
 
 logger = logging.getLogger(__name__)
@@ -287,8 +287,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         try:
-            raw_result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
-            return frame_untrusted_value(raw_result, source="mcp_tool", label=name)
+            result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
             # credentials and frame the error so models repair invalid arguments
@@ -345,6 +344,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
+        scrubbed = scrub_tool_result(result, self._current_secrets())
+        return frame_untrusted_value(scrubbed, source="mcp_tool", label=name)
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:
