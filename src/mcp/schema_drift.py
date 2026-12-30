@@ -10,7 +10,17 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True)
+class ApprovedToolBaseline:
+    """Last user-approved canonical definition baseline for one MCP tool."""
+
+    definition_hash: str
+    description: str | None = None
+    read_only: bool = False
 
 
 def compute_tool_definition_hash(

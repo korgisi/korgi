@@ -395,6 +395,7 @@ async def run_step_loop(
             mcp_registry=getattr(deps, "mcp_registry", None),
             child_limits=getattr(deps, "child_limits", None),
             persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
+            is_child_run=bool(getattr(deps, "is_child_run", False)),
             subagent_runner=getattr(deps, "subagent_runner", None),
             bot_call_chain=tuple(getattr(deps, "bot_call_chain", ()) or ()),
             stream_event_queue=getattr(deps, "stream_event_queue", None),

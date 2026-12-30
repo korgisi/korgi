@@ -113,6 +113,8 @@ class WorkflowDeps:
     """Optional override for child sub-agent run limits; None falls back to child defaults."""
     persist_child_runs: bool = False
     """True when child runs spawned by `task` should be persisted to `chat_run`."""
+    is_child_run: bool = False
+    """True when executing inside a delegated child run (`task` or `ask_bot`)."""
     subagent_runner: Callable[..., Awaitable[Any]] | None = None
     """Optional override for executing child sub-agent runs (used in tests/scenarios)."""
     bot_call_chain: tuple[str, ...] = ()

@@ -275,6 +275,7 @@ class McpApiDbCase(MigratedDbTestCase):
                     "enabled": True,
                     "schemaDrifted": False,
                     "driftReason": None,
+                    "pendingDescription": None,
                 },
                 {
                     "name": "search",
@@ -283,6 +284,7 @@ class McpApiDbCase(MigratedDbTestCase):
                     "enabled": True,
                     "schemaDrifted": False,
                     "driftReason": None,
+                    "pendingDescription": None,
                 },
             ],
         )

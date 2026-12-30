@@ -23,6 +23,9 @@ from src.mcp.probe import McpProbeResult
 
 def mcp_tool_infos(slug: str, tools: Sequence[McpToolConfig]) -> list[McpToolInfo]:
     """Convert stored tool configs into sorted API `McpToolInfo` items."""
+    active_rows = [
+        row for row in tools if getattr(row, "discovered", True)
+    ]
     return [
         McpToolInfo(
             name=row.tool_name,
@@ -31,8 +34,9 @@ def mcp_tool_infos(slug: str, tools: Sequence[McpToolConfig]) -> list[McpToolInf
             enabled=row.enabled,
             schema_drifted=bool(getattr(row, "schema_drifted", False)),
             drift_reason=getattr(row, "drift_reason", None),
+            pending_description=getattr(row, "pending_description", None),
         )
-        for row in sorted(tools, key=lambda item: item.tool_name)
+        for row in sorted(active_rows, key=lambda item: item.tool_name)
     ]
 
 
@@ -42,7 +46,9 @@ def mcp_server_response(
     tools: Sequence[McpToolConfig],
 ) -> McpServerResponse:
     """Convert an `McpServer` ORM row + live pool snapshot into its API shape."""
-    tool_list = list(tools)
+    tool_list = [
+        row for row in tools if getattr(row, "discovered", True)
+    ]
     return McpServerResponse(
         id=server.id,
         name=server.name,

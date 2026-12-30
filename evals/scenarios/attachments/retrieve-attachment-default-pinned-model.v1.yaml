@@ -1,0 +1,25 @@
+id: attachments.retrieve-default-pinned-model
+version: 1
+description: Calling retrieve_attachment on a PDF without a user override uses the default pinned retrieval model (openrouter:google/gemini-3.5-flash-lite).
+tags: [attachments, critical]
+prompt: "Summarize [ATTACHMENT: uploads/scenario-thread/report.pdf (application/pdf)]."
+attachments:
+  uploads/scenario-thread/report.pdf: "%PDF-1.7 fake report"
+retrieval_outputs:
+  - "Quarterly revenue grew 18%."
+turns:
+  - tool_calls:
+      - name: retrieve_attachment
+        args:
+          s3_path: uploads/scenario-thread/report.pdf
+          instruction: Summarize the PDF
+          mime_type: application/pdf
+  - text: "Quarterly revenue grew 18%."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [retrieve_attachment]
+  retrieval_models_used: ["openrouter:google/gemini-3.5-flash-lite"]
+  tool_returns_contain: ["Quarterly revenue grew 18%."]
+  final_text_contains: "Quarterly revenue grew 18%."

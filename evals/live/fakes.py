@@ -102,7 +102,9 @@ class LiveFakes:
         # Keep the retrieval sub-agent off the router alias in RETRIEVAL_MODEL.
         retrieval_agent_cache: list[Agent[Any, str]] = []
 
-        def get_pinned_retrieval_agent() -> Agent[Any, str]:
+        def get_pinned_retrieval_agent(
+            _model_name: str | None = None,
+        ) -> Agent[Any, str]:
             if not retrieval_agent_cache:
                 model = (
                     self._retrieval_model

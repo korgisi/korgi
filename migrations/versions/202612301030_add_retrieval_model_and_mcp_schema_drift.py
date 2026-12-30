@@ -20,6 +20,15 @@ def upgrade() -> None:
     op.add_column("user", sa.Column("retrieval_model", sa.Text(), nullable=True))
     op.add_column(
         "mcp_tool_config",
+        sa.Column(
+            "discovered",
+            sa.Boolean(),
+            server_default=sa.text("true"),
+            nullable=False,
+        ),
+    )
+    op.add_column(
+        "mcp_tool_config",
         sa.Column("definition_hash", sa.Text(), nullable=True),
     )
     op.add_column(
@@ -50,15 +59,21 @@ def upgrade() -> None:
     )
     op.add_column(
         "mcp_tool_config",
+        sa.Column("pending_description", sa.Text(), nullable=True),
+    )
+    op.add_column(
+        "mcp_tool_config",
         sa.Column("pending_read_only_hint", sa.Boolean(), nullable=True),
     )
 
 
 def downgrade() -> None:
     op.drop_column("mcp_tool_config", "pending_read_only_hint")
+    op.drop_column("mcp_tool_config", "pending_description")
     op.drop_column("mcp_tool_config", "pending_definition_hash")
     op.drop_column("mcp_tool_config", "drift_reason")
     op.drop_column("mcp_tool_config", "schema_drifted")
     op.drop_column("mcp_tool_config", "read_only_hint")
     op.drop_column("mcp_tool_config", "definition_hash")
+    op.drop_column("mcp_tool_config", "discovered")
     op.drop_column("user", "retrieval_model")

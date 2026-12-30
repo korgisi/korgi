@@ -134,6 +134,8 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
             {"runMaxCostUsd": 0},
             {"runMaxCostUsd": "0.000000001"},
             {"retrievalModel": "   "},
+            {"retrievalModel": "openrouter:"},
+            {"retrievalModel": "openrouter:   "},
         ):
             bad = await self.client.patch(f"{V1}/settings", json=bad_payload)
             self.assertEqual(bad.status_code, 400, bad_payload)

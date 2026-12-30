@@ -852,6 +852,12 @@ class McpToolConfig(TimestampsMixin, Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    # True while currently advertised in `tools/list`. Retained as `false` when
+    # a tool disappears so omitting and re-adding a tool cannot reset its
+    # approved `definition_hash` baseline.
+    discovered: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
     # SHA-256 of the last approved canonical tool definition (`name`,
     # `description`, `inputSchema`, `readOnlyHint`). Null on legacy rows until
     # first discovery baselines them.
@@ -867,6 +873,7 @@ class McpToolConfig(TimestampsMixin, Base):
     )
     drift_reason: Mapped[str | None] = mapped_column(Text)
     pending_definition_hash: Mapped[str | None] = mapped_column(Text)
+    pending_description: Mapped[str | None] = mapped_column(Text)
     pending_read_only_hint: Mapped[bool | None] = mapped_column(Boolean)
 
     server: Mapped[McpServer] = relationship(back_populates="tools")

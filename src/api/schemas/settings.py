@@ -3,6 +3,7 @@ from decimal import Decimal
 from pydantic import Field, field_validator
 
 from src.api.schemas.base import ApiModel
+from src.core.openrouter import bare_openrouter_model_id
 
 MAX_GOAL_COST_USD = Decimal(1000)
 MAX_GOAL_STEPS = 10_000
@@ -94,7 +95,7 @@ class UpdateUserSettingsRequest(ApiModel):
     def _clean_retrieval_model(cls, value: object) -> object:
         if isinstance(value, str):
             cleaned = value.strip()
-            if not cleaned:
+            if not cleaned or not bare_openrouter_model_id(cleaned):
                 raise ValueError("retrievalModel must not be empty")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
                 raise ValueError("retrievalModel must not contain control characters")

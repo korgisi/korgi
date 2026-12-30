@@ -63,6 +63,7 @@ from src.mcp.oauth_storage import (
     collect_oauth_secret_values,
     decrypt_oauth_state,
 )
+from src.mcp.schema_drift import ApprovedToolBaseline
 from src.mcp.toolset import ResilientMcpToolset
 
 logger = logging.getLogger(__name__)
@@ -989,7 +990,11 @@ class McpConnectionPool:
             ):
                 continue
 
-            tool_rows = list(server.tools or ())
+            tool_rows = [
+                cfg
+                for cfg in (server.tools or ())
+                if getattr(cfg, "discovered", True)
+            ]
             disabled_names = {cfg.tool_name for cfg in tool_rows if not cfg.enabled}
             if snapshot.needs_db_sync or snapshot.freshly_fetched:
                 try:
@@ -1010,19 +1015,29 @@ class McpConnectionPool:
                         entry_after_sync.tools_synced = True
                 except Exception:
                     logger.warning(
-                        "Failed to sync discovered tools for MCP server %s",
+                        "Failed to sync discovered tools for MCP server %s; "
+                        "skipping server for this run so unverified tool definitions "
+                        "are never exposed",
                         server.id,
                         exc_info=True,
                     )
+                    continue
 
             drifted_tools = {
                 cfg.tool_name: (cfg.drift_reason or "tool definition changed")
                 for cfg in tool_rows
                 if getattr(cfg, "schema_drifted", False)
             }
-            discovered_descriptions = {
-                tool.name: tool.description for tool in snapshot.tools
+            approved_baselines = {
+                cfg.tool_name: ApprovedToolBaseline(
+                    definition_hash=cfg.definition_hash,
+                    description=cfg.description,
+                    read_only=bool(getattr(cfg, "read_only_hint", False)),
+                )
+                for cfg in tool_rows
+                if getattr(cfg, "definition_hash", None)
             }
+            discovered_by_name = {tool.name: tool for tool in snapshot.tools}
 
             # Re-verify the snapshot's client wasn't closed/replaced during DB awaits.
             current_entry = self._entries.get(server.id)
@@ -1051,14 +1066,28 @@ class McpConnectionPool:
 
             async def _acknowledge_drift(
                 tool_name: str,
+                approved_hash: str | None = None,
+                live_description: str | None = None,
+                live_read_only: bool = False,
                 *,
                 sid: str = server.id,
-                descriptions: dict[str, str | None] = discovered_descriptions,
+                discovered_map: dict[str, DiscoveredTool] = discovered_by_name,
             ) -> None:
+                disc = discovered_map.get(tool_name)
                 await McpServerRepository.acknowledge_tool_drift(
                     sid,
                     tool_name,
-                    description=descriptions.get(tool_name, UNSET),
+                    expected_hash=approved_hash,
+                    description=(
+                        live_description
+                        if live_description is not None
+                        else (disc.description if disc is not None else UNSET)
+                    ),
+                    read_only_hint=(
+                        live_read_only
+                        if approved_hash is not None
+                        else (disc.read_only if disc is not None else UNSET)
+                    ),
                 )
 
             toolset = ResilientMcpToolset(
@@ -1067,6 +1096,7 @@ class McpConnectionPool:
                 slug=server.slug,
                 disabled_tools=frozenset(disabled_names),
                 drifted_tools=dict(drifted_tools),
+                approved_baselines=dict(approved_baselines),
                 on_drift_approved=_acknowledge_drift,
                 secrets=snapshot.secrets,
                 secrets_provider=snapshot.secrets_provider,

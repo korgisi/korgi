@@ -31,6 +31,7 @@ class McpToolInfo(ApiModel):
     enabled: bool = True
     schema_drifted: bool = False
     drift_reason: str | None = None
+    pending_description: str | None = None
 
 
 class McpServerResponse(ApiModel):

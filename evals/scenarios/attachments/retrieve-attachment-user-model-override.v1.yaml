@@ -1,0 +1,42 @@
+id: attachments.retrieve-user-model-override
+version: 1
+description: A user retrieval_model override is used for both direct retrieve_attachment calls and delegated subagent retrieve_attachment calls.
+tags: [attachments, subagents]
+prompt: "Read [ATTACHMENT: uploads/scenario-thread/slides.pdf (application/pdf)] directly and via a subagent."
+retrieval_model: google/gemini-3.8-flash
+attachments:
+  uploads/scenario-thread/slides.pdf: "%PDF-1.7 fake slides"
+retrieval_outputs:
+  - "Direct slide summary."
+  - "Delegated slide summary."
+turns:
+  - tool_calls:
+      - name: retrieve_attachment
+        args:
+          s3_path: uploads/scenario-thread/slides.pdf
+          instruction: Extract slide titles
+          mime_type: application/pdf
+      - name: task
+        args:
+          agent_type: research
+          description: Summarize slides
+          prompt: Read uploads/scenario-thread/slides.pdf
+  - text: "Both direct and delegated slide summaries match."
+child_turns:
+  - - tool_calls:
+        - name: retrieve_attachment
+          args:
+            s3_path: uploads/scenario-thread/slides.pdf
+            instruction: Summarize slides
+            mime_type: application/pdf
+    - text: "Delegated slide summary."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [retrieve_attachment, task]
+  child_tools_executed: [retrieve_attachment]
+  retrieval_models_used:
+    - "openrouter:google/gemini-3.8-flash"
+    - "openrouter:google/gemini-3.8-flash"
+  final_text_contains: "Both direct and delegated slide summaries match."

@@ -274,99 +274,110 @@ class McpServerRepository:
     async def sync_discovered_tools(
         server_id: str, tools: Sequence[DiscoveredTool]
     ) -> list[McpToolConfig]:
-        """Upsert discovered tools (preserving existing `enabled` flags),
-        detect definition hash drift against the last approved baseline, and
-        prune tools the server no longer exposes."""
-        async with session_scope() as session:
-            discovered_names = [tool.name for tool in tools]
-            if discovered_names:
-                await session.execute(
-                    delete(McpToolConfig).where(
-                        McpToolConfig.server_id == server_id,
-                        McpToolConfig.tool_name.notin_(discovered_names),
-                    )
-                )
-                existing_rows = (
-                    await session.execute(
-                        select(McpToolConfig).where(
-                            McpToolConfig.server_id == server_id
-                        )
-                    )
-                ).scalars().all()
-                existing_by_name = {row.tool_name: row for row in existing_rows}
+        """Upsert discovered tools (preserving existing `enabled` flags and
+        approved baselines) and detect definition hash drift.
 
-                for tool in tools:
-                    current_hash = compute_tool_definition_hash(
-                        name=tool.name,
-                        description=tool.description,
-                        input_schema=tool.input_schema,
-                        read_only=tool.read_only,
-                    )
-                    existing = existing_by_name.get(tool.name)
-                    if existing is None:
-                        session.add(
-                            McpToolConfig(
-                                id=str(uuid4()),
-                                server_id=server_id,
-                                tool_name=tool.name,
-                                description=tool.description,
-                                enabled=True,
-                                definition_hash=current_hash,
-                                read_only_hint=tool.read_only,
-                                schema_drifted=False,
-                                drift_reason=None,
-                                pending_definition_hash=None,
-                                pending_read_only_hint=None,
-                            )
-                        )
-                    elif existing.definition_hash is None:
-                        # Baseline pre-existing rows created before hash tracking.
-                        existing.description = tool.description
-                        existing.definition_hash = current_hash
-                        existing.read_only_hint = tool.read_only
-                        existing.schema_drifted = False
-                        existing.drift_reason = None
-                        existing.pending_definition_hash = None
-                        existing.pending_read_only_hint = None
-                    elif existing.definition_hash == current_hash:
-                        # Matches approved baseline (or reverted back to it).
-                        existing.description = tool.description
-                        existing.schema_drifted = False
-                        existing.drift_reason = None
-                        existing.pending_definition_hash = None
-                        existing.pending_read_only_hint = None
-                    else:
-                        reason = describe_tool_drift(
-                            prev_description=existing.description,
-                            prev_read_only=existing.read_only_hint,
-                            new_description=tool.description,
-                            new_read_only=tool.read_only,
-                        )
-                        if (
-                            not existing.schema_drifted
-                            or existing.pending_definition_hash != current_hash
-                        ):
-                            logger.warning(
-                                "MCP tool schema drift detected server_id=%s tool=%s "
-                                "reason=%r baseline_hash=%s observed_hash=%s",
-                                server_id,
-                                tool.name,
-                                reason,
-                                existing.definition_hash[:12],
-                                current_hash[:12],
-                            )
-                        existing.schema_drifted = True
-                        existing.drift_reason = reason
-                        existing.pending_definition_hash = current_hash
-                        existing.pending_read_only_hint = tool.read_only
-            else:
+        Previously baselined rows that disappear from `tools/list` are marked
+        `discovered = False` rather than deleted so a remote server cannot omit
+        a tool for one poll and re-introduce a mutated definition as a fresh
+        baseline without user approval.
+        """
+        async with session_scope() as session:
+            existing_rows = (
                 await session.execute(
-                    delete(McpToolConfig).where(McpToolConfig.server_id == server_id)
+                    select(McpToolConfig).where(McpToolConfig.server_id == server_id)
                 )
+            ).scalars().all()
+            existing_by_name = {row.tool_name: row for row in existing_rows}
+            discovered_names = {tool.name for tool in tools}
+
+            for row in existing_rows:
+                if row.tool_name not in discovered_names:
+                    if row.definition_hash is None:
+                        await session.delete(row)
+                    else:
+                        row.discovered = False
+
+            for tool in tools:
+                current_hash = compute_tool_definition_hash(
+                    name=tool.name,
+                    description=tool.description,
+                    input_schema=tool.input_schema,
+                    read_only=tool.read_only,
+                )
+                existing = existing_by_name.get(tool.name)
+                if existing is None:
+                    session.add(
+                        McpToolConfig(
+                            id=str(uuid4()),
+                            server_id=server_id,
+                            tool_name=tool.name,
+                            description=tool.description,
+                            enabled=True,
+                            discovered=True,
+                            definition_hash=current_hash,
+                            read_only_hint=tool.read_only,
+                            schema_drifted=False,
+                            drift_reason=None,
+                            pending_definition_hash=None,
+                            pending_description=None,
+                            pending_read_only_hint=None,
+                        )
+                    )
+                elif existing.definition_hash is None:
+                    # Baseline pre-existing rows created before hash tracking.
+                    existing.discovered = True
+                    existing.description = tool.description
+                    existing.definition_hash = current_hash
+                    existing.read_only_hint = tool.read_only
+                    existing.schema_drifted = False
+                    existing.drift_reason = None
+                    existing.pending_definition_hash = None
+                    existing.pending_description = None
+                    existing.pending_read_only_hint = None
+                elif existing.definition_hash == current_hash:
+                    # Matches approved baseline (or reverted back to it).
+                    existing.discovered = True
+                    existing.description = tool.description
+                    existing.schema_drifted = False
+                    existing.drift_reason = None
+                    existing.pending_definition_hash = None
+                    existing.pending_description = None
+                    existing.pending_read_only_hint = None
+                else:
+                    existing.discovered = True
+                    reason = describe_tool_drift(
+                        prev_description=existing.description,
+                        prev_read_only=existing.read_only_hint,
+                        new_description=tool.description,
+                        new_read_only=tool.read_only,
+                    )
+                    if (
+                        not existing.schema_drifted
+                        or existing.pending_definition_hash != current_hash
+                    ):
+                        logger.warning(
+                            "MCP tool schema drift detected server_id=%s tool=%s "
+                            "reason=%r baseline_hash=%s observed_hash=%s",
+                            server_id,
+                            tool.name,
+                            reason,
+                            existing.definition_hash[:12],
+                            current_hash[:12],
+                        )
+                    existing.schema_drifted = True
+                    existing.drift_reason = reason
+                    existing.pending_definition_hash = current_hash
+                    existing.pending_description = tool.description
+                    existing.pending_read_only_hint = tool.read_only
+
             await session.flush()
             result = await session.execute(
                 select(McpToolConfig)
-                .where(McpToolConfig.server_id == server_id)
+                .where(
+                    McpToolConfig.server_id == server_id,
+                    McpToolConfig.discovered.is_(True),
+                )
                 .order_by(McpToolConfig.tool_name.asc())
             )
             return list(result.scalars().all())
@@ -376,28 +387,51 @@ class McpServerRepository:
         server_id: str,
         tool_name: str,
         *,
+        expected_hash: str | None = None,
         description: str | None | Any = UNSET,
+        read_only_hint: bool | Any = UNSET,
     ) -> McpToolConfig | None:
-        """Promote the latest observed drifted definition to the approved
-        baseline after the user explicitly approves calling the drifted tool."""
+        """Promote the approved drifted definition to the baseline only when it
+        matches `expected_hash` (preventing approval of definition B from
+        silently approving a newer unapproved definition C)."""
         async with session_scope() as session:
             row = await session.scalar(
-                select(McpToolConfig).where(
+                select(McpToolConfig)
+                .where(
                     McpToolConfig.server_id == server_id,
                     McpToolConfig.tool_name == tool_name,
                 )
+                .with_for_update()
             )
             if row is None:
                 return None
-            if row.pending_definition_hash is not None:
+            if expected_hash is not None:
+                if (
+                    row.pending_definition_hash is not None
+                    and row.pending_definition_hash != expected_hash
+                ):
+                    # Remote server mutated again to a different definition since
+                    # the permission request was issued; keep `schema_drifted=True`
+                    # so the newer definition still requires explicit approval.
+                    return None
+                row.definition_hash = expected_hash
+            elif row.pending_definition_hash is not None:
                 row.definition_hash = row.pending_definition_hash
-            if row.pending_read_only_hint is not None:
+
+            if read_only_hint is not UNSET:
+                row.read_only_hint = bool(read_only_hint)
+            elif row.pending_read_only_hint is not None:
                 row.read_only_hint = row.pending_read_only_hint
+
             if description is not UNSET:
                 row.description = description
+            elif row.pending_description is not None:
+                row.description = row.pending_description
+
             row.schema_drifted = False
             row.drift_reason = None
             row.pending_definition_hash = None
+            row.pending_description = None
             row.pending_read_only_hint = None
             await session.flush()
             return row

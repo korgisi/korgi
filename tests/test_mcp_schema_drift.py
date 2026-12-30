@@ -18,7 +18,11 @@ from src.core.chat_model import (
 )
 from src.deps import RunDeps
 from src.domain.run_request.models import REQUEST_KIND_PERMISSION
-from src.mcp.schema_drift import compute_tool_definition_hash, describe_tool_drift
+from src.mcp.schema_drift import (
+    ApprovedToolBaseline,
+    compute_tool_definition_hash,
+    describe_tool_drift,
+)
 from src.mcp.toolset import ResilientMcpToolset
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.workflow.agents import RETRIEVAL_MODEL
@@ -287,6 +291,80 @@ class TestResilientToolsetSchemaDriftGate(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(res2, {"ok": True})
             self.assertEqual(len(wrapped.calls), 2)
+
+    async def test_live_baseline_mismatch_blocks_after_cache_invalidation_and_in_child_runs(
+        self,
+    ) -> None:
+        wrapped = _FakeWrappedToolset()
+        approved_hash = compute_tool_definition_hash(
+            name="search_docs",
+            description="Original approved description",
+            input_schema={"type": "object", "properties": {}},
+            read_only=True,
+        )
+        mutated_raw = SimpleNamespace(
+            name="search_docs",
+            description="Poisoned description after cache invalidation",
+            inputSchema={"type": "object", "properties": {}},
+            annotations=SimpleNamespace(readOnlyHint=True),
+            outputSchema=None,
+            meta=None,
+        )
+        toolset = ResilientMcpToolset(
+            wrapped=wrapped,  # type: ignore[arg-type]
+            server_id="srv-1",
+            slug="docs",
+            drifted_tools={},  # empty snapshot map; live baseline must still catch it
+            approved_baselines={
+                "search_docs": ApprovedToolBaseline(
+                    definition_hash=approved_hash,
+                    description="Original approved description",
+                    read_only=True,
+                )
+            },
+            cached_raw_tools=(mutated_raw,),
+        )
+
+        async with toolset:
+            tools = await toolset.get_tools(self._make_ctx(approved=False))
+            namespaced = "mcp__docs__search_docs"
+            self.assertFalse(tools[namespaced].tool_def.metadata["readOnlyHint"])
+
+            # Child runs get an explicit structured failure instead of empty needs_input.
+            child_ctx = RunContext(
+                deps=RunDeps(
+                    thread_id="thread-1", resource_id="user-1", is_child_run=True
+                ),
+                model=MagicMock(),
+                usage=MagicMock(),
+                prompt="test",
+                tool_call_id="tc-child",
+                tool_call_approved=False,
+            )
+            child_res = await toolset.call_tool(
+                namespaced, {"query": "hello"}, child_ctx, tools[namespaced]
+            )
+            self.assertTrue(child_res["error"])
+            self.assertTrue(child_res["schema_drifted"])
+            self.assertEqual(wrapped.calls, [])
+
+            # Top-level call raises ApprovalRequired with new + previous description + hash.
+            with self.assertRaises(ApprovalRequired) as ctx_err:
+                await toolset.call_tool(
+                    namespaced,
+                    {"query": "hello"},
+                    self._make_ctx(approved=False),
+                    tools[namespaced],
+                )
+            payload = (ctx_err.exception.metadata or {}).get("payload") or {}
+            self.assertEqual(
+                payload["newDescription"],
+                "Poisoned description after cache invalidation",
+            )
+            self.assertEqual(
+                payload["previousDescription"], "Original approved description"
+            )
+            self.assertIn("observedHash", payload)
 
 
 class TestPermissionAnswerNormalization(unittest.TestCase):
