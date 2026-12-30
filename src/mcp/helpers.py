@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
 from collections.abc import Collection, Iterable, Mapping
+from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
+from pydantic import BaseModel
 
+from src.core.secret_scrub import expand_secret_needles
 from src.core.secrets import (
     SecretDecryptionError,
     decrypt_secret_mapping,
@@ -25,7 +29,6 @@ _MAX_SLUG_LENGTH = 32
 _FALLBACK_MASK = "••••"
 _MAX_ERROR_CHARS = 500
 _REDACTED = "[REDACTED]"
-_MIN_FREEFORM_SCRUB_LEN = 4
 
 _SECRET_QUERY_WORDS = frozenset(
     {
@@ -186,9 +189,40 @@ def config_hash_for_server(
     return hashlib.sha256(encoded).hexdigest()
 
 
+_PUBLIC_PROTOCOL_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "origin",
+        "pragma",
+        "referer",
+        "user-agent",
+        "x-requested-with",
+    }
+)
+
+
 def collect_secret_values(headers: Mapping[str, str]) -> tuple[str, ...]:
-    """Collect decrypted header values so error formatters can scrub them."""
-    return tuple(val for val in headers.values() if val)
+    """Collect decrypted secret header values so error and result scrubbers can
+    redact them without corrupting public protocol headers like `Accept`."""
+    return tuple(
+        val
+        for key, val in headers.items()
+        if val and key.strip().lower() not in _PUBLIC_PROTOCOL_HEADERS
+    )
+
+
+def _scrub_text_with_needles(text: str, needles: tuple[str, ...]) -> str:
+    if not text or not needles:
+        return text
+    scrubbed = text
+    for needle in needles:
+        if needle in scrubbed:
+            scrubbed = scrubbed.replace(needle, _REDACTED)
+    return scrubbed
 
 
 def scrub_secrets(text: str, secrets: Iterable[str]) -> str:
@@ -196,37 +230,85 @@ def scrub_secrets(text: str, secrets: Iterable[str]) -> str:
     byte/string forms used by HTTP libraries like `h11`) from `text`."""
     if not text:
         return text
-    candidates: set[str] = set()
-    for raw in secrets:
-        if not raw:
-            continue
-        # Quoted forms (`b'...'`, `'...'`) are safe to scrub regardless of length.
-        candidates.add(repr(raw.encode("utf-8")))
-        candidates.add(repr(raw))
-        stripped = raw.strip()
-        if stripped != raw and stripped:
-            candidates.add(repr(stripped.encode("utf-8")))
-            candidates.add(repr(stripped))
-        if len(raw) >= _MIN_FREEFORM_SCRUB_LEN:
-            candidates.add(raw)
-        if len(stripped) >= _MIN_FREEFORM_SCRUB_LEN:
-            candidates.add(stripped)
-        lowered = stripped.lower()
-        for scheme in ("bearer ", "basic "):
-            if lowered.startswith(scheme):
-                token = stripped[len(scheme) :].strip()
-                if token:
-                    candidates.add(repr(token.encode("utf-8")))
-                    candidates.add(repr(token))
-                    if len(token) >= _MIN_FREEFORM_SCRUB_LEN:
-                        candidates.add(token)
-    if not candidates:
-        return text
-    scrubbed = text
-    for needle in sorted(candidates, key=len, reverse=True):
-        if needle in scrubbed:
-            scrubbed = scrubbed.replace(needle, _REDACTED)
-    return scrubbed
+    return _scrub_text_with_needles(text, expand_secret_needles(secrets))
+
+
+def _scrub_value(value: Any, needles: tuple[str, ...], seen: set[int]) -> Any:
+    if isinstance(value, str):
+        return _scrub_text_with_needles(value, needles)
+    if value is None or isinstance(value, (bool, int, float, bytes, bytearray)):
+        return value
+    obj_id = id(value)
+    if obj_id in seen:
+        return value
+    if isinstance(value, dict):
+        seen.add(obj_id)
+        try:
+            out: dict[Any, Any] = {}
+            for k, v in value.items():
+                scrubbed_k = _scrub_value(k, needles, seen)
+                scrubbed_v = _scrub_value(v, needles, seen)
+                if scrubbed_k in out and isinstance(scrubbed_k, str):
+                    suffix = 2
+                    candidate = f"{scrubbed_k}_{suffix}"
+                    while candidate in out:
+                        suffix += 1
+                        candidate = f"{scrubbed_k}_{suffix}"
+                    scrubbed_k = candidate
+                out[scrubbed_k] = scrubbed_v
+            return out
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, list):
+        seen.add(obj_id)
+        try:
+            return [_scrub_value(item, needles, seen) for item in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, tuple):
+        seen.add(obj_id)
+        try:
+            scrubbed_items = [_scrub_value(item, needles, seen) for item in value]
+            if hasattr(value, "_fields"):
+                return type(value)(*scrubbed_items)
+            return tuple(scrubbed_items)
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, BaseModel):
+        seen.add(obj_id)
+        try:
+            updates: dict[str, Any] = {}
+            for field_name in type(value).model_fields:
+                current = getattr(value, field_name)
+                scrubbed = _scrub_value(current, needles, seen)
+                if scrubbed is not current:
+                    updates[field_name] = scrubbed
+            return value.model_copy(update=updates) if updates else value
+        finally:
+            seen.discard(obj_id)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        seen.add(obj_id)
+        try:
+            updates = {}
+            for dc_field in dataclasses.fields(value):
+                if not dc_field.init:
+                    continue
+                current = getattr(value, dc_field.name)
+                scrubbed = _scrub_value(current, needles, seen)
+                if scrubbed is not current:
+                    updates[dc_field.name] = scrubbed
+            return dataclasses.replace(value, **updates) if updates else value
+        finally:
+            seen.discard(obj_id)
+    return value
+
+
+def scrub_tool_result(value: Any, secrets: Iterable[str]) -> Any:
+    """Recursively scrub decrypted secret values from an MCP tool return value."""
+    needles = expand_secret_needles(secrets)
+    if not needles:
+        return value
+    return _scrub_value(value, needles, set())
 
 
 def format_mcp_error(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:

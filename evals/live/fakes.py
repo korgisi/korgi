@@ -67,7 +67,10 @@ class LiveFakes:
         )
         attachments = set(storage._objects)
 
-        async def key_is_readable(s3_key: str) -> bool:
+        async def key_is_readable(
+            s3_key: str, *, chat_id: str | None = None
+        ) -> bool:
+            del chat_id
             return s3_key in attachments
 
         async def create_job(**kwargs: Any) -> bool:

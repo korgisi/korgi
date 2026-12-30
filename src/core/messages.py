@@ -165,9 +165,12 @@ async def claim_uploads(
     for msg in messages:
         msg_copy = copy.deepcopy(msg)
         for part in get_file_parts(msg_copy) or []:
-            if not is_stored_key_part(part):
+            if is_stored_key_part(part):
+                key = get_file_url(part)
+            elif is_already_cloned_part(part):
+                key = part["s3Key"]
+            else:
                 continue
-            key = get_file_url(part)
             if not is_file_row_key(key) or not await FileRepository.claim_for_chat(
                 s3_key=key, user_id=user_id, chat_id=chat_id
             ):
