@@ -19,8 +19,8 @@ from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import SchemaValidator
 
-from src.core.run_limits import default_run_limits
-from src.mcp.helpers import format_mcp_error
+from src.core.run_limits import default_compaction_limits, default_run_limits
+from src.mcp.helpers import format_mcp_error, truncate_mcp_output
 from src.mcp.oauth import find_needs_auth_error
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     on_needs_auth: Callable[[str], None] | None = None
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
+    max_output_chars: int | None = None
     cached_raw_tools: tuple[Any, ...] | None = None
     _enter_count: int = field(default=0, init=False, repr=False)
     _enter_lock: asyncio.Lock = field(
@@ -263,7 +264,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         try:
-            return await self.wrapped.call_tool(name, tool_args, ctx, tool)
+            result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
             # credentials and frame the error so models repair invalid arguments
@@ -320,6 +321,12 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
+        limit = (
+            self.max_output_chars
+            if self.max_output_chars is not None
+            else default_compaction_limits().tool_output_max_chars
+        )
+        return truncate_mcp_output(result, max_chars=limit)
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:

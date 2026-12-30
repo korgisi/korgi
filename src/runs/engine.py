@@ -264,6 +264,13 @@ class RunEngine:
                 if self._by_chat.get(job.chat_id) is not None:
                     continue
 
+            if (
+                job.max_concurrent_runs is not None
+                and job.max_concurrent_runs > 0
+                and len(self._by_id) >= job.max_concurrent_runs
+            ):
+                return StartResult("concurrency_limit")
+
             run = ActiveRun(
                 id=job.id,
                 chat_id=job.chat_id,

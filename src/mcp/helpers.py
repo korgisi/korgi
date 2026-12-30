@@ -6,9 +6,11 @@ import hashlib
 import json
 import re
 from collections.abc import Collection, Iterable, Mapping
+from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
+from pydantic_ai.messages import BinaryContent, ToolReturn
 
 from src.core.secrets import (
     SecretDecryptionError,
@@ -242,3 +244,94 @@ def format_mcp_error(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
 
 def encrypt_oauth_blob(server_id: str, plaintext: str) -> str:
     return encrypt_secret(plaintext, context=f"mcp:{server_id}:oauth")
+
+
+def truncate_mcp_text(text: str, *, max_chars: int) -> str:
+    """Clip an oversized MCP text payload so the result (including its
+    truncation marker) fits within `max_chars`."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    kept = max_chars
+    for _ in range(4):
+        omitted = len(text) - kept
+        notice = (
+            f"[truncated {omitted} chars; narrow your query or fetch specific range]"
+        )
+        if len(notice) >= max_chars:
+            return notice[:max_chars]
+        next_kept = max(0, max_chars - len(notice) - 1)
+        if next_kept == kept:
+            return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+        kept = next_kept
+    omitted = len(text) - kept
+    notice = f"[truncated {omitted} chars; narrow your query or fetch specific range]"
+    if len(notice) >= max_chars:
+        return notice[:max_chars]
+    return notice if kept == 0 else f"{text[:kept]}\n{notice}"
+
+
+def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
+    """Bound an MCP tool return payload before it enters SSE or model history.
+
+    Returns small payloads unchanged (preserving structured dicts/lists and
+    `ToolReturn` objects) and clips oversized payloads with a clear truncation
+    marker.
+    """
+    if max_chars <= 0 or result is None:
+        return result
+    if isinstance(result, str):
+        return truncate_mcp_text(result, max_chars=max_chars)
+    if isinstance(result, BinaryContent):
+        if len(result.data) <= max_chars:
+            return result
+        return (
+            f"[truncated binary MCP output ({len(result.data)} bytes, "
+            f"media_type={result.media_type}); narrow your query or fetch specific range]"
+        )
+    if isinstance(result, ToolReturn):
+        new_value = truncate_mcp_output(result.return_value, max_chars=max_chars)
+        new_content = (
+            truncate_mcp_output(result.content, max_chars=max_chars)
+            if result.content is not None
+            else None
+        )
+        if new_value is result.return_value and new_content is result.content:
+            return result
+        return ToolReturn(
+            return_value=new_value,
+            content=new_content,
+            metadata=result.metadata,
+        )
+    if isinstance(result, list) and any(
+        isinstance(item, BinaryContent) for item in result
+    ):
+        remaining = max_chars
+        bounded_items: list[Any] = []
+        changed = False
+        for item in result:
+            if remaining <= 0:
+                bounded_items.append(
+                    "[truncated remaining MCP output items; narrow your query or fetch specific range]"
+                )
+                changed = True
+                break
+            bounded = truncate_mcp_output(item, max_chars=remaining)
+            if bounded is not item:
+                changed = True
+            bounded_items.append(bounded)
+            if isinstance(bounded, BinaryContent):
+                remaining -= len(bounded.data)
+            elif isinstance(bounded, str):
+                remaining -= len(bounded)
+            else:
+                remaining -= len(json.dumps(bounded, ensure_ascii=False, default=str))
+        return bounded_items if changed else result
+    if isinstance(result, (dict, list)):
+        serialized = json.dumps(result, ensure_ascii=False, default=str)
+        if len(serialized) <= max_chars:
+            return result
+        return truncate_mcp_text(serialized, max_chars=max_chars)
+    rendered = str(result)
+    if len(rendered) <= max_chars:
+        return result
+    return truncate_mcp_text(rendered, max_chars=max_chars)

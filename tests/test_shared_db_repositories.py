@@ -267,6 +267,30 @@ class TestChatRunRepository(RunsTestCase):
             (run.id, "Report back", when, "Europe/London"),
         )
 
+    async def test_scheduled_job_enforces_per_chat_and_total_caps(self):
+        from src.domain.scheduled_job.models import ScheduledJobLimitError
+
+        self.assertTrue(
+            await ScheduledJobRepository.create(
+                chat_id="c1", job_id="cap-1", max_per_chat=2, max_total=3
+            )
+        )
+        self.assertTrue(
+            await ScheduledJobRepository.create(
+                chat_id="c1", job_id="cap-2", max_per_chat=2, max_total=3
+            )
+        )
+        # Idempotent retry of an existing job_id returns False even at the cap.
+        self.assertFalse(
+            await ScheduledJobRepository.create(
+                chat_id="c1", job_id="cap-2", max_per_chat=2, max_total=3
+            )
+        )
+        with self.assertRaises(ScheduledJobLimitError):
+            await ScheduledJobRepository.create(
+                chat_id="c1", job_id="cap-3", max_per_chat=2, max_total=3
+            )
+
 
 class TestHistoryAndCompaction(RunsTestCase):
     async def test_loads_whole_chat_without_summary_and_from_newest_summary_after_compaction(

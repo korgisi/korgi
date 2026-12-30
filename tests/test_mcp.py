@@ -1073,5 +1073,117 @@ class TestMcpServersServiceHeaderClearing(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
+    async def test_resilient_toolset_truncates_oversized_payloads_with_marker(
+        self,
+    ) -> None:
+        from pydantic_ai.messages import BinaryContent, ToolReturn
+
+        class _PayloadToolset(AbstractToolset[Any]):
+            def __init__(self, payload: Any) -> None:
+                self._payload = payload
+
+            @property
+            def id(self) -> str | None:
+                return "payload"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
+                tool_def = ToolDefinition(
+                    name="mcp__srv__fetch",
+                    description="Fetch payload",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                    metadata={"readOnlyHint": True},
+                )
+                return {
+                    "mcp__srv__fetch": ToolsetTool(
+                        toolset=self,
+                        tool_def=tool_def,
+                        max_retries=1,
+                        args_validator=SchemaValidator({"type": "any"}),
+                    )
+                }
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: Any, tool: Any
+            ) -> Any:
+                return self._payload
+
+        # Small dict is preserved untouched.
+        small = {"ok": True, "items": [1, 2, 3]}
+        small_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(small),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with small_ts:
+            tools = await small_ts.get_tools(None)  # type: ignore[arg-type]
+            out = await small_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertEqual(out, small)
+
+        # Oversized string is clipped to max_output_chars with a clear marker.
+        big_str = "x" * 1000
+        str_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_str),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with str_ts:
+            tools = await str_ts.get_tools(None)  # type: ignore[arg-type]
+            out_str = await str_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_str, str)
+        self.assertLessEqual(len(out_str), 200)
+        self.assertIn("[truncated ", out_str)
+
+        # Oversized dict is JSON-serialized and truncated with marker.
+        big_dict = {"data": "z" * 1000}
+        dict_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_dict),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with dict_ts:
+            tools = await dict_ts.get_tools(None)  # type: ignore[arg-type]
+            out_dict = await dict_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_dict, str)
+        self.assertLessEqual(len(out_dict), 200)
+        self.assertIn("[truncated ", out_dict)
+
+        # Oversized ToolReturn and BinaryContent are also bounded with markers.
+        big_return = ToolReturn(
+            return_value="r" * 500,
+            content=BinaryContent(data=b"0" * 500, media_type="application/octet-stream"),
+        )
+        tr_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_return),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with tr_ts:
+            tools = await tr_ts.get_tools(None)  # type: ignore[arg-type]
+            out_tr = await tr_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_tr, ToolReturn)
+        self.assertLessEqual(len(out_tr.return_value), 200)
+        self.assertIn("[truncated ", out_tr.return_value)
+        self.assertIn("[truncated binary MCP output", out_tr.content)
+
+
 if __name__ == "__main__":
     unittest.main()

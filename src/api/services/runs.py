@@ -15,6 +15,7 @@ from src.api.schemas.runs import (
 from src.api.services.goals import GoalsService
 from src.core.messages import AttachmentNotAllowed
 from src.core.openui import parse_client_capabilities
+from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
 from src.domain.chat.repository import ChatRepository
@@ -56,10 +57,14 @@ class RunStream:
 
 class RunsService:
     def __init__(
-        self, engine: RunEngine, settings: Settings | None = None
+        self,
+        engine: RunEngine,
+        settings: Settings | None = None,
+        rate_limiter: RunRateLimiter | None = None,
     ) -> None:
         self._engine = engine
         self._settings = settings
+        self._rate_limiter = rate_limiter
 
     async def send(
         self,
@@ -74,18 +79,47 @@ class RunsService:
         is returned; if a pending question is open it answers and resumes that
         run; a message id that already ran gets an empty stream."""
         message = body.message
+        # Idempotent reconnect to the same active run bypasses rate/spend/concurrency caps.
+        active_same = self._engine.active_for_chat(chat_id, message.id)
+        if active_same is not None:
+            if active_same.user_id != user_id:
+                raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+            return RunStream(
+                self._frames(active_same),
+                run_id=active_same.id,
+                goal_id=active_same.goal_id,
+            )
+
+        if self._rate_limiter is not None:
+            retry_after = self._rate_limiter.check_and_record(user_id)
+            if retry_after > 0:
+                raise ApiError(
+                    ApiErrorCode.RATE_LIMITED,
+                    "Too many messages sent; please wait before trying again",
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+        if (
+            self._settings is not None
+            and self._settings.daily_spend_limit_usd > 0
+        ):
+            spent_today = await ChatRunRepository.daily_spend_usd(user_id)
+            if spent_today >= self._settings.daily_spend_limit_usd:
+                raise ApiError(
+                    ApiErrorCode.RATE_LIMITED,
+                    f"Daily spend limit of ${self._settings.daily_spend_limit_usd:.2f} reached; "
+                    "try again tomorrow or raise DAILY_SPEND_LIMIT_USD",
+                )
+
+        max_concurrent = (
+            self._settings.max_concurrent_runs
+            if self._settings is not None and self._settings.max_concurrent_runs > 0
+            else None
+        )
+
         goal_id: str | None = None
         goal_limits = None
         if body.goal:
-            active_same = self._engine.active_for_chat(chat_id, message.id)
-            if active_same is not None:
-                if active_same.user_id != user_id:
-                    raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
-                return RunStream(
-                    self._frames(active_same),
-                    run_id=active_same.id,
-                    goal_id=active_same.goal_id,
-                )
             if await MessageRepository.message_exists(message.id):
                 return RunStream(finished_frames())
             active_other = self._engine.active_for_chat(chat_id)
@@ -95,6 +129,14 @@ class RunsService:
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
                     "Another run is already active in this chat; wait for it to finish before starting a goal",
+                )
+            if (
+                max_concurrent is not None
+                and len(list(self._engine.active_runs())) >= max_concurrent
+            ):
+                raise ApiError(
+                    ApiErrorCode.RATE_LIMITED,
+                    "Too many concurrent runs in progress; wait for an active run to finish",
                 )
             if await ChatRunRepository.get_waiting_for_chat(chat_id, user_id) is not None:
                 raise ApiError(
@@ -136,6 +178,7 @@ class RunsService:
                     client_capabilities=parse_client_capabilities(
                         capabilities_header
                     ),
+                    max_concurrent_runs=max_concurrent,
                 )
             )
         except AttachmentNotAllowed as exc:
@@ -151,6 +194,13 @@ class RunsService:
                 ApiErrorCode.UPSTREAM_ERROR, ATTACHMENT_FAILED_TEXT
             ) from exc
 
+        if result.kind == "concurrency_limit":
+            if goal_id is not None:
+                await GoalRepository.delete_unstarted(goal_id, user_id)
+            raise ApiError(
+                ApiErrorCode.RATE_LIMITED,
+                "Too many concurrent runs in progress; wait for an active run to finish",
+            )
         if result.kind == "busy" and result.run is None:
             if goal_id is not None:
                 await GoalRepository.delete_unstarted(goal_id, user_id)
