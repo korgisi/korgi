@@ -16,6 +16,7 @@ from src.api.middleware import UploadSizeLimitMiddleware
 from src.api.openapi import OPENAPI_URL, build_openapi
 from src.api.routers import health, v1
 from src.core.chat_model import (
+    configure_models,
     configure_openrouter_provider_sort,
     configure_reasoning_effort,
 )
@@ -86,6 +87,11 @@ def create_app(
         scheduler_started = False
         try:
             configure_secrets(settings.secret_key.get_secret_value())
+            configure_models(
+                default_model=settings.default_model,
+                small_model=settings.small_model,
+                retrieval_model=settings.retrieval_model,
+            )
             configure_run_limits(settings.run_limits)
             configure_goal_limits(settings.goal_limits)
             configure_compaction_limits(settings.compaction_limits)

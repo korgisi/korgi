@@ -85,6 +85,8 @@ class WorkflowDeps:
     """`chat_run.id` of this turn (the resumable stream id)."""
     chat_model: str | None = None
     """OpenRouter model string for this turn's main chat agent. None → the default model."""
+    retrieval_model: str | None = None
+    """Optional OpenRouter model id override for `retrieve_attachment`."""
     persist_steps: Callable[[list], Awaitable[None]] | None = None
     """Called at every step boundary of the chat agent with the new messages of
     the run so far (the prompt request first, ending with the latest completed

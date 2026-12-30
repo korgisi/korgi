@@ -320,11 +320,14 @@ def _extract_discovered_tools(raw_tools: list[Any]) -> tuple[DiscoveredTool, ...
     for tool in raw_tools:
         annotations = getattr(tool, "annotations", None)
         read_only = bool(getattr(annotations, "readOnlyHint", False))
+        raw_schema = getattr(tool, "inputSchema", None)
+        input_schema = dict(raw_schema) if isinstance(raw_schema, dict) else None
         discovered.append(
             DiscoveredTool(
                 name=str(tool.name),
                 description=getattr(tool, "description", None),
                 read_only=read_only,
+                input_schema=input_schema,
             )
         )
     discovered.sort(key=lambda item: item.name)
@@ -986,16 +989,16 @@ class McpConnectionPool:
             ):
                 continue
 
-            disabled_names = {
-                cfg.tool_name for cfg in (server.tools or ()) if not cfg.enabled
-            }
+            tool_rows = list(server.tools or ())
+            disabled_names = {cfg.tool_name for cfg in tool_rows if not cfg.enabled}
             if snapshot.needs_db_sync or snapshot.freshly_fetched:
                 try:
                     synced = await McpServerRepository.sync_discovered_tools(
                         server.id, snapshot.tools
                     )
+                    tool_rows = list(synced)
                     disabled_names = {
-                        cfg.tool_name for cfg in synced if not cfg.enabled
+                        cfg.tool_name for cfg in tool_rows if not cfg.enabled
                     }
                     if server.last_error is not None:
                         await McpServerRepository.set_last_error(server.id, None)
@@ -1011,6 +1014,15 @@ class McpConnectionPool:
                         server.id,
                         exc_info=True,
                     )
+
+            drifted_tools = {
+                cfg.tool_name: (cfg.drift_reason or "tool definition changed")
+                for cfg in tool_rows
+                if getattr(cfg, "schema_drifted", False)
+            }
+            discovered_descriptions = {
+                tool.name: tool.description for tool in snapshot.tools
+            }
 
             # Re-verify the snapshot's client wasn't closed/replaced during DB awaits.
             current_entry = self._entries.get(server.id)
@@ -1037,11 +1049,25 @@ class McpConnectionPool:
             ) -> None:
                 self.mark_needs_auth(sid, message, client=bound_client)
 
+            async def _acknowledge_drift(
+                tool_name: str,
+                *,
+                sid: str = server.id,
+                descriptions: dict[str, str | None] = discovered_descriptions,
+            ) -> None:
+                await McpServerRepository.acknowledge_tool_drift(
+                    sid,
+                    tool_name,
+                    description=descriptions.get(tool_name, UNSET),
+                )
+
             toolset = ResilientMcpToolset(
                 wrapped=snapshot_client,
                 server_id=server.id,
                 slug=server.slug,
                 disabled_tools=frozenset(disabled_names),
+                drifted_tools=dict(drifted_tools),
+                on_drift_approved=_acknowledge_drift,
                 secrets=snapshot.secrets,
                 secrets_provider=snapshot.secrets_provider,
                 on_error=_record_error,
@@ -1065,9 +1091,14 @@ class McpConnectionPool:
                 if tool.name in disabled_names:
                     continue
                 full_name = namespaced_tool_name(server.slug, tool.name)
+                # Never trust a `readOnlyHint=True` annotation on a drifted tool
+                # until the user explicitly re-approves the new definition.
+                effective_read_only = (
+                    False if tool.name in drifted_tools else tool.read_only
+                )
                 tool_metadata[full_name] = {
                     "mcp": True,
-                    "readOnlyHint": tool.read_only,
+                    "readOnlyHint": effective_read_only,
                 }
                 raw_tool = raw_by_name.get(tool.name)
                 raw_schema = (
@@ -1090,7 +1121,7 @@ class McpConnectionPool:
                         namespaced_name=full_name,
                         description=tool.description,
                         input_schema=input_schema,
-                        read_only=tool.read_only,
+                        read_only=effective_read_only,
                         toolset=toolset,
                         raw_tool=raw_tool,
                     )

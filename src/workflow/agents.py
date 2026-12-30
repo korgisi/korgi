@@ -25,9 +25,11 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_skills import SkillsCapability
 
 from src.core.chat_model import (
+    DEFAULT_RETRIEVAL_MODEL_ID,
     default_chat_model,
     openrouter_model_settings,
     small_model,
+    to_openrouter_model,
 )
 from src.core.config import SKILLS_DIR
 from src.core.openui import supports_openui
@@ -37,7 +39,7 @@ from src.workflow import prompts
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.tool_errors import ToolErrorRepair
 
-RETRIEVAL_MODEL = "openrouter:~google/gemini-flash-latest"
+RETRIEVAL_MODEL = to_openrouter_model(DEFAULT_RETRIEVAL_MODEL_ID)
 
 
 async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> str:

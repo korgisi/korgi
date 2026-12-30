@@ -29,6 +29,8 @@ class McpToolInfo(ApiModel):
     namespaced_name: str
     description: str | None = None
     enabled: bool = True
+    schema_drifted: bool = False
+    drift_reason: str | None = None
 
 
 class McpServerResponse(ApiModel):
@@ -48,6 +50,7 @@ class McpServerResponse(ApiModel):
     error: str | None = None
     tool_count: int = 0
     enabled_tool_count: int = 0
+    drifted_tool_count: int = 0
     created_at: UtcDateTime
     updated_at: UtcDateTime
 

@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from src.api.schemas.base import ApiModel
 
@@ -10,6 +10,7 @@ MAX_GOAL_DURATION_SECONDS = 7 * 24 * 3600
 
 MAX_RUN_STEPS = 1_000
 MAX_RUN_COST_USD = Decimal(1000)
+MAX_MODEL_ID_LEN = 200
 
 
 class UserSettingsResponse(ApiModel):
@@ -30,6 +31,12 @@ class UserSettingsResponse(ApiModel):
     )
     run_max_cost_usd: float = Field(
         description="Effective per-turn OpenRouter USD cost limit."
+    )
+    retrieval_model: str = Field(
+        description="Effective OpenRouter model ID used for multimodal attachment retrieval."
+    )
+    default_retrieval_model: str = Field(
+        description="Server-configured default OpenRouter model ID for multimodal attachment retrieval."
     )
 
 
@@ -72,3 +79,24 @@ class UpdateUserSettingsRequest(ApiModel):
         decimal_places=8,
         description="Per-turn max USD cost (`null` resets to server default).",
     )
+    retrieval_model: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_MODEL_ID_LEN,
+        description=(
+            "OpenRouter model ID for multimodal attachment retrieval "
+            "(`null` resets to server default)."
+        ),
+    )
+
+    @field_validator("retrieval_model", mode="before")
+    @classmethod
+    def _clean_retrieval_model(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError("retrievalModel must not be empty")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+                raise ValueError("retrievalModel must not contain control characters")
+            return cleaned
+        return value

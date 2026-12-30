@@ -33,19 +33,28 @@ OpenRouterProviderSort = Literal["latency", "throughput", "price"]
 
 DEFAULT_CHAT_MODEL_ID = "~deepseek/deepseek-flash-latest"
 DEFAULT_SMALL_MODEL_ID = "~deepseek/deepseek-flash-latest"
+DEFAULT_RETRIEVAL_MODEL_ID = "google/gemini-3.5-flash-lite"
 DEFAULT_OPENROUTER_PROVIDER_SORT: OpenRouterProviderSort = "latency"
 DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium"
 
 _default_model_id = DEFAULT_CHAT_MODEL_ID
 _small_model_id = DEFAULT_SMALL_MODEL_ID
+_retrieval_model_id = DEFAULT_RETRIEVAL_MODEL_ID
 _openrouter_provider_sort: OpenRouterProviderSort = DEFAULT_OPENROUTER_PROVIDER_SORT
 _reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
 
 
-def configure_models(*, default_model: str, small_model: str) -> None:
-    global _default_model_id, _small_model_id
+def configure_models(
+    *,
+    default_model: str,
+    small_model: str,
+    retrieval_model: str | None = None,
+) -> None:
+    global _default_model_id, _small_model_id, _retrieval_model_id
     _default_model_id = default_model
     _small_model_id = small_model
+    if retrieval_model is not None:
+        _retrieval_model_id = retrieval_model
 
 
 def configure_openrouter_provider_sort(sort: OpenRouterProviderSort) -> None:
@@ -103,6 +112,16 @@ def default_chat_model() -> str:
 
 def small_model() -> str:
     return to_openrouter_model(_small_model_id)
+
+
+def retrieval_model_id(override: str | None = None) -> str:
+    """Bare OpenRouter model id for multimodal attachment retrieval."""
+    cleaned = bare_openrouter_model_id(override) if override else ""
+    return cleaned or bare_openrouter_model_id(_retrieval_model_id)
+
+
+def retrieval_model(override: str | None = None) -> str:
+    return to_openrouter_model(retrieval_model_id(override))
 
 
 def chat_model_id(model_id: str | None) -> str:

@@ -29,6 +29,8 @@ def mcp_tool_infos(slug: str, tools: Sequence[McpToolConfig]) -> list[McpToolInf
             namespaced_name=namespaced_tool_name(slug, row.tool_name),
             description=row.description,
             enabled=row.enabled,
+            schema_drifted=bool(getattr(row, "schema_drifted", False)),
+            drift_reason=getattr(row, "drift_reason", None),
         )
         for row in sorted(tools, key=lambda item: item.tool_name)
     ]
@@ -55,6 +57,9 @@ def mcp_server_response(
         error=snapshot.error,
         tool_count=len(tool_list),
         enabled_tool_count=sum(1 for t in tool_list if t.enabled),
+        drifted_tool_count=sum(
+            1 for t in tool_list if getattr(t, "schema_drifted", False)
+        ),
         created_at=server.created_at,
         updated_at=server.updated_at,
     )

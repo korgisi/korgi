@@ -389,6 +389,7 @@ async def run_step_loop(
             timezone=getattr(deps, "timezone", None),
             event_queue=getattr(deps, "event_queue", None),
             chat_model=usage_model_name or getattr(deps, "chat_model", None),
+            retrieval_model=getattr(deps, "retrieval_model", None),
             abort_event=deps.abort_event,
             toolsets=list(deps.toolsets),
             mcp_registry=getattr(deps, "mcp_registry", None),

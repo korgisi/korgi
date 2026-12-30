@@ -46,6 +46,8 @@ class RunDeps:
     check for None before use (e.g. in tests or non-streaming calls)."""
     chat_model: str | None = None
     """OpenRouter model string used by the current turn (inherited by child runs)."""
+    retrieval_model: str | None = None
+    """Optional OpenRouter model id override for `retrieve_attachment`."""
     abort_event: asyncio.Event | None = None
     """Parent run's abort signal, propagated to child sub-agent runs."""
     toolsets: list[Any] = field(default_factory=list)

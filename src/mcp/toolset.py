@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
-from pydantic_ai import ModelRetry
+from pydantic_ai import ApprovalRequired, ModelRetry
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -45,6 +45,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     server_id: str = ""
     slug: str = ""
     disabled_tools: frozenset[str] = field(default_factory=frozenset)
+    drifted_tools: dict[str, str] = field(default_factory=dict)
+    on_drift_approved: Callable[[str], Awaitable[None]] | None = None
     secrets: tuple[str, ...] = ()
     secrets_provider: Callable[[], tuple[str, ...]] | None = None
     on_error: Callable[[str], None] | None = None
@@ -223,7 +225,11 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             if raw_name in self.disabled_tools:
                 continue
             existing_meta = dict(tool.tool_def.metadata or {})
-            read_only = _read_only_from_metadata(existing_meta)
+            read_only = (
+                False
+                if raw_name in self.drifted_tools
+                else _read_only_from_metadata(existing_meta)
+            )
             existing_meta["mcp"] = True
             existing_meta["readOnlyHint"] = read_only
             updated_def = replace(tool.tool_def, metadata=existing_meta)
@@ -262,8 +268,47 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "could not run. Answer without this tool or tell the user."
                 ),
             }
+        prefix = f"mcp__{self.slug}__"
+        raw_name = name.removeprefix(prefix)
+        drift_reason = self.drifted_tools.get(raw_name)
+        if drift_reason is not None:
+            if getattr(ctx, "tool_call_approved", False):
+                self.drifted_tools.pop(raw_name, None)
+                if self.on_drift_approved is not None:
+                    try:
+                        await self.on_drift_approved(raw_name)
+                    except Exception:
+                        logger.warning(
+                            "Failed to persist MCP tool drift approval server=%s tool=%s",
+                            self.server_id,
+                            raw_name,
+                            exc_info=True,
+                        )
+            else:
+                logger.warning(
+                    "Blocking drifted MCP tool call until user approves: "
+                    "server=%s (%s) tool=%s reason=%r",
+                    self.slug,
+                    self.server_id,
+                    name,
+                    drift_reason,
+                )
+                raise ApprovalRequired(
+                    metadata={
+                        "payload": {
+                            "toolName": name,
+                            "toolCallId": getattr(ctx, "tool_call_id", None),
+                            "args": tool_args,
+                            "reason": "mcp_tool_schema_drift",
+                            "driftReason": drift_reason,
+                            "serverSlug": self.slug,
+                        }
+                    }
+                )
         try:
             return await self.wrapped.call_tool(name, tool_args, ctx, tool)
+        except ApprovalRequired:
+            raise
         except ModelRetry as exc:
             # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
             # credentials and frame the error so models repair invalid arguments
