@@ -212,6 +212,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             ],
         )
         server = make_mcp_server(server_id="srv-lin", name="Linear", slug="linear")
+        server.approval_policy = "allow"
         pool = McpConnectionPool(client_factory=lambda _s, _h: client)
         mcp_ctx = await load_pool_for_servers(pool, [server])
 
@@ -365,6 +366,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             headers=encrypted_headers,
             disabled_tools=["DeleteIssue"],
         )
+        server.approval_policy = "allow"
         pool = McpConnectionPool(
             client_factory=lambda _s, _h: client,
             eager_tool_threshold=1,

@@ -20,7 +20,6 @@ from src.domain.mcp_server.models import (
     McpServerCreate,
     McpServerUpdate,
 )
-from src.mcp.schema_drift import compute_tool_definition_hash, describe_tool_drift
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +285,11 @@ class McpServerRepository:
         baseline without user approval.
         """
         async with session_scope() as session:
+            from src.mcp.schema_drift import (
+                compute_tool_definition_hash,
+                describe_tool_drift,
+            )
+
             existing_rows = (
                 await session.execute(
                     select(McpToolConfig).where(McpToolConfig.server_id == server_id)
