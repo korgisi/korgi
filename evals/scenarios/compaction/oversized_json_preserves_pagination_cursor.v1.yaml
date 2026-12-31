@@ -1,0 +1,48 @@
+id: compaction.oversized-json-preserves-pagination-cursor
+version: 1
+description: >-
+  An oversized JSON tool return is truncated in a structure-aware way so valid
+  JSON syntax and trailing pagination metadata (nextCursor, hasMore, totalCount)
+  survive instead of being sliced off the tail.
+tags: [compaction, critical]
+prompt: List the issues from the tracker MCP server.
+tool_output_max_chars: 500
+mcp_servers:
+  - slug: tracker
+    tools:
+      - name: list_issues
+        read_only: true
+        result:
+          items:
+            - id: "item_1"
+              summary: "First item with detailed description AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            - id: "item_2"
+              summary: "Second item with detailed description BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            - id: "item_3"
+              summary: "Third item with detailed description CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+            - id: "item_4"
+              summary: "Fourth item with detailed description DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+            - id: "item_5"
+              summary: "Fifth item with detailed description EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+          nextCursor: "cursor_page_2"
+          hasMore: true
+          totalCount: 5
+turns:
+  - tool_calls:
+      - name: mcp__tracker__list_issues
+        args: {}
+  - text: "Fetched page 1 and preserved cursor_page_2 for remaining items."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [mcp__tracker__list_issues]
+  tool_returns_contain:
+    - '"nextCursor": "cursor_page_2"'
+    - '"hasMore": true'
+    - "[truncated "
+    - "chars; narrow your query or fetch specific range]"
+  request_part_sequence:
+    - [user]
+    - [user, assistant-tool-calls, tool]
+  final_text_contains: "cursor_page_2"

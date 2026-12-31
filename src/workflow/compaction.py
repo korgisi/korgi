@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -26,6 +27,7 @@ from src.core.chat_model import (
     resolve_reasoning_model_settings,
     small_model,
 )
+from src.core.json_truncation import truncate_json_text
 from src.core.openrouter import OpenRouterError, get_openrouter
 from src.core.run_limits import (
     DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
@@ -204,11 +206,35 @@ def effective_prune_protect_tokens(
     return max(0, min(bounds))
 
 
+_SINGLE_FRAMED_BLOCK_RE = re.compile(
+    r'^(<untrusted_data\s+id="([0-9a-f]{8})"[^\n]*>\n)'
+    r"(.*)"
+    r'(\n</untrusted_data\s+id="\2">)$',
+    re.DOTALL,
+)
+
+
 def truncate_tool_output(text: str, *, max_chars: int) -> str:
     """Clip an oversized tool output string so the result (including its
-    truncation notice) fits within `max_chars`."""
+    truncation notice) fits within `max_chars`.
+
+    Preserves valid JSON syntax and top-level metadata/pagination fields when
+    `text` (or the body inside a single `<untrusted_data>` frame) is JSON.
+    """
     if max_chars <= 0 or len(text) <= max_chars:
         return text
+    framed_match = _SINGLE_FRAMED_BLOCK_RE.match(text)
+    if framed_match is not None:
+        header, _bid, inner, footer = framed_match.groups()
+        inner_budget = max_chars - len(header) - len(footer)
+        if inner_budget > 0:
+            shrunk_inner = truncate_json_text(inner, max_chars=inner_budget)
+            if shrunk_inner is not None:
+                return f"{header}{shrunk_inner}{footer}"
+    else:
+        shrunk_json = truncate_json_text(text, max_chars=max_chars)
+        if shrunk_json is not None:
+            return shrunk_json
     kept = max_chars
     for _ in range(6):
         omitted = len(text) - kept
@@ -263,7 +289,10 @@ def bound_tool_outputs(
     new_parts: list[Any] = []
     truncated_count = 0
     for part in request.parts:
+        parsed_content: Any | None = None
         if isinstance(part, ToolReturnPart):
+            if isinstance(part.content, (Mapping, list, tuple)):
+                parsed_content = part.content
             rendered = part.model_response_str()
         elif isinstance(part, RetryPromptPart) and part.tool_name is not None:
             rendered = part.model_response()
@@ -273,9 +302,14 @@ def bound_tool_outputs(
         if len(rendered) <= limit:
             new_parts.append(part)
             continue
-        new_parts.append(
-            replace(part, content=truncate_tool_output(rendered, max_chars=limit))
+        clipped = (
+            truncate_json_text(rendered, max_chars=limit, parsed=parsed_content)
+            if parsed_content is not None
+            else None
         )
+        if clipped is None:
+            clipped = truncate_tool_output(rendered, max_chars=limit)
+        new_parts.append(replace(part, content=clipped))
         truncated_count += 1
     if not truncated_count:
         return request, 0

@@ -183,6 +183,87 @@ def _mapping_indicates_failure(value: Any) -> bool:
     )
 
 
+def mapping_indicates_failure(value: Any) -> bool:
+    """Whether an MCP/tool mapping payload signals a failed or interrupted call."""
+    return _mapping_indicates_failure(value)
+
+
+def bound_framed_untrusted(value: Any, *, max_chars: int) -> Any:
+    """Ensure a framed `<untrusted_data>` value fits within `max_chars` even
+    after delimiter escaping and wrapper tag overhead, preserving matching
+    closing boundary tags."""
+    if max_chars <= 0 or value is None:
+        return value
+    if isinstance(value, str):
+        if len(value) <= max_chars:
+            return value
+        match = _FRAMED_BLOCK_RE.match(value)
+        if match is None:
+            return value[:max_chars]
+        bid, source_attr, inner = match.group(1), match.group(2), match.group(3)
+        open_line = value.split("\n", 1)[0]
+        close_tag = f'</{UNTRUSTED_TAG} id="{bid}">'
+        overhead = len(open_line) + 2 + len(close_tag)
+        if overhead >= max_chars:
+            return value[:max_chars]
+        body_budget = max_chars - overhead
+        # Clip inner body to fit body_budget with a truncation notice.
+        kept = body_budget
+        for _ in range(4):
+            omitted = len(inner) - kept
+            notice = f"[truncated {omitted} chars]"
+            if len(notice) >= body_budget:
+                clipped_body = notice[:body_budget]
+                break
+            next_kept = max(0, body_budget - len(notice) - 1)
+            if next_kept == kept:
+                clipped_body = notice if kept == 0 else f"{inner[:kept]}\n{notice}"
+                break
+            kept = next_kept
+        else:
+            omitted = len(inner) - kept
+            notice = f"[truncated {omitted} chars]"
+            clipped_body = (
+                notice[:body_budget]
+                if len(notice) >= body_budget
+                else (notice if kept == 0 else f"{inner[:kept]}\n{notice}")
+            )
+        _ = source_attr
+        return f"{open_line}\n{clipped_body}\n{close_tag}"
+    if isinstance(value, ToolReturn):
+        new_ret = bound_framed_untrusted(value.return_value, max_chars=max_chars)
+        new_content = (
+            bound_framed_untrusted(value.content, max_chars=max_chars)
+            if value.content is not None
+            else None
+        )
+        if new_ret is value.return_value and new_content is value.content:
+            return value
+        return ToolReturn(
+            return_value=new_ret,
+            content=new_content,
+            metadata=value.metadata,
+        )
+    if isinstance(value, list):
+        remaining = max_chars
+        out: list[Any] = []
+        changed = False
+        for item in value:
+            if remaining <= 0:
+                changed = True
+                break
+            bounded_item = bound_framed_untrusted(item, max_chars=remaining)
+            if bounded_item is not item:
+                changed = True
+            out.append(bounded_item)
+            if isinstance(bounded_item, str):
+                remaining -= len(bounded_item)
+            elif isinstance(bounded_item, _MULTIMODAL_TYPES):
+                remaining -= len(getattr(bounded_item, "data", b""))
+        return out if changed else value
+    return value
+
+
 def _frame_multimodal_sequence(
     items: Sequence[Any],
     *,

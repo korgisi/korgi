@@ -39,6 +39,11 @@ from src.core.run_limits import (
     GoalLimits,
     RunLimits,
 )
+from src.core.run_rate_limit import (
+    DEFAULT_DAILY_SPEND_LIMIT_USD,
+    DEFAULT_MAX_CONCURRENT_RUNS,
+    DEFAULT_RUN_RATE_LIMIT_PER_MINUTE,
+)
 from src.core.secrets import validate_secret_key
 from src.core.urls import (
     DEFAULT_MCP_CATALOG_URL,
@@ -103,6 +108,13 @@ class Settings(BaseSettings):
     )
     prune_protect_tokens: int = Field(default=DEFAULT_PRUNE_PROTECT_TOKENS, ge=0)
     tool_output_max_chars: int = Field(default=DEFAULT_TOOL_OUTPUT_MAX_CHARS, ge=1)
+    run_rate_limit_per_minute: int = Field(
+        default=DEFAULT_RUN_RATE_LIMIT_PER_MINUTE, ge=0
+    )
+    max_concurrent_runs: int = Field(default=DEFAULT_MAX_CONCURRENT_RUNS, ge=0)
+    daily_spend_limit_usd: Decimal = Field(
+        default=DEFAULT_DAILY_SPEND_LIMIT_USD, ge=0
+    )
     admin_username: str = Field(min_length=1)
     admin_password: SecretStr | None = None
     admin_password_hash: SecretStr | None = None
@@ -395,6 +407,9 @@ class Settings(BaseSettings):
         "compaction_max_context_tokens",
         "prune_protect_tokens",
         "tool_output_max_chars",
+        "run_rate_limit_per_minute",
+        "max_concurrent_runs",
+        "daily_spend_limit_usd",
         mode="before",
     )
     @classmethod
@@ -413,6 +428,9 @@ class Settings(BaseSettings):
                 "compaction_max_context_tokens": DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
                 "prune_protect_tokens": DEFAULT_PRUNE_PROTECT_TOKENS,
                 "tool_output_max_chars": DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+                "run_rate_limit_per_minute": DEFAULT_RUN_RATE_LIMIT_PER_MINUTE,
+                "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
+                "daily_spend_limit_usd": DEFAULT_DAILY_SPEND_LIMIT_USD,
             }
             return defaults[info.field_name]
         return value.strip() if isinstance(value, str) else value

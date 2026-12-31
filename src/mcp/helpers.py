@@ -12,7 +12,14 @@ from urllib.parse import parse_qsl, urlparse
 
 import httpx
 from pydantic import BaseModel
+from pydantic_ai.messages import BinaryContent, ToolReturn
 
+from src.core.json_truncation import (
+    dump_json,
+    truncate_json_text,
+    truncate_json_value,
+    truncate_plain_text,
+)
 from src.core.secret_scrub import expand_secret_needles
 from src.core.secrets import (
     SecretDecryptionError,
@@ -324,3 +331,194 @@ def format_mcp_error(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
 
 def encrypt_oauth_blob(server_id: str, plaintext: str) -> str:
     return encrypt_secret(plaintext, context=f"mcp:{server_id}:oauth")
+
+
+def truncate_mcp_text(text: str, *, max_chars: int) -> str:
+    """Clip an oversized MCP text payload so the result (including its
+    truncation marker) fits within `max_chars`.
+
+    When `text` is a serialized JSON object or array, performs structure-aware
+    JSON truncation so syntax, top-level keys, and pagination cursors remain
+    intact.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    shrunk_json = truncate_json_text(text, max_chars=max_chars)
+    if shrunk_json is not None:
+        return shrunk_json
+    return truncate_plain_text(text, max_chars=max_chars)
+
+
+def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
+    """Bound an MCP tool return payload before it enters SSE or model history.
+
+    Returns small payloads unchanged (preserving structured dicts/lists and
+    `ToolReturn` objects) and uses structure-aware JSON truncation on oversized
+    dicts/lists so pagination cursors, top-level metadata keys, and valid JSON
+    structure survive.
+    """
+    if max_chars <= 0 or result is None:
+        return result
+    if isinstance(result, str):
+        return truncate_mcp_text(result, max_chars=max_chars)
+    if isinstance(result, BinaryContent):
+        if len(result.data) <= max_chars:
+            return result
+        notice = (
+            f"[truncated binary MCP output ({len(result.data)} bytes, "
+            f"media_type={result.media_type}); narrow your query or fetch specific range]"
+        )
+        return notice[:max_chars] if len(notice) > max_chars else notice
+    if isinstance(result, ToolReturn):
+        new_value = truncate_mcp_output(result.return_value, max_chars=max_chars)
+        new_content = (
+            truncate_mcp_output(result.content, max_chars=max_chars)
+            if result.content is not None
+            else None
+        )
+        if new_value is result.return_value and new_content is result.content:
+            return result
+        return ToolReturn(
+            return_value=new_value,
+            content=new_content,
+            metadata=result.metadata,
+        )
+    if isinstance(result, list) and any(
+        isinstance(item, BinaryContent) for item in result
+    ):
+        exhausted_notice = "[truncated remaining MCP output items; narrow your query or fetch specific range]"
+        remaining = max_chars
+        bounded_items: list[Any] = []
+        changed = False
+        for idx, item in enumerate(result):
+            has_more = idx < len(result) - 1
+            notice_reserve = (
+                min(len(exhausted_notice), max_chars) if has_more else 0
+            )
+            if remaining <= notice_reserve:
+                clipped = (
+                    exhausted_notice[:remaining]
+                    if remaining > 0
+                    else exhausted_notice[:max_chars]
+                )
+                if clipped and remaining > 0:
+                    bounded_items.append(clipped)
+                elif not bounded_items and clipped:
+                    bounded_items.append(clipped)
+                changed = True
+                break
+            item_budget = remaining - notice_reserve
+            bounded = truncate_mcp_output(item, max_chars=item_budget)
+            if bounded is not item:
+                changed = True
+            bounded_items.append(bounded)
+            if isinstance(bounded, BinaryContent):
+                remaining -= len(bounded.data)
+            elif isinstance(bounded, str):
+                remaining -= len(bounded)
+            else:
+                remaining -= len(dump_json(bounded))
+        return bounded_items if changed else result
+    if isinstance(result, (Mapping, list, tuple)):
+        serialized = dump_json(result)
+        if len(serialized) <= max_chars:
+            return result
+        shrunk = truncate_json_value(result, max_chars=max_chars)
+        if shrunk is not None:
+            return shrunk
+        return truncate_plain_text(serialized, max_chars=max_chars)
+    rendered = str(result)
+    if len(rendered) <= max_chars:
+        return result
+    return truncate_plain_text(rendered, max_chars=max_chars)
+
+
+# Reserve room for `<untrusted_data ...>...</untrusted_data>` wrapper tags and
+# delimiter escaping so `bound_tool_outputs` does not re-clip valid framed JSON.
+_UNTRUSTED_FRAME_HEADROOM_CHARS = 512
+
+
+def finalize_mcp_tool_result(
+    result: Any,
+    *,
+    tool_name: str,
+    secrets: tuple[str, ...],
+    max_output_chars: int | None,
+) -> Any:
+    """Scrub secrets, cap size, frame untrusted MCP output, and preserve failure metadata."""
+    from src.core.run_limits import default_compaction_limits
+    from src.core.untrusted import (
+        bound_framed_untrusted,
+        frame_untrusted_value,
+        mapping_indicates_failure,
+    )
+
+    scrubbed = scrub_tool_result(result, secrets)
+    failure_source = (
+        scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
+    )
+    was_failure = mapping_indicates_failure(failure_source)
+    if max_output_chars is not None:
+        limit = max_output_chars
+        total_limit = max_output_chars
+    else:
+        default_max = default_compaction_limits().tool_output_max_chars
+        total_limit = default_max
+        limit = (
+            max(1, default_max - _UNTRUSTED_FRAME_HEADROOM_CHARS)
+            if default_max > _UNTRUSTED_FRAME_HEADROOM_CHARS
+            else default_max
+        )
+    bounded = truncate_mcp_output(scrubbed, max_chars=limit)
+    framed = frame_untrusted_value(bounded, source="mcp_tool", label=tool_name)
+    framed = bound_framed_untrusted(framed, max_chars=total_limit)
+    if was_failure:
+        if isinstance(framed, ToolReturn):
+            meta = framed.metadata
+            if not (isinstance(meta, Mapping) and meta.get("tool_succeeded") is False):
+                merged_meta = (
+                    {**meta, "tool_succeeded": False}
+                    if isinstance(meta, Mapping)
+                    else {"tool_succeeded": False}
+                )
+                return ToolReturn(
+                    return_value=framed.return_value,
+                    content=framed.content,
+                    metadata=merged_meta,
+                )
+            return framed
+        return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
+    return framed
+
+
+def format_mcp_retry_message(
+    exc: BaseException,
+    *,
+    tool_name: str,
+    secrets: tuple[str, ...],
+    is_read_only: bool,
+) -> str:
+    """Format a scrubbed, untrusted-framed `ModelRetry` message for an MCP tool error."""
+    from src.core.untrusted import frame_untrusted_value
+
+    redacted = format_mcp_error(exc, secrets=secrets)
+    framed_error = frame_untrusted_value(
+        redacted, source="mcp_tool", label=tool_name
+    )
+    if is_read_only:
+        guidance = (
+            "Read the error carefully, fix any missing or invalid arguments, "
+            "and call the tool again with corrected arguments (do not repeat "
+            "the same invalid arguments), use a different tool, or tell the "
+            "user what went wrong."
+        )
+    else:
+        guidance = (
+            "Read the error carefully. If it rejected missing or invalid "
+            "arguments before making changes, fix the arguments and call the "
+            "tool again (do not repeat the same invalid arguments). If the "
+            "call may have already changed data, check the current state "
+            "before repeating it, use a different tool, or tell the user "
+            "what went wrong."
+        )
+    return f"MCP tool {tool_name!r} returned an error: {framed_error}. {guidance}"

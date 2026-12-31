@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
+from src.core.run_rate_limit import deleted_daily_spend
 from src.db.engine import session_scope
 from src.db.models import (
     Bot,
@@ -1325,3 +1326,23 @@ class ChatRunRepository:
             ],
             runs or 0,
         )
+
+    @staticmethod
+    async def daily_spend_usd(
+        user_id: str, *, day: date | None = None
+    ) -> Decimal:
+        """Total provider cost in USD across all runs started by `user_id` on
+        the given UTC day (defaults to today)."""
+        target_day = day or datetime.now(UTC).date()
+        window_start = datetime.combine(target_day, datetime.min.time())
+        window_end = datetime.combine(
+            target_day + timedelta(days=1), datetime.min.time()
+        )
+        stmt = select(func.coalesce(func.sum(ChatRun.provider_cost_usd), 0)).where(
+            ChatRun.user_id == user_id,
+            ChatRun.started_at >= window_start,
+            ChatRun.started_at < window_end,
+        )
+        async with session_scope() as session:
+            total = await session.scalar(stmt)
+        return Decimal(str(total or 0)) + deleted_daily_spend(user_id, target_day)

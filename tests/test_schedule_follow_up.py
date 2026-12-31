@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pydantic_ai import RunContext
 
 from src.deps import RunDeps
+from src.domain.scheduled_job.models import ScheduledJobLimitError
 from src.tools.schedule_follow_up import (
     ScheduledFollowUpSuccess,
     schedule_follow_up,
@@ -164,3 +165,34 @@ class TestScheduleFollowUpQueueFailure(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.error, "chat_schedule_follow_up_error_enqueue_failed")
         delete.assert_awaited_once()
+
+
+class TestScheduleFollowUpLimit(unittest.IsolatedAsyncioTestCase):
+    async def test_limit_reached_returns_structured_error_without_queueing(
+        self,
+    ) -> None:
+        with (
+            patch(
+                "src.tools.schedule_follow_up.ScheduledJobRepository.create",
+                new=AsyncMock(
+                    side_effect=ScheduledJobLimitError(
+                        "Maximum of 20 pending follow-ups per chat reached."
+                    )
+                ),
+            ),
+            patch(
+                "src.tools.schedule_follow_up.defer_follow_up",
+                new=AsyncMock(),
+            ) as defer,
+        ):
+            result = await schedule_follow_up(
+                _ctx(),
+                title="Later",
+                instruction="Do it",
+                scheduled_for=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            )
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.error, "chat_schedule_follow_up_error_limit_reached")
+        self.assertIn("20", result.message)
+        defer.assert_not_awaited()

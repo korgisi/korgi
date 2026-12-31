@@ -111,7 +111,7 @@ def main() -> None:
     )
     configure_storage(S3Storage.from_settings(settings))
     upgrade_to_head()
-    run_engine = RunEngine()
+    run_engine = RunEngine(max_concurrent_runs=settings.max_concurrent_runs)
     app = create_app(
         settings,
         scheduler=build_scheduler(run_engine),

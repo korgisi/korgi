@@ -34,6 +34,7 @@ from src.core.run_limits import (
     configure_goal_limits,
     configure_run_limits,
 )
+from src.core.run_rate_limit import RunRateLimiter
 from src.core.scheduler import Scheduler
 from src.core.secrets import SecretStore, configure_secrets
 from src.core.settings import Settings
@@ -53,6 +54,7 @@ def create_app(
     run_engine: RunEngine | None = None,
     events: UserEventHub | None = None,
     login_throttle: LoginThrottle | None = None,
+    run_rate_limiter: RunRateLimiter | None = None,
     openrouter: OpenRouterClient | None = None,
     mcp_pool: McpConnectionPool | None = None,
     mcp_oauth: McpOAuthManager | None = None,
@@ -61,7 +63,9 @@ def create_app(
 ) -> FastAPI:
     scheduler = scheduler or Scheduler()
     engine = engine or get_engine()
-    run_engine = run_engine or RunEngine()
+    run_engine = run_engine or RunEngine(
+        max_concurrent_runs=settings.max_concurrent_runs
+    )
     events = events or user_events
     openrouter = openrouter or OpenRouterClient(
         settings.openrouter_api_key.get_secret_value(),
@@ -152,6 +156,9 @@ def create_app(
     app.state.mcp_oauth = mcp_oauth
     app.state.mcp_catalog = mcp_catalog
     app.state.login_throttle = login_throttle or LoginThrottle()
+    app.state.run_rate_limiter = run_rate_limiter or RunRateLimiter(
+        max_per_minute=settings.run_rate_limit_per_minute
+    )
 
     app.add_middleware(UploadSizeLimitMiddleware)
     register_exception_handlers(app)

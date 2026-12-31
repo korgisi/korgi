@@ -23,13 +23,17 @@ from src.core.run_limits import default_run_limits
 from src.core.untrusted import (
     frame_mcp_instructions,
     frame_mcp_tool_description,
-    frame_untrusted_value,
 )
 from src.domain.mcp_server.models import MCP_APPROVAL_AUTO
-from src.mcp.helpers import format_mcp_error, scrub_tool_result
+from src.mcp.helpers import (
+    finalize_mcp_tool_result,
+    format_mcp_error,
+    format_mcp_retry_message,
+)
 from src.mcp.oauth import find_needs_auth_error
 from src.mcp.policy import (
     build_mcp_approval_payload,
+    build_mcp_drift_payload,
     destructive_from_metadata,
     is_safe_read_only_metadata,
     open_world_from_metadata,
@@ -70,6 +74,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     on_needs_auth: Callable[[str], None] | None = None
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
+    max_output_chars: int | None = None
     cached_raw_tools: tuple[Any, ...] | None = None
     _enter_count: int = field(default=0, init=False, repr=False)
     _enter_lock: asyncio.Lock = field(
@@ -450,20 +455,18 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     drift_reason,
                 )
                 baseline = self.approved_baselines.get(raw_name)
-                payload: dict[str, Any] = {
-                    "toolName": name,
-                    "toolCallId": getattr(ctx, "tool_call_id", None),
-                    "args": tool_args,
-                    "reason": "mcp_tool_schema_drift",
-                    "driftReason": drift_reason,
-                    "serverSlug": self.slug,
-                }
-                if live_hash is not None:
-                    payload["observedHash"] = live_hash
-                if live_desc is not None:
-                    payload["newDescription"] = live_desc
-                if baseline is not None and baseline.description is not None:
-                    payload["previousDescription"] = baseline.description
+                payload = build_mcp_drift_payload(
+                    tool_name=name,
+                    tool_call_id=getattr(ctx, "tool_call_id", None),
+                    args=tool_args,
+                    drift_reason=drift_reason,
+                    server_slug=self.slug,
+                    observed_hash=live_hash,
+                    new_description=live_desc,
+                    previous_description=(
+                        baseline.description if baseline is not None else None
+                    ),
+                )
                 raise ApprovalRequired(metadata={"payload": payload})
         else:
             metadata = tool_def.metadata if tool_def is not None else None
@@ -514,34 +517,15 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         except (ApprovalRequired, CallDeferred):
             raise
         except ModelRetry as exc:
-            # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
-            # credentials and frame the error so models repair invalid arguments
-            # while verifying state before repeating potentially mutating calls.
-            redacted = format_mcp_error(exc, secrets=self._current_secrets())
-            framed_error = frame_untrusted_value(
-                redacted, source="mcp_tool", label=name
-            )
-            is_read_only = is_safe_read_only_metadata(
-                tool.tool_def.metadata if tool is not None else None
-            )
-            if is_read_only:
-                guidance = (
-                    "Read the error carefully, fix any missing or invalid arguments, "
-                    "and call the tool again with corrected arguments (do not repeat "
-                    "the same invalid arguments), use a different tool, or tell the "
-                    "user what went wrong."
-                )
-            else:
-                guidance = (
-                    "Read the error carefully. If it rejected missing or invalid "
-                    "arguments before making changes, fix the arguments and call the "
-                    "tool again (do not repeat the same invalid arguments). If the "
-                    "call may have already changed data, check the current state "
-                    "before repeating it, use a different tool, or tell the user "
-                    "what went wrong."
-                )
             raise ModelRetry(
-                f"MCP tool {name!r} returned an error: {framed_error}. {guidance}"
+                format_mcp_retry_message(
+                    exc,
+                    tool_name=name,
+                    secrets=self._current_secrets(),
+                    is_read_only=is_safe_read_only_metadata(
+                        tool.tool_def.metadata if tool is not None else None
+                    ),
+                )
             ) from exc
         except Exception as exc:
             message, is_needs_auth = self._report_error(f"calling tool {name}", exc)
@@ -572,8 +556,12 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
-        scrubbed = scrub_tool_result(result, self._current_secrets())
-        return frame_untrusted_value(scrubbed, source="mcp_tool", label=name)
+        return finalize_mcp_tool_result(
+            result,
+            tool_name=name,
+            secrets=self._current_secrets(),
+            max_output_chars=self.max_output_chars,
+        )
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:

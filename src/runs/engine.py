@@ -132,9 +132,11 @@ class RunEngine:
         self,
         source: RunSource = workflow_sse_source,
         faults: FaultInjector = NO_FAULTS,
+        max_concurrent_runs: int | None = None,
     ) -> None:
         self._source = source
         self._faults = faults
+        self._max_concurrent_runs = max_concurrent_runs
         self._by_chat: dict[str, ActiveRun] = {}
         self._by_id: dict[str, ActiveRun] = {}
         self._settling: set[asyncio.Task[None]] = set()
@@ -219,6 +221,10 @@ class RunEngine:
     def active_runs(self) -> Iterable[ActiveRun]:
         return list(self._by_id.values())
 
+    def _at_concurrency_cap(self, job_cap: int | None = None) -> bool:
+        cap = job_cap if job_cap is not None else self._max_concurrent_runs
+        return cap is not None and cap > 0 and len(self._by_id) >= cap
+
     async def recover(self) -> list[str]:
         """Mark runs a previous process left `running` as `interrupted`,
         restore queued messages left mid-launch, and advance queued messages
@@ -272,6 +278,18 @@ class RunEngine:
                 if self._by_chat.get(job.chat_id) is not None:
                     continue
 
+            if not job.from_queue:
+                if await self._already_ran(job):
+                    return StartResult("duplicate")
+                if (
+                    job.chat_id in self._reserved_chats
+                    or self._by_chat.get(job.chat_id) is not None
+                ):
+                    continue
+
+            if self._at_concurrency_cap(job.max_concurrent_runs):
+                return StartResult("concurrency_limit")
+
             run = ActiveRun(
                 id=job.id,
                 chat_id=job.chat_id,
@@ -280,15 +298,6 @@ class RunEngine:
                 goal_id=job.goal_id,
             )
             self._register(run)
-            if not job.from_queue:
-                try:
-                    duplicate = await self._already_ran(job)
-                except BaseException:
-                    self._finish_unstarted(run)
-                    raise
-                if duplicate:
-                    self._finish_unstarted(run)
-                    return StartResult("duplicate")
 
             run.task = asyncio.create_task(
                 self._execute(run, job),
@@ -889,6 +898,10 @@ class RunEngine:
 
             eligible_ids = [req.id for req in eligible_questions]
 
+        if self._at_concurrency_cap(job.max_concurrent_runs):
+            if job.from_queue:
+                await self._restore_starting_row(job.id, job.chat_id)
+            return StartResult("concurrency_limit")
         chat = await ChatRepository.get_chat(job.chat_id)
         if chat is None or chat.user_id != job.user_id:
             if job.from_queue:
@@ -1108,6 +1121,7 @@ class RunEngine:
                     self._interrupt_event.is_set()
                     or chat_id in self._reserved_chats
                     or self._by_chat.get(chat_id) is not None
+                    or self._at_concurrency_cap()
                 ):
                     return None
 
@@ -1526,6 +1540,18 @@ class RunEngine:
                 logger.exception(
                     "Failed to drain queued messages for chat %s", run.chat_id
                 )
+        if not self._interrupt_event.is_set() and not self._at_concurrency_cap():
+            for other_chat_id in list(self._queued_chats):
+                if other_chat_id == run.chat_id:
+                    continue
+                if self._at_concurrency_cap():
+                    break
+                try:
+                    await self._advance_chat_queue(other_chat_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to drain queued messages for chat %s", other_chat_id
+                    )
         if (
             outcome.status == "rejected"
             and run.goal_id is not None

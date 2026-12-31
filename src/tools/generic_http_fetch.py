@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import Annotated, Any, Literal
@@ -23,6 +24,11 @@ logger = logging.getLogger(__name__)
 
 HttpMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"]
 
+MIN_TIMEOUT_MS = 1_000
+MAX_TIMEOUT_MS = 30_000
+DEFAULT_TIMEOUT_MS = 15_000
+MAX_RESPONSE_BYTES = 1 * 1024 * 1024
+
 
 class HttpFetchResult(BaseModel):
     ok: bool
@@ -32,6 +38,7 @@ class HttpFetchResult(BaseModel):
     body: str
     body_format: Literal["toon"] = "toon"
     url: str | None = None
+    truncated: bool = False
 
 
 async def generic_http_fetch(
@@ -65,7 +72,16 @@ async def generic_http_fetch(
             )
         ),
     ] = None,
-    timeout_ms: Annotated[int, Field(description="Request timeout in ms.")] = 15000,
+    timeout_ms: Annotated[
+        int,
+        Field(
+            ge=MIN_TIMEOUT_MS,
+            le=MAX_TIMEOUT_MS,
+            description=(
+                f"Request timeout in ms ({MIN_TIMEOUT_MS}–{MAX_TIMEOUT_MS})."
+            ),
+        ),
+    ] = DEFAULT_TIMEOUT_MS,
 ) -> HttpFetchResult:
     """
     Make authenticated HTTP requests to API/integration endpoints and return
@@ -96,7 +112,8 @@ async def generic_http_fetch(
             else:
                 request_body = body
 
-        timeout = httpx.Timeout(timeout_ms / 1000.0)
+        effective_timeout_ms = max(MIN_TIMEOUT_MS, min(timeout_ms, MAX_TIMEOUT_MS))
+        timeout = httpx.Timeout(effective_timeout_ms / 1000.0)
         # Two layers, on purpose:
         #   - `follow_redirects=False` makes the policy obvious at the
         #     call site (no header forwarding to redirect targets).
@@ -104,41 +121,69 @@ async def generic_http_fetch(
         #     outbound request is re-validated at the wire boundary, so
         #     the URL allowlist holds even if some future change flips
         #     redirects back on or another caller forgets to.
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            follow_redirects=False,
-            transport=AllowlistTransport(),
-        ) as client:
-            response = await client.request(
+        chunks = bytearray()
+        truncated = False
+        async with (
+            asyncio.timeout(effective_timeout_ms / 1000.0),
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                transport=AllowlistTransport(),
+            ) as client,
+            client.stream(
                 method,
                 url,
                 headers=final_headers,
                 content=request_body,
+            ) as response,
+        ):
+            async for chunk in response.aiter_bytes():
+                remaining = MAX_RESPONSE_BYTES - len(chunks)
+                if len(chunk) > remaining:
+                    chunks.extend(chunk[:remaining])
+                    truncated = True
+                    break
+                chunks.extend(chunk)
+            status_code = response.status_code
+            is_success = response.is_success
+            reason_phrase = response.reason_phrase
+            response_headers = dict(response.headers)
+            response_url = str(response.url)
+            content_type_resp = response.headers.get("content-type", "")
+            encoding = response.encoding or "utf-8"
+
+        raw_bytes = bytes(chunks)
+        decoded_text = raw_bytes.decode(encoding, errors="replace")
+
+        # Parse body the same way the TS version does: JSON when advertised
+        # and complete (from raw bytes so BOM / UTF-16 encodings work), otherwise text.
+        if not truncated and "application/json" in content_type_resp:
+            try:
+                response_body: Any = json.loads(raw_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                response_body = decoded_text
+        else:
+            response_body = decoded_text
+
+        encoded_body = encode_toon(response_body)
+        if truncated:
+            encoded_body = (
+                f"{encoded_body}\n"
+                f"[truncated response body at {MAX_RESPONSE_BYTES} bytes]"
             )
 
-        content_type_resp = response.headers.get("content-type", "")
-
-        # Parse body the same way the TS version does: JSON when advertised,
-        # otherwise text (covers text/* and unknown types).
-        if "application/json" in content_type_resp:
-            try:
-                response_body: Any = response.json()
-            except json.JSONDecodeError:
-                response_body = response.text
-        else:
-            response_body = response.text
-
         return HttpFetchResult(
-            ok=response.is_success,
-            status=response.status_code,
-            status_text=response.reason_phrase,
-            headers=dict(response.headers),
+            ok=is_success,
+            status=status_code,
+            status_text=reason_phrase,
+            headers=response_headers,
             body=frame_untrusted_text(
-                encode_toon(response_body),
+                encoded_body,
                 source="http_fetch",
-                label=str(response.url),
+                label=response_url,
             ),
-            url=str(response.url),
+            url=response_url,
+            truncated=truncated,
         )
     except Exception as exc:
         # Match TS behavior: never raise; return a structured failure so the
