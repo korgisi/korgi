@@ -326,20 +326,6 @@ class BotRepository:
             return chat.id
 
     @staticmethod
-    async def list_ids_trusting_mcp_server(
-        user_id: str, server_id: str
-    ) -> list[str]:
-        """IDs of user-owned bots whose `approved_mcp_server_ids` includes `server_id`."""
-        async with session_scope() as session:
-            rows = await session.scalars(
-                select(Bot.id).where(
-                    Bot.user_id == user_id,
-                    Bot.approved_mcp_server_ids.contains([server_id]),
-                )
-            )
-            return list(rows)
-
-    @staticmethod
     async def delete_owned(bot_id: str, user_id: str) -> bool:
         """Delete a bot and cascade its canonical chat and memories."""
         async with session_scope() as session:

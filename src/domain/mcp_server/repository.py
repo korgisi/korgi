@@ -166,6 +166,7 @@ class McpServerRepository:
             if data.last_error is not UNSET:
                 row.last_error = data.last_error
 
+            revoked_bot_ids: list[str] = []
             if url_changed:
                 # Never leave OAuth tokens, retained custom headers, or write-trust
                 # created for an old endpoint attached to a different URL, and
@@ -178,7 +179,7 @@ class McpServerRepository:
                     row.approval_policy = MCP_APPROVAL_AUTO
                 if row.auth_type == MCP_AUTH_OAUTH:
                     row.auth_state = MCP_AUTH_STATE_NEEDS_AUTH
-                await McpServerRepository._revoke_trust_in_session(
+                revoked_bot_ids = await McpServerRepository._revoke_trust_in_session(
                     session, server_id=server_id, user_id=user_id
                 )
             if switching_away_from_oauth:
@@ -195,6 +196,7 @@ class McpServerRepository:
 
             await session.flush()
             await session.refresh(row, attribute_names=["updated_at", "tools"])
+            row._revoked_bot_ids = revoked_bot_ids  # type: ignore[attr-defined]
             return row
 
     @staticmethod
@@ -249,12 +251,13 @@ class McpServerRepository:
                 row.last_error = last_error
             await session.flush()
             await session.refresh(row, attribute_names=["updated_at", "tools"])
+            row._revoked_bot_ids = revoked_bot_ids  # type: ignore[attr-defined]
             return row
 
     @staticmethod
     async def _revoke_trust_in_session(
         session: Any, *, server_id: str, user_id: str
-    ) -> None:
+    ) -> list[str]:
         now = datetime.now(UTC).replace(tzinfo=None)
         bots = list(
             await session.scalars(
@@ -266,6 +269,7 @@ class McpServerRepository:
                 .with_for_update()
             )
         )
+        affected_bot_ids: list[str] = []
         for bot_row in bots:
             bot_row.approved_mcp_server_ids = [
                 sid
@@ -273,6 +277,7 @@ class McpServerRepository:
                 if sid != server_id
             ]
             bot_row.updated_at = now
+            affected_bot_ids.append(bot_row.id)
 
         chats = list(
             await session.scalars(
@@ -290,9 +295,12 @@ class McpServerRepository:
                 for sid in (chat_row.approved_mcp_server_ids or ())
                 if sid != server_id
             ]
+        return affected_bot_ids
 
     @staticmethod
-    async def delete_for_user(server_id: str, user_id: str) -> bool:
+    async def delete_for_user(
+        server_id: str, user_id: str
+    ) -> tuple[bool, list[str]]:
         async with session_scope() as session:
             result = await session.execute(
                 delete(McpServer).where(
@@ -300,11 +308,12 @@ class McpServerRepository:
                 )
             )
             deleted = (result.rowcount or 0) > 0
+            revoked_bots: list[str] = []
             if deleted:
-                await McpServerRepository._revoke_trust_in_session(
+                revoked_bots = await McpServerRepository._revoke_trust_in_session(
                     session, server_id=server_id, user_id=user_id
                 )
-            return deleted
+            return deleted, revoked_bots
 
     @staticmethod
     async def set_last_error(
