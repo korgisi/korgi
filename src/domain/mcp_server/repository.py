@@ -251,7 +251,6 @@ class McpServerRepository:
                 row.last_error = last_error
             await session.flush()
             await session.refresh(row, attribute_names=["updated_at", "tools"])
-            row._revoked_bot_ids = revoked_bot_ids  # type: ignore[attr-defined]
             return row
 
     @staticmethod
