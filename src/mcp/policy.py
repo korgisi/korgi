@@ -77,3 +77,30 @@ def requires_mcp_tool_approval(
     if effective_policy == MCP_APPROVAL_ASK:
         return True
     return not is_safe_read_only_metadata(metadata)
+
+
+def build_mcp_approval_payload(
+    *,
+    tool_name: str,
+    raw_tool_name: str,
+    server_slug: str,
+    server_id: str,
+    server_name: str,
+    tool_call_id: str | None,
+    args: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Build the structured `run_request.payload` for an `mcp_tool_approval` pause."""
+    return {
+        "toolName": tool_name,
+        "rawToolName": raw_tool_name,
+        "serverSlug": server_slug,
+        "serverId": server_id,
+        "serverName": server_name or server_slug,
+        "toolCallId": tool_call_id,
+        "args": dict(args),
+        "reason": "mcp_tool_approval",
+        "readOnlyHint": read_only_from_metadata(metadata),
+        "destructiveHint": destructive_from_metadata(metadata),
+        "openWorldHint": open_world_from_metadata(metadata),
+    }

@@ -248,6 +248,11 @@ class BotRepository:
                     chat_updates["title"] = updated.name
                 if "default_model_id" in fields:
                     chat_updates["model_id"] = None
+                if (
+                    "approved_mcp_server_ids" in fields
+                    and not fields["approved_mcp_server_ids"]
+                ):
+                    chat_updates["approved_mcp_server_ids"] = []
                 if chat_updates:
                     await session.execute(
                         update(Chat)
@@ -311,9 +316,28 @@ class BotRepository:
             await session.execute(
                 update(Chat)
                 .where(Chat.id == chat.id)
-                .values(title=bot.name, model_id=None, updated_at=now)
+                .values(
+                    title=bot.name,
+                    model_id=None,
+                    approved_mcp_server_ids=[],
+                    updated_at=now,
+                )
             )
             return chat.id
+
+    @staticmethod
+    async def list_ids_trusting_mcp_server(
+        user_id: str, server_id: str
+    ) -> list[str]:
+        """IDs of user-owned bots whose `approved_mcp_server_ids` includes `server_id`."""
+        async with session_scope() as session:
+            rows = await session.scalars(
+                select(Bot.id).where(
+                    Bot.user_id == user_id,
+                    Bot.approved_mcp_server_ids.contains([server_id]),
+                )
+            )
+            return list(rows)
 
     @staticmethod
     async def delete_owned(bot_id: str, user_id: str) -> bool:

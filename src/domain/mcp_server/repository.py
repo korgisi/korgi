@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -10,8 +11,9 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
 
 from src.db.engine import session_scope
-from src.db.models import McpServer, McpToolConfig
+from src.db.models import Bot, Chat, McpServer, McpToolConfig
 from src.domain.mcp_server.models import (
+    MCP_APPROVAL_AUTO,
     MCP_AUTH_OAUTH,
     MCP_AUTH_STATE_NEEDS_AUTH,
     MCP_AUTH_STATE_NONE,
@@ -165,15 +167,20 @@ class McpServerRepository:
                 row.last_error = data.last_error
 
             if url_changed:
-                # Never leave OAuth tokens or retained custom headers created for
-                # an old endpoint attached to a different URL, and invalidate any
-                # in-flight callback.
+                # Never leave OAuth tokens, retained custom headers, or write-trust
+                # created for an old endpoint attached to a different URL, and
+                # invalidate any in-flight callback.
                 row.oauth_generation = (row.oauth_generation or 0) + 1
                 row.oauth_tokens = None
                 if data.headers is UNSET:
                     row.headers = {}
+                if data.approval_policy is UNSET:
+                    row.approval_policy = MCP_APPROVAL_AUTO
                 if row.auth_type == MCP_AUTH_OAUTH:
                     row.auth_state = MCP_AUTH_STATE_NEEDS_AUTH
+                await McpServerRepository._revoke_trust_in_session(
+                    session, server_id=server_id, user_id=user_id
+                )
             if switching_away_from_oauth:
                 if not url_changed:
                     row.oauth_generation = (row.oauth_generation or 0) + 1
@@ -245,6 +252,46 @@ class McpServerRepository:
             return row
 
     @staticmethod
+    async def _revoke_trust_in_session(
+        session: Any, *, server_id: str, user_id: str
+    ) -> None:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        bots = list(
+            await session.scalars(
+                select(Bot)
+                .where(
+                    Bot.user_id == user_id,
+                    Bot.approved_mcp_server_ids.contains([server_id]),
+                )
+                .with_for_update()
+            )
+        )
+        for bot_row in bots:
+            bot_row.approved_mcp_server_ids = [
+                sid
+                for sid in (bot_row.approved_mcp_server_ids or ())
+                if sid != server_id
+            ]
+            bot_row.updated_at = now
+
+        chats = list(
+            await session.scalars(
+                select(Chat)
+                .where(
+                    Chat.user_id == user_id,
+                    Chat.approved_mcp_server_ids.contains([server_id]),
+                )
+                .with_for_update()
+            )
+        )
+        for chat_row in chats:
+            chat_row.approved_mcp_server_ids = [
+                sid
+                for sid in (chat_row.approved_mcp_server_ids or ())
+                if sid != server_id
+            ]
+
+    @staticmethod
     async def delete_for_user(server_id: str, user_id: str) -> bool:
         async with session_scope() as session:
             result = await session.execute(
@@ -252,7 +299,12 @@ class McpServerRepository:
                     McpServer.id == server_id, McpServer.user_id == user_id
                 )
             )
-            return (result.rowcount or 0) > 0
+            deleted = (result.rowcount or 0) > 0
+            if deleted:
+                await McpServerRepository._revoke_trust_in_session(
+                    session, server_id=server_id, user_id=user_id
+                )
+            return deleted
 
     @staticmethod
     async def set_last_error(

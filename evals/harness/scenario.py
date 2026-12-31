@@ -2021,8 +2021,45 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 ]
                 answered_records: list[Any] = []
                 invalid_error: str | None = None
+                remaining_answers = list(scenario.answers)
+                if (
+                    len(remaining_answers) == 1
+                    and isinstance(remaining_answers[0], dict)
+                    and remaining_answers[0].get("via") == "message"
+                    and all(
+                        req.kind == REQUEST_KIND_PERMISSION
+                        for req in result.pending_requests
+                    )
+                ):
+                    msg_text = str(remaining_answers[0].get("text") or "").strip()
+                    remaining_answers = []
+                    if not msg_text:
+                        invalid_error = "Answer text must be a non-empty string"
+                    else:
+                        call_names: dict[str, str] = {}
+                        for msg in stored:
+                            if isinstance(msg, ModelResponse):
+                                for part in msg.parts:
+                                    if isinstance(part, ToolCallPart) and part.tool_call_id:
+                                        call_names[part.tool_call_id] = part.tool_name
+                        denial_parts = [
+                            ToolReturnPart(
+                                tool_name=call_names.get(req.tool_call_id, req.tool_name),
+                                content=(
+                                    f"The user denied permission to run {req.tool_name}: "
+                                    "User sent a new message instead"
+                                ),
+                                tool_call_id=req.tool_call_id,
+                            )
+                            for req in result.pending_requests
+                        ]
+                        stored.append(ModelRequest(parts=denial_parts))
+                        stored.append(
+                            ModelRequest(parts=[UserPromptPart(content=msg_text)])
+                        )
+                        snapshot["stored"] = list(stored)
                 for req, raw_answer in zip(
-                    result.pending_requests, scenario.answers, strict=False
+                    result.pending_requests, remaining_answers, strict=False
                 ):
                     if (
                         req.kind == REQUEST_KIND_QUESTION

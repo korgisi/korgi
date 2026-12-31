@@ -393,6 +393,7 @@ async def run_step_loop(
             abort_event=deps.abort_event,
             toolsets=list(deps.toolsets),
             mcp_registry=getattr(deps, "mcp_registry", None),
+            trusted_mcp_server_ids=getattr(deps, "trusted_mcp_server_ids", None),
             child_limits=getattr(deps, "child_limits", None),
             persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
             is_child_run=bool(getattr(deps, "is_child_run", False)),

@@ -55,6 +55,8 @@ class RunDeps:
     child runs may borrow in read-only or full mode depending on agent type."""
     mcp_registry: Any | None = None
     """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
+    trusted_mcp_server_ids: frozenset[str] | None = None
+    """Per-run override of MCP server IDs trusted for autonomous execution in this run/child."""
     child_limits: RunLimits | None = None
     """Optional override for child sub-agent run limits; None uses defaults."""
     persist_child_runs: bool = False

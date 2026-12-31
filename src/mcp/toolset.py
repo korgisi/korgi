@@ -29,6 +29,7 @@ from src.domain.mcp_server.models import MCP_APPROVAL_AUTO
 from src.mcp.helpers import format_mcp_error, scrub_tool_result
 from src.mcp.oauth import find_needs_auth_error
 from src.mcp.policy import (
+    build_mcp_approval_payload,
     destructive_from_metadata,
     is_safe_read_only_metadata,
     open_world_from_metadata,
@@ -467,10 +468,13 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         else:
             metadata = tool_def.metadata if tool_def is not None else None
             deps = getattr(ctx, "deps", None)
+            deps_trusted = getattr(deps, "trusted_mcp_server_ids", None) if deps else None
             needs_approval = requires_mcp_tool_approval(
                 server_policy=self.approval_policy,
                 server_id=self.server_id,
-                trusted_server_ids=self.trusted_server_ids,
+                trusted_server_ids=(
+                    self.trusted_server_ids if deps_trusted is None else deps_trusted
+                ),
                 trigger=getattr(deps, "trigger", "user") if deps is not None else "user",
                 goal_id=getattr(deps, "goal_id", None) if deps is not None else None,
                 metadata=metadata,
@@ -493,19 +497,16 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     }
                 raise ApprovalRequired(
                     metadata={
-                        "payload": {
-                            "toolName": name,
-                            "rawToolName": raw_name,
-                            "serverSlug": self.slug,
-                            "serverId": self.server_id,
-                            "serverName": self.server_name or self.slug,
-                            "toolCallId": getattr(ctx, "tool_call_id", None),
-                            "args": dict(tool_args),
-                            "reason": "mcp_tool_approval",
-                            "readOnlyHint": read_only_from_metadata(metadata),
-                            "destructiveHint": destructive_from_metadata(metadata),
-                            "openWorldHint": open_world_from_metadata(metadata),
-                        }
+                        "payload": build_mcp_approval_payload(
+                            tool_name=name,
+                            raw_tool_name=raw_name,
+                            server_slug=self.slug,
+                            server_id=self.server_id,
+                            server_name=self.server_name,
+                            tool_call_id=getattr(ctx, "tool_call_id", None),
+                            args=tool_args,
+                            metadata=metadata,
+                        )
                     }
                 )
         try:

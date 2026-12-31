@@ -146,6 +146,8 @@ class WorkflowDeps:
     """Per-run pydantic-ai toolsets (e.g. enabled user-configured MCP servers)."""
     mcp_registry: Any | None = None
     """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
+    trusted_mcp_server_ids: frozenset[str] | None = None
+    """Per-run override of MCP server IDs trusted for autonomous execution in this run/child."""
     faults: FaultInjector = NO_FAULTS
     """Called at named loop boundaries; production leaves the no-op default."""
     goal_id: str | None = None

@@ -40,6 +40,7 @@ def _run_ctx(
     bot_id: str | None = None,
     is_child_run: bool = False,
     tool_call_approved: bool = False,
+    trusted_mcp_server_ids: frozenset[str] | None = None,
 ) -> RunContext[RunDeps]:
     deps = RunDeps(
         thread_id="chat-1",
@@ -50,6 +51,7 @@ def _run_ctx(
         incognito=incognito,
         bot_id=bot_id,
         is_child_run=is_child_run,
+        trusted_mcp_server_ids=trusted_mcp_server_ids,
     )
     return RunContext(
         deps=deps,
@@ -250,20 +252,21 @@ class TestScopedPermissionAnswers(unittest.TestCase):
         self.assertIsInstance(denied.approvals["tc-2"], ToolDenied)
 
 
+class _FakeInnerToolset:
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def call_tool(self, *args: object) -> dict[str, bool]:
+        return {"ok": True}
+
+
 class TestResilientToolsetAndSchedulingGuards(unittest.IsolatedAsyncioTestCase):
     async def test_child_run_receives_structured_error_instead_of_pausing(self) -> None:
-        class DummyWrapped:
-            async def __aenter__(self) -> Self:
-                return self
-
-            async def __aexit__(self, *args: object) -> None:
-                return None
-
-            async def call_tool(self, *args: object) -> dict[str, bool]:
-                return {"ok": True}
-
         toolset = ResilientMcpToolset(
-            wrapped=DummyWrapped(),  # type: ignore[arg-type]
+            wrapped=_FakeInnerToolset(),  # type: ignore[arg-type]
             server_id="srv-1",
             server_name="Linear",
             slug="linear",
@@ -349,3 +352,229 @@ class TestResilientToolsetAndSchedulingGuards(unittest.IsolatedAsyncioTestCase):
                 action="list",
             )
             self.assertTrue(list_res.success)
+
+    async def test_deps_trusted_mcp_server_ids_overrides_parent_toolset_trust(
+        self,
+    ) -> None:
+        # Simulates `ask_bot`: parent toolset may trust `srv-1` (caller bot),
+        # while child `deps.trusted_mcp_server_ids` carries only consulted bot's
+        # trust (`frozenset()` when untrusted, `frozenset({"srv-1"})` when trusted).
+        toolset = ResilientMcpToolset(
+            wrapped=_FakeInnerToolset(),
+            server_id="srv-1",
+            server_name="Linear",
+            slug="linear",
+            approval_policy="auto",
+            trusted_server_ids=frozenset({"srv-1"}),
+        )
+        async with toolset:
+            tool = toolset.build_toolset_tool(
+                "mcp__linear__create_issue",
+                {"type": "object", "properties": {"title": {"type": "string"}}},
+                description="Create issue",
+                read_only=False,
+            )
+            untrusted_consult = await toolset.call_tool(
+                "mcp__linear__create_issue",
+                {"title": "Hi"},
+                _run_ctx(is_child_run=True, trusted_mcp_server_ids=frozenset()),
+                tool,
+            )
+            self.assertTrue(untrusted_consult["error"])
+            self.assertTrue(untrusted_consult["approval_required"])
+
+        untrusted_parent_toolset = ResilientMcpToolset(
+            wrapped=_FakeInnerToolset(),
+            server_id="srv-1",
+            server_name="Linear",
+            slug="linear",
+            approval_policy="auto",
+            trusted_server_ids=frozenset(),
+        )
+        async with untrusted_parent_toolset:
+            tool = untrusted_parent_toolset.build_toolset_tool(
+                "mcp__linear__create_issue",
+                {"type": "object", "properties": {"title": {"type": "string"}}},
+                description="Create issue",
+                read_only=False,
+            )
+            trusted_consult = await untrusted_parent_toolset.call_tool(
+                "mcp__linear__create_issue",
+                {"title": "Hi"},
+                _run_ctx(
+                    is_child_run=True,
+                    trusted_mcp_server_ids=frozenset({"srv-1"}),
+                ),
+                tool,
+            )
+            self.assertIn("ok", str(trusted_consult))
+
+    def test_build_permission_denial_tool_message_preserves_caller_tool_name(
+        self,
+    ) -> None:
+        from src.workflow.run_record import (
+            STEER_PERMISSION_DENIAL_NOTE,
+            build_permission_denial_tool_message,
+        )
+
+        req = SimpleNamespace(
+            tool_call_id="call-lazy-1",
+            tool_name="mcp__linear__create_issue",
+            payload={"toolName": "mcp__linear__create_issue"},
+        )
+        record = build_permission_denial_tool_message(
+            message_id="permission-denial:msg-1",
+            requests=[req],
+            call_tool_names={"call-lazy-1": "mcp_call_tool"},
+        )
+        self.assertIsNotNone(record)
+        assert record is not None
+        part = record.content["parts"][0]
+        self.assertEqual(part["tool_name"], "mcp_call_tool")
+        self.assertEqual(part["tool_call_id"], "call-lazy-1")
+        self.assertIn(STEER_PERMISSION_DENIAL_NOTE, part["content"])
+
+    async def test_waiting_permission_auto_denied_on_steer_but_queued_on_queue_mode(
+        self,
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from src.domain.chat_run.models import RUN_WAITING_INPUT
+        from src.runs.engine import RunEngine
+        from src.runs.models import RunJob, UserMessage
+        from src.workflow.run_record import STEER_PERMISSION_DENIAL_NOTE
+
+        async def noop_source(**_kwargs: object):
+            if False:
+                yield ""
+
+        engine = RunEngine(noop_source)  # type: ignore[arg-type]
+        now = datetime.now(UTC).replace(tzinfo=None)
+        waiting = SimpleNamespace(
+            id="run-wait-1",
+            chat_id="c1",
+            user_id="u1",
+            status=RUN_WAITING_INPUT,
+            trigger="user",
+            goal_id=None,
+            bot_id=None,
+            model="openai/gpt-5.4-mini",
+        )
+        perm_req = SimpleNamespace(
+            id="req-perm-1",
+            run_id="run-wait-1",
+            kind=REQUEST_KIND_PERMISSION,
+            status="pending",
+            tool_call_id="tc-perm-1",
+            tool_name="mcp__linear__create_issue",
+            payload={
+                "toolName": "mcp__linear__create_issue",
+                "serverId": "srv-1",
+                "reason": "mcp_tool_approval",
+            },
+            created_at=now,
+        )
+
+        # 1. Explicit `mode="queue"` leaves permission pending and queues for next turn.
+        queue_job = RunJob(
+            id="msg-queue-1",
+            chat_id="c1",
+            user_id="u1",
+            mode="queue",
+            messages=[{"role": "user", "content": "Afterwards do X"}],
+            user_message=UserMessage(
+                parts=[{"type": "text", "text": "Afterwards do X"}]
+            ),
+        )
+        deny_mock = AsyncMock()
+        enqueue_mock = AsyncMock(
+            return_value=SimpleNamespace(kind="queued", queued_message_id="msg-queue-1")
+        )
+        with (
+            patch(
+                "src.runs.engine.RunRequestRepository.list_pending",
+                AsyncMock(return_value=[perm_req]),
+            ),
+            patch(
+                "src.runs.engine.ChatRunRepository.deny_waiting_permissions",
+                deny_mock,
+            ),
+            patch.object(engine, "_enqueue_for_run", enqueue_mock),
+        ):
+            queued_res = await engine._handle_waiting_run(waiting, queue_job)  # type: ignore[arg-type]
+
+        self.assertEqual(queued_res.kind, "queued")
+        deny_mock.assert_not_awaited()
+        enqueue_mock.assert_awaited_once()
+
+        # 2. Default `mode="steer"` auto-denies waiting permission(s) and resumes.
+        steer_job = RunJob(
+            id="msg-steer-1",
+            chat_id="c1",
+            user_id="u1",
+            mode="steer",
+            messages=[{"role": "user", "content": "Skip ticket, just summarize"}],
+            user_message=UserMessage(
+                parts=[{"type": "text", "text": "Skip ticket, just summarize"}]
+            ),
+        )
+        denied_req = SimpleNamespace(
+            **{
+                **perm_req.__dict__,
+                "status": "answered",
+                "answer": {
+                    "decision": "deny",
+                    "approved": False,
+                    "note": STEER_PERMISSION_DENIAL_NOTE,
+                    "via": "message",
+                },
+            }
+        )
+        fake_chat = SimpleNamespace(
+            id="c1", user_id="u1", is_incognito=False, bot_id=None, model_id=None
+        )
+        deny_resume_mock = AsyncMock(return_value=([denied_req], False, True))
+        with (
+            patch(
+                "src.runs.engine.RunRequestRepository.list_pending",
+                AsyncMock(return_value=[perm_req]),
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.get_by_id",
+                AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.runs.engine.ChatRepository.get_chat",
+                AsyncMock(return_value=fake_chat),
+            ),
+            patch(
+                "src.runs.engine.prepare_user_prompt",
+                AsyncMock(return_value="Skip ticket, just summarize"),
+            ),
+            patch(
+                "src.runs.engine.ChatRunRepository.deny_waiting_permissions",
+                deny_resume_mock,
+            ),
+            patch(
+                "src.runs.engine.MessageRepository.list_run_rows",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "src.runs.engine.RunRequestRepository.list_answered",
+                AsyncMock(return_value=[denied_req]),
+            ),
+            patch(
+                "src.runs.engine.ChatRunRepository.get_status",
+                AsyncMock(return_value="completed"),
+            ),
+        ):
+            steer_res = await engine._handle_waiting_run(waiting, steer_job)  # type: ignore[arg-type]
+            self.assertEqual(steer_res.kind, "resumed")
+            assert steer_res.run is not None
+            assert steer_res.run.task is not None
+            await steer_res.run.task
+
+        deny_resume_mock.assert_awaited_once()
+        self.assertEqual(
+            deny_resume_mock.await_args.kwargs["note"], STEER_PERMISSION_DENIAL_NOTE
+        )

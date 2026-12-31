@@ -58,6 +58,7 @@ from src.domain.message.models import (
     QUEUE_STATUS_STARTING,
 )
 from src.domain.run_request.models import (
+    REQUEST_KIND_PERMISSION,
     REQUEST_KIND_QUESTION,
     REQUEST_STATUS_ANSWERED,
     REQUEST_STATUS_CANCELLED,
@@ -536,6 +537,189 @@ class ChatRunRepository:
                 )
                 resumed = updated_run is not None
             return questions, has_remaining, resumed
+
+    @staticmethod
+    async def deny_waiting_permissions(
+        run_id: str,
+        *,
+        chat_id: str,
+        user_id: str,
+        note: str,
+        build_tool_return,  # Callable[[Sequence[RunRequest], dict[str, str]], MessageRecord | None]
+        user_message: MessageRecord,
+        request_ids: Sequence[str] | None = None,
+    ) -> tuple[list[RunRequest], bool, bool]:
+        """Atomically auto-deny every pending `permission` request on `run_id`
+        when *only* `permission` requests are waiting, append the synthetic
+        denial tool-return row and the steering user message row, and transition
+        `run_id` from `waiting_input` back to `running` — all in ONE transaction.
+
+        Returns `(denied_requests, has_remaining_pending, resumed)`.
+        """
+        if request_ids is not None and not request_ids:
+            return [], False, False
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            chat_run = await session.scalar(
+                select(ChatRun)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.chat_id == chat_id,
+                    ChatRun.user_id == user_id,
+                    ChatRun.status == RUN_WAITING_INPUT,
+                )
+                .with_for_update()
+            )
+            if chat_run is None:
+                return [], False, False
+
+            all_pending = list(
+                await session.scalars(
+                    select(RunRequest)
+                    .where(
+                        RunRequest.run_id == run_id,
+                        RunRequest.status == REQUEST_STATUS_PENDING,
+                    )
+                    .order_by(RunRequest.created_at, RunRequest.id)
+                    .with_for_update()
+                )
+            )
+            if not all_pending or any(
+                req.kind != REQUEST_KIND_PERMISSION for req in all_pending
+            ):
+                return [], False, False
+            if request_ids is not None:
+                eligible_set = set(request_ids)
+                if any(req.id not in eligible_set for req in all_pending):
+                    return [], False, False
+
+            answer = {
+                "decision": "deny",
+                "approved": False,
+                "note": note,
+                "messageId": user_message.id,
+                "via": "message",
+            }
+            for req in all_pending:
+                req.status = REQUEST_STATUS_ANSWERED
+                req.answer = answer
+                req.answered_at = now
+            await session.flush()
+
+            run_contents = list(
+                await session.scalars(
+                    select(Message.content).where(
+                        Message.run_id == run_id, DELIVERED_MESSAGE_FILTER
+                    )
+                )
+            )
+            call_tool_names: dict[str, str] = {}
+            for content in run_contents:
+                if not isinstance(content, dict):
+                    continue
+                parts = content.get("parts")
+                if not isinstance(parts, list):
+                    continue
+                for part in parts:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("part_kind") == "tool-call"
+                        and isinstance(part.get("tool_call_id"), str)
+                        and isinstance(part.get("tool_name"), str)
+                    ):
+                        call_tool_names[part["tool_call_id"]] = part["tool_name"]
+
+            bounds = (
+                await session.execute(
+                    select(
+                        func.max(Message.seq).label("max_seq"),
+                        func.max(Message.created_at).label("max_ts"),
+                    ).where(Message.run_id == run_id, DELIVERED_MESSAGE_FILTER)
+                )
+            ).first()
+            next_seq = ((bounds.max_seq if bounds else None) or 0) + 1
+            max_ts = bounds.max_ts if bounds else None
+            stamp = max(now, max_ts) if max_ts is not None else now
+
+            tool_return_message = build_tool_return(all_pending, call_tool_names)
+            if tool_return_message is not None:
+                await session.execute(
+                    insert(Message)
+                    .values(
+                        id=tool_return_message.id,
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        role=tool_return_message.role,
+                        content=tool_return_message.content,
+                        kind=tool_return_message.kind,
+                        seq=next_seq,
+                        run_id=run_id,
+                        created_at=stamp,
+                    )
+                    .on_conflict_do_nothing(index_elements=[Message.id])
+                )
+                next_seq += 1
+
+            stmt = insert(Message).values(
+                id=user_message.id,
+                chat_id=chat_id,
+                user_id=user_id,
+                role=user_message.role,
+                content=user_message.content,
+                kind=user_message.kind,
+                seq=next_seq,
+                run_id=run_id,
+                created_at=stamp,
+            )
+            written_id = await session.scalar(
+                stmt.on_conflict_do_update(
+                    index_elements=[Message.id],
+                    set_={
+                        "run_id": run_id,
+                        "seq": next_seq,
+                        "queue_status": QUEUE_STATUS_DELIVERED,
+                        "created_at": stamp,
+                        "content": user_message.content,
+                    },
+                    where=(
+                        (Message.chat_id == chat_id)
+                        & (Message.user_id == user_id)
+                        & Message.queue_status.in_(
+                            (QUEUE_STATUS_QUEUED, QUEUE_STATUS_STARTING)
+                        )
+                    ),
+                ).returning(Message.id)
+            )
+            if written_id is None:
+                raise DuplicateMessageIdError(
+                    f"message id {user_message.id} is already owned elsewhere"
+                )
+            if user_message.file_keys:
+                await session.execute(
+                    update(File)
+                    .where(
+                        File.chat_id == chat_id,
+                        File.s3_key.in_(user_message.file_keys),
+                        File.message_id.is_(None),
+                    )
+                    .values(message_id=user_message.id)
+                )
+
+            updated_run = await session.scalar(
+                update(ChatRun)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.status == RUN_WAITING_INPUT,
+                )
+                .values(
+                    status=RUN_RUNNING,
+                    stop_reason=None,
+                    error=None,
+                    completed_at=None,
+                )
+                .returning(ChatRun.id)
+            )
+            return all_pending, False, updated_run is not None
 
     @staticmethod
     async def answer_waiting_request(

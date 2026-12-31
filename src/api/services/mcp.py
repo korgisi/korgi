@@ -23,8 +23,10 @@ from src.api.schemas.mcp import (
     StartMcpOAuthRequest,
     UpdateMcpServerRequest,
 )
+from src.core.realtime import publish_bot_updated
 from src.core.secrets import SecretDecryptionError
 from src.db.models import McpServer, McpToolConfig
+from src.domain.bot.repository import BotRepository
 from src.domain.mcp_server.models import (
     MCP_AUTH_HEADERS,
     MCP_AUTH_NONE,
@@ -208,6 +210,7 @@ class McpServersService:
 
         updated: McpServer | None = None
         prior_gen = 0
+        revoked_bot_ids: list[str] = []
         for attempt in range(3):
             if attempt > 0:
                 existing = await McpServerRepository.get_for_user(server_id, user_id)
@@ -222,6 +225,12 @@ class McpServersService:
             )
             effective_url = body.url if body.url is not None else existing.url
             url_changed = body.url is not None and body.url != existing.url
+            if url_changed:
+                revoked_bot_ids = await BotRepository.list_ids_trusting_mcp_server(
+                    user_id, server_id
+                )
+            else:
+                revoked_bot_ids = []
             if effective_auth_type == MCP_AUTH_OAUTH and effective_url:
                 self._validate_oauth_server_url(effective_url, path="body.url")
             if body.url is not None and body.auth_type is None:
@@ -283,6 +292,8 @@ class McpServersService:
         updated_gen = getattr(updated, "oauth_generation", 0) or 0
         if updated_gen > prior_gen:
             self._oauth.cancel_for_server(server_id, before_generation=updated_gen)
+        for bot_id in revoked_bot_ids:
+            publish_bot_updated(user_id, bot_id)
 
         if not updated.enabled:
             await self._pool.disconnect(server_id)
@@ -303,9 +314,15 @@ class McpServersService:
         existing = await McpServerRepository.get_for_user(server_id, user_id)
         if existing is None:
             return
+        affected_bot_ids = await BotRepository.list_ids_trusting_mcp_server(
+            user_id, server_id
+        )
         self._oauth.cancel_for_server(server_id)
         await self._pool.disconnect(server_id)
-        await McpServerRepository.delete_for_user(server_id, user_id)
+        deleted = await McpServerRepository.delete_for_user(server_id, user_id)
+        if deleted:
+            for bot_id in affected_bot_ids:
+                publish_bot_updated(user_id, bot_id)
 
     async def list_tools(self, server_id: str, user_id: str) -> list[McpToolInfo]:
         server = await McpServerRepository.get_for_user(server_id, user_id)

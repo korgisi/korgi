@@ -788,6 +788,7 @@ async def workflow_sse_source(
                         else:
                             deps.toolsets = list(mcp_ctx.toolsets)
                             deps.mcp_registry = mcp_ctx.lazy_registry
+                            deps.trusted_mcp_server_ids = frozenset(trusted_server_ids)
                             if mcp_ctx.tool_metadata:
                                 merged_meta = dict(mcp_ctx.tool_metadata)
                                 if tool_metadata:
