@@ -38,6 +38,9 @@ from src.mcp.schema_drift import (
 
 logger = logging.getLogger(__name__)
 _ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
+# Reserve room for `<untrusted_data ...>...</untrusted_data>` wrapper tags and
+# delimiter escaping so `bound_tool_outputs` does not re-clip valid framed JSON.
+_UNTRUSTED_FRAME_HEADROOM_CHARS = 512
 
 
 def _read_only_from_metadata(metadata: dict[str, Any] | None) -> bool:
@@ -504,14 +507,20 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
         )
         was_failure = mapping_indicates_failure(failure_source)
-        limit = (
-            self.max_output_chars
-            if self.max_output_chars is not None
-            else default_compaction_limits().tool_output_max_chars
-        )
+        if self.max_output_chars is not None:
+            limit = self.max_output_chars
+            total_limit = self.max_output_chars
+        else:
+            default_max = default_compaction_limits().tool_output_max_chars
+            total_limit = default_max
+            limit = (
+                max(1, default_max - _UNTRUSTED_FRAME_HEADROOM_CHARS)
+                if default_max > _UNTRUSTED_FRAME_HEADROOM_CHARS
+                else default_max
+            )
         bounded = truncate_mcp_output(scrubbed, max_chars=limit)
         framed = frame_untrusted_value(bounded, source="mcp_tool", label=name)
-        framed = bound_framed_untrusted(framed, max_chars=limit)
+        framed = bound_framed_untrusted(framed, max_chars=total_limit)
         if was_failure:
             if isinstance(framed, ToolReturn):
                 meta = framed.metadata
