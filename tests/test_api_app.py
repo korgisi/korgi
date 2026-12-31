@@ -148,7 +148,7 @@ class TestServerInfo(unittest.TestCase):
                 "name": "Home",
                 "version": "9.9.9",
                 "minAppVersion": "1.2",
-                "features": {"push": True, "mcp": True},
+                "features": {"push": True, "mcp": True, "mcpApproval": True},
             },
         )
         self.assertEqual(body["push"]["relayUrl"], "https://push.korgi.si")

@@ -964,7 +964,11 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
                 description=str(spec.get("description", "")),
                 parameters_json_schema=_scenario_tool_schema(spec),
                 metadata={
-                    "annotations": {"readOnlyHint": bool(spec.get("read_only", False))}
+                    "annotations": {
+                        "readOnlyHint": bool(spec.get("read_only", False)),
+                        "destructiveHint": bool(spec.get("destructive", False)),
+                        "openWorldHint": bool(spec.get("open_world", False)),
+                    }
                 },
             )
             result[full_name] = ToolsetTool(
@@ -1039,8 +1043,10 @@ def _build_mcp_context(
         toolset = ResilientMcpToolset(
             wrapped=wrapped,
             server_id=server_id,
+            server_name=server_name,
             slug=slug,
             disabled_tools=disabled,
+            approval_policy=str(raw.get("approval_policy") or "auto"),
             drifted_tools=dict(drifted_tools),
             tool_metadata=tool_metadata,
         )
@@ -1057,7 +1063,14 @@ def _build_mcp_context(
                 if t_name in drifted_tools
                 else bool(spec.get("read_only", False))
             )
-            tool_metadata[full_name] = {"mcp": True, "readOnlyHint": read_only}
+            destructive = bool(spec.get("destructive", False))
+            open_world = bool(spec.get("open_world", False))
+            tool_metadata[full_name] = {
+                "mcp": True,
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "openWorldHint": open_world,
+            }
             schema = _scenario_tool_schema(spec)
             active_names.append(t_name)
             lazy_entries.append(
@@ -1070,6 +1083,8 @@ def _build_mcp_context(
                     description=str(spec.get("description") or t_name),
                     input_schema=dict(schema),
                     read_only=read_only,
+                    destructive=destructive,
+                    open_world=open_world,
                     toolset=toolset,
                 )
             )
@@ -1145,7 +1160,7 @@ def _deps(
         else None
     )
     goal_active = scenario.goal_objective is not None
-    effective_prompt, _ = _effective_prompt_and_trigger(scenario)
+    effective_prompt, effective_trigger = _effective_prompt_and_trigger(scenario)
     return WorkflowDeps(
         event_queue=queue,
         abort_event=asyncio.Event(),
@@ -1178,6 +1193,7 @@ def _deps(
         toolsets=list(toolsets or ()),
         mcp_registry=mcp_registry,
         goal_id="scenario-goal" if goal_active else None,
+        trigger=effective_trigger,
         goal_objective=scenario.goal_objective,
         goal_active=goal_active,
         goal_verifier=goal_verifier,
@@ -2063,8 +2079,45 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 ]
                 answered_records: list[Any] = []
                 invalid_error: str | None = None
+                remaining_answers = list(scenario.answers)
+                if (
+                    len(remaining_answers) == 1
+                    and isinstance(remaining_answers[0], dict)
+                    and remaining_answers[0].get("via") == "message"
+                    and all(
+                        req.kind == REQUEST_KIND_PERMISSION
+                        for req in result.pending_requests
+                    )
+                ):
+                    msg_text = str(remaining_answers[0].get("text") or "").strip()
+                    remaining_answers = []
+                    if not msg_text:
+                        invalid_error = "Answer text must be a non-empty string"
+                    else:
+                        call_names: dict[str, str] = {}
+                        for msg in stored:
+                            if isinstance(msg, ModelResponse):
+                                for part in msg.parts:
+                                    if isinstance(part, ToolCallPart) and part.tool_call_id:
+                                        call_names[part.tool_call_id] = part.tool_name
+                        denial_parts = [
+                            ToolReturnPart(
+                                tool_name=call_names.get(req.tool_call_id, req.tool_name),
+                                content=(
+                                    f"The user denied permission to run {req.tool_name}: "
+                                    "User sent a new message instead"
+                                ),
+                                tool_call_id=req.tool_call_id,
+                            )
+                            for req in result.pending_requests
+                        ]
+                        stored.append(ModelRequest(parts=denial_parts))
+                        stored.append(
+                            ModelRequest(parts=[UserPromptPart(content=msg_text)])
+                        )
+                        snapshot["stored"] = list(stored)
                 for req, raw_answer in zip(
-                    result.pending_requests, scenario.answers, strict=False
+                    result.pending_requests, remaining_answers, strict=False
                 ):
                     if (
                         req.kind == REQUEST_KIND_QUESTION
@@ -2109,6 +2162,56 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                             answer=normalized,
                         )
                     )
+                    if (
+                        req.kind == REQUEST_KIND_PERMISSION
+                        and normalized.get("approved") is True
+                        and normalized.get("scope") in ("chat", "bot", "server")
+                    ):
+                        raw_sid = (
+                            req.payload.get("serverId")
+                            if isinstance(req.payload, dict)
+                            else None
+                        )
+                        if isinstance(raw_sid, str) and raw_sid:
+                            all_toolsets = list(mcp_toolsets)
+                            if mcp_registry is not None:
+                                for entry in mcp_registry.tools:
+                                    if entry.toolset is not None:
+                                        all_toolsets.append(entry.toolset)
+                            for ts in all_toolsets:
+                                if (
+                                    isinstance(ts, ResilientMcpToolset)
+                                    and ts.server_id == raw_sid
+                                ):
+                                    ts.trusted_server_ids = ts.trusted_server_ids | {
+                                        raw_sid
+                                    }
+                            answered_call_ids = {
+                                r.tool_call_id for r in answered_records
+                            }
+                            for sibling in result.pending_requests:
+                                if (
+                                    sibling.tool_call_id in answered_call_ids
+                                    or sibling.kind != REQUEST_KIND_PERMISSION
+                                ):
+                                    continue
+                                sib_payload = (
+                                    sibling.payload
+                                    if isinstance(sibling.payload, dict)
+                                    else {}
+                                )
+                                if (
+                                    sib_payload.get("reason") == "mcp_tool_approval"
+                                    and sib_payload.get("serverId") == raw_sid
+                                ):
+                                    answered_records.append(
+                                        SimpleNamespace(
+                                            kind=sibling.kind,
+                                            tool_call_id=sibling.tool_call_id,
+                                            payload=sibling.payload,
+                                            answer=dict(normalized),
+                                        )
+                                    )
                 if invalid_error is not None:
                     run.answer_outcome = "invalid_answer"
                     run.answer_error = invalid_error

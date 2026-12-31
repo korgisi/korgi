@@ -63,17 +63,24 @@ def extract_pending_requests(
         raw_payload = meta.get("payload")
         if isinstance(raw_payload, dict):
             payload = dict(raw_payload)
+            payload.setdefault("toolCallId", call.tool_call_id)
+            payload.setdefault("toolName", call.tool_name)
         else:
             payload = {
                 "toolName": call.tool_name,
                 "toolCallId": call.tool_call_id,
                 "args": jsonable_tool_args(call.args),
             }
+        display_tool_name = (
+            payload["toolName"]
+            if isinstance(payload.get("toolName"), str) and payload["toolName"].strip()
+            else call.tool_name
+        )
         pending.append(
             PendingToolRequest(
                 kind=REQUEST_KIND_PERMISSION,
                 tool_call_id=call.tool_call_id,
-                tool_name=call.tool_name,
+                tool_name=display_tool_name,
                 payload=payload,
             )
         )
@@ -390,9 +397,13 @@ def resolved_tool_call_ids(messages: Sequence[ModelMessage]) -> set[str]:
     return resolved
 
 
+_PERMISSION_SCOPES = frozenset({"once", "chat", "bot", "server"})
+
+
 def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
     """Validate and normalise a client-submitted answer for a `permission` request."""
     approved: bool | None = None
+    scope = "once"
     note: str | None = None
     if isinstance(raw_answer, bool):
         approved = raw_answer
@@ -417,6 +428,16 @@ def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
             if approved is not None and approved != raw_approved:
                 raise ValueError("Permission 'decision' and 'approved' disagree")
             approved = raw_approved
+        raw_scope = raw_answer.get("scope")
+        if raw_scope is not None:
+            if not isinstance(raw_scope, str):
+                raise ValueError("Permission 'scope' must be a string")
+            cleaned_scope = raw_scope.strip().lower()
+            if cleaned_scope not in _PERMISSION_SCOPES:
+                raise ValueError(
+                    "Permission 'scope' must be one of 'once', 'chat', 'bot', or 'server'"
+                )
+            scope = cleaned_scope
         raw_note = raw_answer.get("note")
         if isinstance(raw_note, str) and raw_note.strip():
             note = raw_note.strip()
@@ -428,6 +449,8 @@ def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
         "decision": "allow" if approved else "deny",
         "approved": approved,
     }
+    if approved and scope != "once":
+        result["scope"] = scope
     if note:
         result["note"] = note
     return result
@@ -436,9 +459,17 @@ def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
 def build_deferred_tool_results(
     answered_requests: Sequence[Any],
     already_resolved_ids: set[str],
+    *,
+    include_approved_permissions: bool = True,
 ) -> DeferredToolResults | None:
     """Build pydantic-ai `DeferredToolResults` for answered requests whose tool
-    calls do not yet have a stored return row."""
+    calls do not yet have a stored return row.
+
+    When resuming an `interrupted` run (`include_approved_permissions=False`),
+    previously approved `permission` requests are excluded so crash recovery
+    never silently re-executes a side-effecting tool that may have already run
+    before the crash; `plan_resume` handles those cut-off calls safely instead.
+    """
     calls: dict[str, Any] = {}
     approvals: dict[str, ToolApproved | ToolDenied] = {}
     for req in answered_requests:
@@ -446,21 +477,27 @@ def build_deferred_tool_results(
         if not call_id or call_id in already_resolved_ids:
             continue
         kind = getattr(req, "kind", None)
+        payload = req.payload if isinstance(req.payload, dict) else {}
+        answer = req.answer if isinstance(req.answer, dict) else {}
         if kind == REQUEST_KIND_QUESTION:
-            payload = req.payload if isinstance(req.payload, dict) else {}
-            answer = req.answer if isinstance(req.answer, dict) else {}
             calls[call_id] = format_question_tool_result(payload, answer)
         elif kind == REQUEST_KIND_PERMISSION:
-            answer = req.answer if isinstance(req.answer, dict) else {}
             approved = bool(answer.get("approved")) or answer.get("decision") == "allow"
             if approved:
-                approvals[call_id] = ToolApproved()
+                if include_approved_permissions:
+                    approvals[call_id] = ToolApproved()
             else:
+                tool_name = payload.get("toolName")
+                label = (
+                    tool_name.strip()
+                    if isinstance(tool_name, str) and tool_name.strip()
+                    else "this tool"
+                )
                 note = answer.get("note")
                 reason = (
-                    f"The user denied permission to run this tool: {note}"
+                    f"The user denied permission to run {label}: {note.strip()}"
                     if isinstance(note, str) and note.strip()
-                    else "The user denied permission to run this tool."
+                    else f"The user denied permission to run {label}. Do not retry it without asking."
                 )
                 approvals[call_id] = ToolDenied(reason)
     if not calls and not approvals:

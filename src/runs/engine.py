@@ -35,6 +35,7 @@ from src.background.queueing import try_defer_goal_segment
 from src.core.chat_model import chat_model_id, to_openrouter_model
 from src.core.observability import run_span
 from src.core.realtime import (
+    publish_bot_updated,
     publish_chat_updated,
     publish_goal_updated,
     publish_run_status,
@@ -100,9 +101,12 @@ from src.workflow.history import (
 )
 from src.workflow.push_notifications import push_input_needed, push_reply_ready
 from src.workflow.run_record import (
+    STEER_PERMISSION_DENIAL_NOTE,
+    build_permission_denial_tool_message,
     build_question_answer_tool_message,
     build_queued_message,
     build_user_message,
+    permission_denial_text,
 )
 from src.workflow.run_requests import (
     build_deferred_tool_results,
@@ -382,7 +386,11 @@ class RunEngine:
             answered = await RunRequestRepository.list_answered(run_id)
             if answered:
                 resolved = resolved_tool_call_ids(rows_to_model_messages(run_rows))
-                deferred_results = build_deferred_tool_results(answered, resolved)
+                deferred_results = build_deferred_tool_results(
+                    answered,
+                    resolved,
+                    include_approved_permissions=False,
+                )
         except BaseException:
             self._finish_unstarted(run)
             await self._recover_unstarted_running(
@@ -461,7 +469,24 @@ class RunEngine:
             return AnswerResult("run_not_waiting", status=status_detail)
         if outcome == "request_not_pending":
             return AnswerResult("request_not_pending", status=status_detail)
+        granted_bot_scope = any(
+            req.id == request_id
+            and req.kind == REQUEST_KIND_PERMISSION
+            and isinstance(req.answer, dict)
+            and req.answer.get("approved") is True
+            and req.answer.get("scope") == "bot"
+            for req in answered
+        )
+
         if outcome == "answered":
+            if granted_bot_scope:
+                target_bot_id = chat_run.bot_id
+                if target_bot_id is None:
+                    chat_for_bot = await ChatRepository.get_chat(chat_run.chat_id)
+                    if chat_for_bot is not None and chat_for_bot.user_id == user_id:
+                        target_bot_id = chat_for_bot.bot_id
+                if target_bot_id is not None:
+                    publish_bot_updated(user_id, target_bot_id)
             publish_chat_updated(user_id, chat_run.chat_id)
             return AnswerResult("answered", status=RUN_WAITING_INPUT)
 
@@ -474,6 +499,10 @@ class RunEngine:
                     run_id, "Chat not found while resuming answered run"
                 )
                 return AnswerResult("run_not_found")
+            if granted_bot_scope:
+                target_bot_id = chat_run.bot_id or chat.bot_id
+                if target_bot_id is not None:
+                    publish_bot_updated(user_id, target_bot_id)
 
             while True:
                 if chat.id in self._reserved_chats:
@@ -777,7 +806,12 @@ class RunEngine:
             return StartResult("busy")
         pending = await RunRequestRepository.list_pending(waiting.id)
         questions = [req for req in pending if req.kind == REQUEST_KIND_QUESTION]
-        if not questions:
+        permissions_only = (
+            not questions
+            and bool(pending)
+            and all(req.kind == REQUEST_KIND_PERMISSION for req in pending)
+        )
+        if not questions and (not permissions_only or job.mode == QUEUE_MODE_QUEUE):
             if job.from_queue:
                 await self._restore_starting_row(job.id, job.chat_id)
                 return StartResult("busy", self._by_chat.get(job.chat_id))
@@ -797,49 +831,77 @@ class RunEngine:
                 if queued_created_at is None:
                     queued_created_at = getattr(existing, "created_at", None)
 
-        has_ordinary_question = any(
-            not self._is_ui_prompt_request(req) for req in questions
-        )
-        if has_ordinary_question:
-            # In a mixed wait (ordinary question + interactive form), an
-            # untargeted chat message answers only the ordinary question(s) so
-            # the user still gets to submit (or separately override) the form.
-            eligible_questions = [
-                req for req in questions if not self._is_ui_prompt_request(req)
-            ]
-        else:
-            eligible_questions = [
+        if permissions_only:
+            eligible_permissions = [
                 req
-                for req in questions
+                for req in pending
                 if queued_created_at is None
                 or getattr(req, "created_at", None) is None
                 or queued_created_at >= req.created_at
             ]
-        if not eligible_questions:
-            if job.from_queue:
-                await self._restore_starting_row(job.id, job.chat_id)
-                return StartResult("busy", self._by_chat.get(job.chat_id))
-            if existing is not None:
-                existing_mode: QueueMode = (
-                    existing.queue_mode
-                    if existing.queue_mode in ("steer", "queue")
-                    else job.mode
-                )
-                return StartResult(
-                    "queued",
-                    None,
-                    queued_message_id=existing.id,
-                    queue_mode=existing_mode,
-                    waiting_run_id=waiting.id,
-                )
-            return await self._enqueue_for_run(job, waiting.id, None)
+            if len(eligible_permissions) != len(pending):
+                if job.from_queue:
+                    await self._restore_starting_row(job.id, job.chat_id)
+                    return StartResult("busy", self._by_chat.get(job.chat_id))
+                if existing is not None:
+                    existing_mode_perm: QueueMode = (
+                        existing.queue_mode
+                        if existing.queue_mode in ("steer", "queue")
+                        else job.mode
+                    )
+                    return StartResult(
+                        "queued",
+                        None,
+                        queued_message_id=existing.id,
+                        queue_mode=existing_mode_perm,
+                        waiting_run_id=waiting.id,
+                    )
+                return await self._enqueue_for_run(job, waiting.id, None)
+            eligible_ids = [req.id for req in eligible_permissions]
+        else:
+            has_ordinary_question = any(
+                not self._is_ui_prompt_request(req) for req in questions
+            )
+            if has_ordinary_question:
+                # In a mixed wait (ordinary question + interactive form), an
+                # untargeted chat message answers only the ordinary question(s) so
+                # the user still gets to submit (or separately override) the form.
+                eligible_questions = [
+                    req for req in questions if not self._is_ui_prompt_request(req)
+                ]
+            else:
+                eligible_questions = [
+                    req
+                    for req in questions
+                    if queued_created_at is None
+                    or getattr(req, "created_at", None) is None
+                    or queued_created_at >= req.created_at
+                ]
+            if not eligible_questions:
+                if job.from_queue:
+                    await self._restore_starting_row(job.id, job.chat_id)
+                    return StartResult("busy", self._by_chat.get(job.chat_id))
+                if existing is not None:
+                    existing_mode: QueueMode = (
+                        existing.queue_mode
+                        if existing.queue_mode in ("steer", "queue")
+                        else job.mode
+                    )
+                    return StartResult(
+                        "queued",
+                        None,
+                        queued_message_id=existing.id,
+                        queue_mode=existing_mode,
+                        waiting_run_id=waiting.id,
+                    )
+                return await self._enqueue_for_run(job, waiting.id, None)
+
+            eligible_ids = [req.id for req in eligible_questions]
 
         if self._at_concurrency_cap(job.max_concurrent_runs):
             if job.from_queue:
                 await self._restore_starting_row(job.id, job.chat_id)
             return StartResult("concurrency_limit")
-
-        eligible_ids = [req.id for req in eligible_questions]
         chat = await ChatRepository.get_chat(job.chat_id)
         if chat is None or chat.user_id != job.user_id:
             if job.from_queue:
@@ -859,23 +921,43 @@ class RunEngine:
             is_incognito=bool(chat.is_incognito) or bool(job.is_incognito),
         )
         try:
-            (
-                answered,
-                has_remaining,
-                resumed,
-            ) = await ChatRunRepository.answer_waiting_questions(
-                waiting.id,
-                chat_id=job.chat_id,
-                user_id=job.user_id,
-                prompt=prompt,
-                build_tool_return=lambda reqs: build_question_answer_tool_message(
-                    message_id=f"question-answer:{job.id}",
-                    requests=reqs,
+            if permissions_only:
+                (
+                    answered,
+                    has_remaining,
+                    resumed,
+                ) = await ChatRunRepository.deny_waiting_permissions(
+                    waiting.id,
+                    chat_id=job.chat_id,
+                    user_id=job.user_id,
+                    note=STEER_PERMISSION_DENIAL_NOTE,
+                    build_tool_return=lambda reqs, call_names: build_permission_denial_tool_message(
+                        message_id=f"permission-denial:{job.id}",
+                        requests=reqs,
+                        call_tool_names=call_names,
+                        note=STEER_PERMISSION_DENIAL_NOTE,
+                    ),
+                    user_message=user_msg,
+                    request_ids=eligible_ids,
+                )
+            else:
+                (
+                    answered,
+                    has_remaining,
+                    resumed,
+                ) = await ChatRunRepository.answer_waiting_questions(
+                    waiting.id,
+                    chat_id=job.chat_id,
+                    user_id=job.user_id,
                     prompt=prompt,
-                ),
-                user_message=user_msg,
-                request_ids=eligible_ids,
-            )
+                    build_tool_return=lambda reqs: build_question_answer_tool_message(
+                        message_id=f"question-answer:{job.id}",
+                        requests=reqs,
+                        prompt=prompt,
+                    ),
+                    user_message=user_msg,
+                    request_ids=eligible_ids,
+                )
         except DuplicateMessageIdError:
             return StartResult("duplicate")
         if not answered:
@@ -892,12 +974,17 @@ class RunEngine:
         initial_events: list[str] = []
         for req in answered:
             if req.tool_call_id:
+                output_text = (
+                    permission_denial_text(req, note=STEER_PERMISSION_DENIAL_NOTE)
+                    if permissions_only
+                    else f"The user replied instead: {prompt}"
+                )
                 initial_events.append(
                     json.dumps(
                         {
                             "type": "tool-output-available",
                             "toolCallId": req.tool_call_id,
-                            "output": f"The user replied instead: {prompt}",
+                            "output": output_text,
                         }
                     )
                 )

@@ -96,6 +96,8 @@ class LazyMcpToolEntry:
     description: str | None = None
     input_schema: dict[str, Any] = field(default_factory=dict)
     read_only: bool = False
+    destructive: bool = False
+    open_world: bool = False
     toolset: Any | None = field(default=None, repr=False, compare=False)
     raw_tool: Any | None = field(default=None, repr=False, compare=False)
 
@@ -172,8 +174,12 @@ class LazyMcpRegistry:
         return not self.tools
 
     def read_only_view(self) -> LazyMcpRegistry:
-        """Return a filtered registry containing only `readOnlyHint=True` tools."""
-        ro_tools = [entry for entry in self.tools if entry.read_only]
+        """Return a filtered registry containing only safe read-only tools."""
+        ro_tools = [
+            entry
+            for entry in self.tools
+            if entry.read_only and not entry.destructive
+        ]
         tools_by_slug: dict[str, list[str]] = {}
         for entry in ro_tools:
             tools_by_slug.setdefault(entry.server_slug, []).append(entry.name)
@@ -328,6 +334,8 @@ class LazyMcpRegistry:
             "description": framed_desc,
             "inputSchema": entry.input_schema,
             "readOnlyHint": entry.read_only,
+            "destructiveHint": entry.destructive,
+            "openWorldHint": entry.open_world,
         }
 
     def resolve(self, server: str, tool: str) -> LazyMcpToolEntry | None:
@@ -434,6 +442,8 @@ class LazyMcpRegistry:
             entry.input_schema,
             description=entry.description,
             read_only=entry.read_only,
+            destructive=entry.destructive,
+            open_world=entry.open_world,
             raw_tool=entry.raw_tool,
         )
         # Always hold a dedicated reference around each proxy call so concurrent

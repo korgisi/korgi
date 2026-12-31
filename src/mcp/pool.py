@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -325,6 +325,8 @@ def _extract_discovered_tools(raw_tools: list[Any]) -> tuple[DiscoveredTool, ...
     for tool in raw_tools:
         annotations = getattr(tool, "annotations", None)
         read_only = bool(getattr(annotations, "readOnlyHint", False))
+        destructive = bool(getattr(annotations, "destructiveHint", False))
+        open_world = bool(getattr(annotations, "openWorldHint", False))
         raw_schema = getattr(tool, "inputSchema", None)
         input_schema = dict(raw_schema) if isinstance(raw_schema, dict) else None
         discovered.append(
@@ -332,6 +334,8 @@ def _extract_discovered_tools(raw_tools: list[Any]) -> tuple[DiscoveredTool, ...
                 name=str(tool.name),
                 description=getattr(tool, "description", None),
                 read_only=read_only,
+                destructive=destructive,
+                open_world=open_world,
                 input_schema=input_schema,
             )
         )
@@ -946,7 +950,12 @@ class McpConnectionPool:
             return_exceptions=True,
         )
 
-    async def load_run_toolsets(self, user_id: str) -> RunMcpContext:
+    async def load_run_toolsets(
+        self,
+        user_id: str,
+        *,
+        trusted_server_ids: Sequence[str] | frozenset[str] = (),
+    ) -> RunMcpContext:
         """Load resilient pydantic-ai toolsets and metadata for all healthy
         enabled MCP servers belonging to `user_id`.
 
@@ -1123,8 +1132,11 @@ class McpConnectionPool:
             toolset = ResilientMcpToolset(
                 wrapped=snapshot_client,
                 server_id=server.id,
+                server_name=server.name,
                 slug=server.slug,
                 disabled_tools=frozenset(disabled_names),
+                approval_policy=getattr(server, "approval_policy", "auto") or "auto",
+                trusted_server_ids=frozenset(trusted_server_ids),
                 drifted_tools=dict(drifted_tools),
                 approved_baselines=dict(approved_baselines),
                 on_drift_approved=_acknowledge_drift,
@@ -1159,6 +1171,8 @@ class McpConnectionPool:
                 tool_metadata[full_name] = {
                     "mcp": True,
                     "readOnlyHint": effective_read_only,
+                    "destructiveHint": tool.destructive,
+                    "openWorldHint": tool.open_world,
                 }
                 raw_tool = raw_by_name.get(tool.name)
                 raw_schema = (
@@ -1182,6 +1196,8 @@ class McpConnectionPool:
                         description=tool.description,
                         input_schema=input_schema,
                         read_only=effective_read_only,
+                        destructive=tool.destructive,
+                        open_world=tool.open_world,
                         toolset=toolset,
                         raw_tool=raw_tool,
                     )

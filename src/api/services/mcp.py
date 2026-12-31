@@ -23,6 +23,7 @@ from src.api.schemas.mcp import (
     StartMcpOAuthRequest,
     UpdateMcpServerRequest,
 )
+from src.core.realtime import publish_bot_updated
 from src.core.secrets import SecretDecryptionError
 from src.db.models import McpServer, McpToolConfig
 from src.domain.mcp_server.models import (
@@ -183,6 +184,7 @@ class McpServersService:
                 enabled=body.enabled,
                 auth_type=auth_type,
                 auth_state=auth_state,
+                approval_policy=body.approval_policy,
             )
         )
 
@@ -257,6 +259,8 @@ class McpServersService:
                 update_fields["enabled"] = body.enabled
             if body.auth_type is not None:
                 update_fields["auth_type"] = body.auth_type
+            if body.approval_policy is not None:
+                update_fields["approval_policy"] = body.approval_policy
 
             updated = await McpServerRepository.update(
                 server_id,
@@ -280,6 +284,8 @@ class McpServersService:
         updated_gen = getattr(updated, "oauth_generation", 0) or 0
         if updated_gen > prior_gen:
             self._oauth.cancel_for_server(server_id, before_generation=updated_gen)
+        for bot_id in getattr(updated, "_revoked_bot_ids", None) or ():
+            publish_bot_updated(user_id, bot_id)
 
         if not updated.enabled:
             await self._pool.disconnect(server_id)
@@ -302,7 +308,14 @@ class McpServersService:
             return
         self._oauth.cancel_for_server(server_id)
         await self._pool.disconnect(server_id)
-        await McpServerRepository.delete_for_user(server_id, user_id)
+        delete_result = await McpServerRepository.delete_for_user(server_id, user_id)
+        if isinstance(delete_result, tuple):
+            deleted, affected_bot_ids = delete_result
+        else:
+            deleted, affected_bot_ids = bool(delete_result), []
+        if deleted:
+            for bot_id in affected_bot_ids:
+                publish_bot_updated(user_id, bot_id)
 
     async def list_tools(self, server_id: str, user_id: str) -> list[McpToolInfo]:
         server = await McpServerRepository.get_for_user(server_id, user_id)
@@ -330,6 +343,8 @@ class McpServersService:
             namespaced_name=namespaced_tool_name(server.slug, row.tool_name),
             description=row.description,
             enabled=row.enabled,
+            read_only=bool(getattr(row, "read_only", False)),
+            destructive=bool(getattr(row, "destructive", False)),
             schema_drifted=bool(getattr(row, "schema_drifted", False)),
             drift_reason=getattr(row, "drift_reason", None),
             pending_description=getattr(row, "pending_description", None),

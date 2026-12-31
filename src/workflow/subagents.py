@@ -194,8 +194,11 @@ async def run_subagent(
             child_limits=limits,
             persist_child_runs=False,
             is_child_run=True,
+            goal_id=parent_deps.goal_id,
+            trigger=parent_deps.trigger,
             toolsets=child_toolsets,
             mcp_registry=child_mcp_registry,
+            trusted_mcp_server_ids=parent_deps.trusted_mcp_server_ids,
         )
 
         resolve_agent = agent_factory or subagent_for

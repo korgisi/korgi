@@ -55,6 +55,8 @@ class RunDeps:
     child runs may borrow in read-only or full mode depending on agent type."""
     mcp_registry: Any | None = None
     """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
+    trusted_mcp_server_ids: frozenset[str] | None = None
+    """Per-run override of MCP server IDs trusted for autonomous execution in this run/child."""
     child_limits: RunLimits | None = None
     """Optional override for child sub-agent run limits; None uses defaults."""
     persist_child_runs: bool = False
@@ -78,6 +80,8 @@ class RunDeps:
     `hand_off_to_bot` turn onto the chat's queue and schedule draining."""
     goal_id: str | None = None
     """Active goal id when this run is executing a Goal Mode segment."""
+    trigger: str = "user"
+    """Run trigger (`user`, `scheduled`, `goal`, `subagent`, `bot_consult`)."""
     goal_objective: str | None = None
     """Objective of the active goal, checked by `goal_complete`."""
     goal_verifier: Callable[..., Awaitable[Any]] | None = None

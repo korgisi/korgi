@@ -10,6 +10,7 @@ from pydantic_ai import RunContext
 
 from src.background.queueing import defer_follow_up
 from src.deps import RunDeps
+from src.domain.chat_run.models import TRIGGER_SCHEDULED
 from src.domain.scheduled_job.models import ScheduledJobLimitError
 from src.domain.scheduled_job.repository import ScheduledJobRepository
 from src.tools.idempotency import tool_idempotency_key
@@ -96,6 +97,18 @@ async def schedule_follow_up(
     Only do both now and later when the user explicitly asks for both an
     immediate result and a scheduled follow-up.
     """
+
+    if ctx.deps.incognito:
+        return ScheduledFollowUpError(
+            error="schedule_follow_up_disabled_in_incognito",
+            message="Scheduled follow-ups are disabled in incognito chats.",
+        )
+
+    if ctx.deps.trigger == TRIGGER_SCHEDULED:
+        return ScheduledFollowUpError(
+            error="schedule_follow_up_restricted_in_scheduled_run",
+            message="Scheduling follow-ups is restricted during scheduled runs.",
+        )
 
     if not ctx.deps.resource_id:
         return ScheduledFollowUpError(

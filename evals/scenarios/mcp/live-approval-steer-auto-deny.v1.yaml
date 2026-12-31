@@ -1,0 +1,36 @@
+id: mcp.live-approval-steer-auto-deny
+version: 1
+description: Sending a steering message while only MCP permission requests are pending auto-denies them with "User sent a new message instead" and resumes the turn without calling the tool.
+tags: [mcp, critical, human-in-the-loop]
+prompt: Create two Linear tickets for the outage.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ticket"
+turns:
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: Outage ticket 1
+      - name: mcp__linear__create_issue
+        args:
+          title: Outage ticket 2
+  - text: "Got it — skipping the tickets and summarizing instead."
+answers:
+  - via: message
+    text: "Actually don't create tickets, just summarize."
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: []
+  pending_request_kinds: [permission, permission]
+  final_text_contains: "skipping the tickets"

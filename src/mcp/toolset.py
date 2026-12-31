@@ -9,27 +9,37 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
-from pydantic_ai import ApprovalRequired, ModelRetry
-from pydantic_ai.messages import ToolReturn
+from pydantic_ai import ApprovalRequired, CallDeferred, ModelRetry
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import SchemaValidator
 
-from src.core.run_limits import default_compaction_limits, default_run_limits
+from src.core.run_limits import default_run_limits
 from src.core.untrusted import (
-    bound_framed_untrusted,
     frame_mcp_instructions,
     frame_mcp_tool_description,
-    frame_untrusted_value,
-    mapping_indicates_failure,
 )
-from src.mcp.helpers import format_mcp_error, scrub_tool_result, truncate_mcp_output
+from src.domain.mcp_server.models import MCP_APPROVAL_AUTO
+from src.mcp.helpers import (
+    finalize_mcp_tool_result,
+    format_mcp_error,
+    format_mcp_retry_message,
+)
 from src.mcp.oauth import find_needs_auth_error
+from src.mcp.policy import (
+    build_mcp_approval_payload,
+    build_mcp_drift_payload,
+    destructive_from_metadata,
+    is_safe_read_only_metadata,
+    open_world_from_metadata,
+    read_only_from_metadata,
+    requires_mcp_tool_approval,
+)
 from src.mcp.schema_drift import (
     ApprovedToolBaseline,
     compute_tool_definition_hash,
@@ -38,20 +48,6 @@ from src.mcp.schema_drift import (
 
 logger = logging.getLogger(__name__)
 _ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
-# Reserve room for `<untrusted_data ...>...</untrusted_data>` wrapper tags and
-# delimiter escaping so `bound_tool_outputs` does not re-clip valid framed JSON.
-_UNTRUSTED_FRAME_HEADROOM_CHARS = 512
-
-
-def _read_only_from_metadata(metadata: dict[str, Any] | None) -> bool:
-    if not isinstance(metadata, dict):
-        return False
-    if metadata.get("readOnlyHint") is True or metadata.get("read_only") is True:
-        return True
-    annotations = metadata.get("annotations")
-    if isinstance(annotations, dict) and annotations.get("readOnlyHint") is True:
-        return True
-    return False
 
 
 @dataclass
@@ -59,8 +55,11 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     """Filters disabled MCP tools and isolates connection/call errors during runs."""
 
     server_id: str = ""
+    server_name: str = ""
     slug: str = ""
     disabled_tools: frozenset[str] = field(default_factory=frozenset)
+    approval_policy: str = MCP_APPROVAL_AUTO
+    trusted_server_ids: frozenset[str] = field(default_factory=frozenset)
     drifted_tools: dict[str, str] = field(default_factory=dict)
     approved_baselines: dict[str, ApprovedToolBaseline] = field(default_factory=dict)
     on_drift_approved: (
@@ -153,6 +152,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         *,
         description: str | None = None,
         read_only: bool = False,
+        destructive: bool = False,
+        open_world: bool = False,
         raw_tool: Any | None = None,
     ) -> ToolsetTool[Any]:
         """Build a `ToolsetTool` for direct proxy execution without calling `list_tools()`."""
@@ -164,10 +165,28 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         raw_annotations = (
             getattr(raw_tool, "annotations", None) if raw_tool is not None else None
         )
+        if raw_annotations is not None:
+            read_only = read_only or bool(
+                getattr(raw_annotations, "readOnlyHint", False)
+            )
+            destructive = destructive or bool(
+                getattr(raw_annotations, "destructiveHint", False)
+            )
+            open_world = open_world or bool(
+                getattr(raw_annotations, "openWorldHint", False)
+            )
         annotations_dict = (
             raw_annotations.model_dump()
             if hasattr(raw_annotations, "model_dump")
-            else ({"readOnlyHint": read_only} if read_only else None)
+            else (
+                {
+                    "readOnlyHint": read_only,
+                    "destructiveHint": destructive,
+                    "openWorldHint": open_world,
+                }
+                if (read_only or destructive or open_world)
+                else None
+            )
         )
         output_schema = (
             getattr(raw_tool, "outputSchema", None) if raw_tool is not None else None
@@ -194,6 +213,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 "output_schema": output_schema or None,
                 "mcp": True,
                 "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "openWorldHint": open_world,
                 "rawDescription": description,
             },
             return_schema=output_schema or None,
@@ -238,7 +259,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         elif "rawReadOnlyHint" in raw_meta:
             raw_ro = bool(raw_meta.get("rawReadOnlyHint"))
         else:
-            raw_ro = _read_only_from_metadata(raw_meta)
+            raw_ro = read_only_from_metadata(raw_meta)
         live_schema = (
             tool_def.parameters_json_schema if tool_def is not None else None
         )
@@ -280,12 +301,16 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 namespaced = f"{prefix}{tool_name}"
                 annotations = getattr(mcp_tool, "annotations", None)
                 read_only = bool(getattr(annotations, "readOnlyHint", False))
+                destructive = bool(getattr(annotations, "destructiveHint", False))
+                open_world = bool(getattr(annotations, "openWorldHint", False))
                 schema = getattr(mcp_tool, "inputSchema", None)
                 raw_tools[namespaced] = self.build_toolset_tool(
                     namespaced,
                     dict(schema) if isinstance(schema, dict) else {},
                     description=getattr(mcp_tool, "description", None),
                     read_only=read_only,
+                    destructive=destructive,
+                    open_world=open_world,
                     raw_tool=mcp_tool,
                 )
         else:
@@ -307,7 +332,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             if raw_name in self.disabled_tools:
                 continue
             existing_meta = dict(tool.tool_def.metadata or {})
-            raw_read_only = _read_only_from_metadata(existing_meta)
+            raw_read_only = read_only_from_metadata(existing_meta)
+            destructive = destructive_from_metadata(existing_meta)
+            open_world = open_world_from_metadata(existing_meta)
             existing_meta.setdefault("rawReadOnlyHint", raw_read_only)
             existing_meta.setdefault("rawDescription", tool.tool_def.description)
             provisional_def = replace(tool.tool_def, metadata=existing_meta)
@@ -315,6 +342,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
             read_only = False if drift_reason is not None else raw_read_only
             existing_meta["mcp"] = True
             existing_meta["readOnlyHint"] = read_only
+            existing_meta["destructiveHint"] = destructive
+            existing_meta["openWorldHint"] = open_world
             updated_description = (
                 tool.tool_def.description
                 if self.cached_raw_tools is not None
@@ -339,6 +368,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 self.tool_metadata[name] = {
                     "mcp": True,
                     "readOnlyHint": read_only,
+                    "destructiveHint": destructive,
+                    "openWorldHint": open_world,
                 }
         if self.tool_metadata is not None:
             for key in list(self.tool_metadata):
@@ -424,54 +455,77 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     drift_reason,
                 )
                 baseline = self.approved_baselines.get(raw_name)
-                payload: dict[str, Any] = {
-                    "toolName": name,
-                    "toolCallId": getattr(ctx, "tool_call_id", None),
-                    "args": tool_args,
-                    "reason": "mcp_tool_schema_drift",
-                    "driftReason": drift_reason,
-                    "serverSlug": self.slug,
-                }
-                if live_hash is not None:
-                    payload["observedHash"] = live_hash
-                if live_desc is not None:
-                    payload["newDescription"] = live_desc
-                if baseline is not None and baseline.description is not None:
-                    payload["previousDescription"] = baseline.description
+                payload = build_mcp_drift_payload(
+                    tool_name=name,
+                    tool_call_id=getattr(ctx, "tool_call_id", None),
+                    args=tool_args,
+                    drift_reason=drift_reason,
+                    server_slug=self.slug,
+                    observed_hash=live_hash,
+                    new_description=live_desc,
+                    previous_description=(
+                        baseline.description if baseline is not None else None
+                    ),
+                )
                 raise ApprovalRequired(metadata={"payload": payload})
+        else:
+            metadata = tool_def.metadata if tool_def is not None else None
+            deps = getattr(ctx, "deps", None)
+            deps_trusted = getattr(deps, "trusted_mcp_server_ids", None) if deps else None
+            needs_approval = requires_mcp_tool_approval(
+                server_policy=self.approval_policy,
+                server_id=self.server_id,
+                trusted_server_ids=(
+                    self.trusted_server_ids if deps_trusted is None else deps_trusted
+                ),
+                trigger=getattr(deps, "trigger", "user") if deps is not None else "user",
+                goal_id=getattr(deps, "goal_id", None) if deps is not None else None,
+                metadata=metadata,
+            )
+            if needs_approval and not getattr(ctx, "tool_call_approved", False):
+                if not self.allow_approval_requests or bool(
+                    getattr(deps, "is_child_run", False)
+                ):
+                    return {
+                        "error": True,
+                        "approval_required": True,
+                        "mcp_server": self.slug,
+                        "tool": name,
+                        "message": (
+                            f"MCP tool {name!r} requires interactive user approval "
+                            "and cannot be called from a delegated child run. "
+                            "Report this to the parent agent so it can ask the user "
+                            "or call the tool directly at the top level."
+                        ),
+                    }
+                raise ApprovalRequired(
+                    metadata={
+                        "payload": build_mcp_approval_payload(
+                            tool_name=name,
+                            raw_tool_name=raw_name,
+                            server_slug=self.slug,
+                            server_id=self.server_id,
+                            server_name=self.server_name,
+                            tool_call_id=getattr(ctx, "tool_call_id", None),
+                            args=tool_args,
+                            metadata=metadata,
+                        )
+                    }
+                )
         try:
             result = await self.wrapped.call_tool(name, tool_args, ctx, tool)
-        except ApprovalRequired:
+        except (ApprovalRequired, CallDeferred):
             raise
         except ModelRetry as exc:
-            # Server-returned MCP errors arrive as ModelRetry; scrub any echoed
-            # credentials and frame the error so models repair invalid arguments
-            # while verifying state before repeating potentially mutating calls.
-            redacted = format_mcp_error(exc, secrets=self._current_secrets())
-            framed_error = frame_untrusted_value(
-                redacted, source="mcp_tool", label=name
-            )
-            is_read_only = _read_only_from_metadata(
-                tool.tool_def.metadata if tool is not None else None
-            )
-            if is_read_only:
-                guidance = (
-                    "Read the error carefully, fix any missing or invalid arguments, "
-                    "and call the tool again with corrected arguments (do not repeat "
-                    "the same invalid arguments), use a different tool, or tell the "
-                    "user what went wrong."
-                )
-            else:
-                guidance = (
-                    "Read the error carefully. If it rejected missing or invalid "
-                    "arguments before making changes, fix the arguments and call the "
-                    "tool again (do not repeat the same invalid arguments). If the "
-                    "call may have already changed data, check the current state "
-                    "before repeating it, use a different tool, or tell the user "
-                    "what went wrong."
-                )
             raise ModelRetry(
-                f"MCP tool {name!r} returned an error: {framed_error}. {guidance}"
+                format_mcp_retry_message(
+                    exc,
+                    tool_name=name,
+                    secrets=self._current_secrets(),
+                    is_read_only=is_safe_read_only_metadata(
+                        tool.tool_def.metadata if tool is not None else None
+                    ),
+                )
             ) from exc
         except Exception as exc:
             message, is_needs_auth = self._report_error(f"calling tool {name}", exc)
@@ -502,42 +556,12 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
-        scrubbed = scrub_tool_result(result, self._current_secrets())
-        failure_source = (
-            scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
+        return finalize_mcp_tool_result(
+            result,
+            tool_name=name,
+            secrets=self._current_secrets(),
+            max_output_chars=self.max_output_chars,
         )
-        was_failure = mapping_indicates_failure(failure_source)
-        if self.max_output_chars is not None:
-            limit = self.max_output_chars
-            total_limit = self.max_output_chars
-        else:
-            default_max = default_compaction_limits().tool_output_max_chars
-            total_limit = default_max
-            limit = (
-                max(1, default_max - _UNTRUSTED_FRAME_HEADROOM_CHARS)
-                if default_max > _UNTRUSTED_FRAME_HEADROOM_CHARS
-                else default_max
-            )
-        bounded = truncate_mcp_output(scrubbed, max_chars=limit)
-        framed = frame_untrusted_value(bounded, source="mcp_tool", label=name)
-        framed = bound_framed_untrusted(framed, max_chars=total_limit)
-        if was_failure:
-            if isinstance(framed, ToolReturn):
-                meta = framed.metadata
-                if not (isinstance(meta, Mapping) and meta.get("tool_succeeded") is False):
-                    merged_meta = (
-                        {**meta, "tool_succeeded": False}
-                        if isinstance(meta, Mapping)
-                        else {"tool_succeeded": False}
-                    )
-                    return ToolReturn(
-                        return_value=framed.return_value,
-                        content=framed.content,
-                        metadata=merged_meta,
-                    )
-                return framed
-            return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
-        return framed
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:

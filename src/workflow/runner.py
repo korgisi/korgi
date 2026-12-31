@@ -44,6 +44,7 @@ from src.core.observability import record_run_usage, record_span_error
 from src.core.run_limits import RunLimits, default_run_limits, merge_run_limits
 from src.domain.artifact.repository import ArtifactRepository
 from src.domain.bot.repository import BotRepository
+from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_FAILED,
@@ -641,6 +642,7 @@ async def workflow_sse_source(
             toolsets=list(toolsets) if toolsets is not None else [],
             faults=faults,
             goal_id=goal_id if goal_row is not None else None,
+            trigger=trigger,
             goal_objective=goal_row.objective if goal_row is not None else None,
             goal_active=goal_row is not None,
             client_capabilities=normalized_capabilities,
@@ -742,8 +744,40 @@ async def workflow_sse_source(
                 if toolsets is None and user_id:
                     pool = get_mcp_pool()
                     if pool is not None:
+                        trusted_server_ids: list[str] = []
                         try:
-                            mcp_ctx = await pool.load_run_toolsets(user_id)
+                            if bot_id is not None:
+                                bot_row = await BotRepository.get_owned(bot_id, user_id)
+                                if bot_row is not None:
+                                    trusted_server_ids.extend(
+                                        getattr(bot_row, "approved_mcp_server_ids", None)
+                                        or ()
+                                    )
+                            if thread_id:
+                                chat_row = await ChatRepository.get_chat(thread_id)
+                                if chat_row is not None:
+                                    for sid in (
+                                        getattr(
+                                            chat_row, "approved_mcp_server_ids", None
+                                        )
+                                        or ()
+                                    ):
+                                        if sid not in trusted_server_ids:
+                                            trusted_server_ids.append(sid)
+                        except Exception:
+                            logger.warning(
+                                "Failed to load trusted MCP servers for run_id=%s",
+                                run_id,
+                                exc_info=True,
+                            )
+                        try:
+                            mcp_ctx = (
+                                await pool.load_run_toolsets(
+                                    user_id, trusted_server_ids=trusted_server_ids
+                                )
+                                if trusted_server_ids
+                                else await pool.load_run_toolsets(user_id)
+                            )
                         except Exception:
                             logger.warning(
                                 "Failed to load MCP toolsets for user_id=%s run_id=%s",
@@ -754,6 +788,7 @@ async def workflow_sse_source(
                         else:
                             deps.toolsets = list(mcp_ctx.toolsets)
                             deps.mcp_registry = mcp_ctx.lazy_registry
+                            deps.trusted_mcp_server_ids = frozenset(trusted_server_ids)
                             if mcp_ctx.tool_metadata:
                                 merged_meta = dict(mcp_ctx.tool_metadata)
                                 if tool_metadata:

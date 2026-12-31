@@ -29,6 +29,7 @@ from src.core.chat_model import (
 from src.core.run_limits import default_child_run_limits
 from src.deps import RunDeps
 from src.domain.bot.repository import BotRepository
+from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_COMPLETED,
@@ -298,6 +299,27 @@ async def run_bot_consult(
 
     lifecycle.mark_active()
     try:
+        consult_trusted: set[str] = set(
+            getattr(target_bot, "approved_mcp_server_ids", None) or ()
+        )
+        if (
+            parent_deps.persist_child_runs
+            and parent_deps.thread_id
+            and not parent_deps.incognito
+        ):
+            try:
+                chat_row = await ChatRepository.get_chat(parent_deps.thread_id)
+                if chat_row is not None:
+                    consult_trusted.update(
+                        getattr(chat_row, "approved_mcp_server_ids", None) or ()
+                    )
+            except Exception:
+                logger.warning(
+                    "Failed to load chat MCP trust for consult thread_id=%s child_run_id=%s",
+                    parent_deps.thread_id,
+                    child_run_id,
+                    exc_info=True,
+                )
         child_toolsets = filter_child_toolsets(parent_deps.toolsets, "all")
         child_mcp_registry = parent_deps.mcp_registry
         child_deps = WorkflowDeps(
@@ -326,12 +348,15 @@ async def run_bot_consult(
             child_limits=limits,
             persist_child_runs=parent_deps.persist_child_runs,
             is_child_run=True,
+            goal_id=parent_deps.goal_id,
+            trigger=parent_deps.trigger,
             subagent_runner=parent_deps.subagent_runner,
             bot_call_chain=next_chain,
             stream_event_queue=stream_queue,
             bot_consult_runner=parent_deps.bot_consult_runner,
             toolsets=child_toolsets,
             mcp_registry=child_mcp_registry,
+            trusted_mcp_server_ids=frozenset(consult_trusted),
             data_parts_collector=parent_deps.data_parts_collector,
         )
 

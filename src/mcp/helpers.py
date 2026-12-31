@@ -431,3 +431,94 @@ def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
     if len(rendered) <= max_chars:
         return result
     return truncate_plain_text(rendered, max_chars=max_chars)
+
+
+# Reserve room for `<untrusted_data ...>...</untrusted_data>` wrapper tags and
+# delimiter escaping so `bound_tool_outputs` does not re-clip valid framed JSON.
+_UNTRUSTED_FRAME_HEADROOM_CHARS = 512
+
+
+def finalize_mcp_tool_result(
+    result: Any,
+    *,
+    tool_name: str,
+    secrets: tuple[str, ...],
+    max_output_chars: int | None,
+) -> Any:
+    """Scrub secrets, cap size, frame untrusted MCP output, and preserve failure metadata."""
+    from src.core.run_limits import default_compaction_limits
+    from src.core.untrusted import (
+        bound_framed_untrusted,
+        frame_untrusted_value,
+        mapping_indicates_failure,
+    )
+
+    scrubbed = scrub_tool_result(result, secrets)
+    failure_source = (
+        scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
+    )
+    was_failure = mapping_indicates_failure(failure_source)
+    if max_output_chars is not None:
+        limit = max_output_chars
+        total_limit = max_output_chars
+    else:
+        default_max = default_compaction_limits().tool_output_max_chars
+        total_limit = default_max
+        limit = (
+            max(1, default_max - _UNTRUSTED_FRAME_HEADROOM_CHARS)
+            if default_max > _UNTRUSTED_FRAME_HEADROOM_CHARS
+            else default_max
+        )
+    bounded = truncate_mcp_output(scrubbed, max_chars=limit)
+    framed = frame_untrusted_value(bounded, source="mcp_tool", label=tool_name)
+    framed = bound_framed_untrusted(framed, max_chars=total_limit)
+    if was_failure:
+        if isinstance(framed, ToolReturn):
+            meta = framed.metadata
+            if not (isinstance(meta, Mapping) and meta.get("tool_succeeded") is False):
+                merged_meta = (
+                    {**meta, "tool_succeeded": False}
+                    if isinstance(meta, Mapping)
+                    else {"tool_succeeded": False}
+                )
+                return ToolReturn(
+                    return_value=framed.return_value,
+                    content=framed.content,
+                    metadata=merged_meta,
+                )
+            return framed
+        return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
+    return framed
+
+
+def format_mcp_retry_message(
+    exc: BaseException,
+    *,
+    tool_name: str,
+    secrets: tuple[str, ...],
+    is_read_only: bool,
+) -> str:
+    """Format a scrubbed, untrusted-framed `ModelRetry` message for an MCP tool error."""
+    from src.core.untrusted import frame_untrusted_value
+
+    redacted = format_mcp_error(exc, secrets=secrets)
+    framed_error = frame_untrusted_value(
+        redacted, source="mcp_tool", label=tool_name
+    )
+    if is_read_only:
+        guidance = (
+            "Read the error carefully, fix any missing or invalid arguments, "
+            "and call the tool again with corrected arguments (do not repeat "
+            "the same invalid arguments), use a different tool, or tell the "
+            "user what went wrong."
+        )
+    else:
+        guidance = (
+            "Read the error carefully. If it rejected missing or invalid "
+            "arguments before making changes, fix the arguments and call the "
+            "tool again (do not repeat the same invalid arguments). If the "
+            "call may have already changed data, check the current state "
+            "before repeating it, use a different tool, or tell the user "
+            "what went wrong."
+        )
+    return f"MCP tool {tool_name!r} returned an error: {framed_error}. {guidance}"

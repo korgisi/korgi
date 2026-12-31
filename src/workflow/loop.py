@@ -393,6 +393,7 @@ async def run_step_loop(
             abort_event=deps.abort_event,
             toolsets=list(deps.toolsets),
             mcp_registry=getattr(deps, "mcp_registry", None),
+            trusted_mcp_server_ids=getattr(deps, "trusted_mcp_server_ids", None),
             child_limits=getattr(deps, "child_limits", None),
             persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
             is_child_run=bool(getattr(deps, "is_child_run", False)),
@@ -402,6 +403,7 @@ async def run_step_loop(
             bot_consult_runner=getattr(deps, "bot_consult_runner", None),
             enqueue_bot_handoff=getattr(deps, "enqueue_bot_handoff", None),
             goal_id=getattr(deps, "goal_id", None),
+            trigger=getattr(deps, "trigger", "user"),
             goal_objective=getattr(deps, "goal_objective", None),
             goal_verifier=getattr(deps, "goal_verifier", None),
             on_goal_verified=on_goal_verified

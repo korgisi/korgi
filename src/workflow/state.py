@@ -146,10 +146,14 @@ class WorkflowDeps:
     """Per-run pydantic-ai toolsets (e.g. enabled user-configured MCP servers)."""
     mcp_registry: Any | None = None
     """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
+    trusted_mcp_server_ids: frozenset[str] | None = None
+    """Per-run override of MCP server IDs trusted for autonomous execution in this run/child."""
     faults: FaultInjector = NO_FAULTS
     """Called at named loop boundaries; production leaves the no-op default."""
     goal_id: str | None = None
     """Active goal id when running inside a Goal Mode segment."""
+    trigger: str = "user"
+    """Run trigger (`user`, `scheduled`, `goal`, `subagent`, `bot_consult`)."""
     goal_objective: str | None = None
     """Objective of the active goal."""
     goal_active: bool = False
