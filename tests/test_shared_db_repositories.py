@@ -11,6 +11,7 @@ from decimal import Decimal
 from sqlalchemy import select
 
 from src.db.models import ChatRun, Message, ScheduledJob
+from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import MessageRecord, RunRecord, RunStart
 from src.domain.chat_run.models import RunNotRunningError
 from src.domain.chat_run.repository import ChatRunRepository
@@ -292,7 +293,13 @@ class TestChatRunRepository(RunsTestCase):
             )
 
         # Exercise the per-user cap independently using a second chat for the same user.
-        await ChatRepository.create_if_missing("c2", "u1", "Second chat")
+        await ChatRepository.create_if_missing(
+            chat_id="c2",
+            user_id="u1",
+            title="Second chat",
+            model_id=None,
+            is_incognito=False,
+        )
         self.assertTrue(
             await ScheduledJobRepository.create(
                 chat_id="c2", job_id="cap-4", max_per_chat=2, max_total=3
