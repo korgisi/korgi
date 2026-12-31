@@ -326,6 +326,8 @@ async def run_bot_consult(
             child_limits=limits,
             persist_child_runs=parent_deps.persist_child_runs,
             is_child_run=True,
+            goal_id=parent_deps.goal_id,
+            trigger=parent_deps.trigger,
             subagent_runner=parent_deps.subagent_runner,
             bot_call_chain=next_chain,
             stream_event_queue=stream_queue,

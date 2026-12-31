@@ -2091,6 +2091,32 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                                     ts.trusted_server_ids = ts.trusted_server_ids | {
                                         raw_sid
                                     }
+                            answered_call_ids = {
+                                r.tool_call_id for r in answered_records
+                            }
+                            for sibling in result.pending_requests:
+                                if (
+                                    sibling.tool_call_id in answered_call_ids
+                                    or sibling.kind != REQUEST_KIND_PERMISSION
+                                ):
+                                    continue
+                                sib_payload = (
+                                    sibling.payload
+                                    if isinstance(sibling.payload, dict)
+                                    else {}
+                                )
+                                if (
+                                    sib_payload.get("reason") == "mcp_tool_approval"
+                                    and sib_payload.get("serverId") == raw_sid
+                                ):
+                                    answered_records.append(
+                                        SimpleNamespace(
+                                            kind=sibling.kind,
+                                            tool_call_id=sibling.tool_call_id,
+                                            payload=sibling.payload,
+                                            answer=dict(normalized),
+                                        )
+                                    )
                 if invalid_error is not None:
                     run.answer_outcome = "invalid_answer"
                     run.answer_error = invalid_error

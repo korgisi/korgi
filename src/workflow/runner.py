@@ -749,19 +749,21 @@ async def workflow_sse_source(
                             if bot_id is not None:
                                 bot_row = await BotRepository.get_owned(bot_id, user_id)
                                 if bot_row is not None:
-                                    trusted_server_ids = list(
+                                    trusted_server_ids.extend(
                                         getattr(bot_row, "approved_mcp_server_ids", None)
                                         or ()
                                     )
-                            elif thread_id:
+                            if thread_id:
                                 chat_row = await ChatRepository.get_chat(thread_id)
                                 if chat_row is not None:
-                                    trusted_server_ids = list(
+                                    for sid in (
                                         getattr(
                                             chat_row, "approved_mcp_server_ids", None
                                         )
                                         or ()
-                                    )
+                                    ):
+                                        if sid not in trusted_server_ids:
+                                            trusted_server_ids.append(sid)
                         except Exception:
                             logger.warning(
                                 "Failed to load trusted MCP servers for run_id=%s",

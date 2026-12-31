@@ -600,44 +600,96 @@ class ChatRunRepository:
                     else None
                 )
                 if server_id and raw_scope in ("chat", "bot", "server"):
-                    chat_row = await session.scalar(
-                        select(Chat)
-                        .where(Chat.id == chat_run.chat_id, Chat.user_id == user_id)
-                        .with_for_update()
-                    )
-                    if (
-                        raw_scope == "bot"
-                        and chat_row is not None
-                        and chat_row.bot_id is not None
-                    ):
-                        bot_row = await session.scalar(
-                            select(Bot)
-                            .where(Bot.id == chat_row.bot_id, Bot.user_id == user_id)
+                    if raw_scope == "bot":
+                        target_bot_id = chat_run.bot_id
+                        if target_bot_id is None:
+                            target_bot_id = await session.scalar(
+                                select(Chat.bot_id).where(
+                                    Chat.id == chat_run.chat_id,
+                                    Chat.user_id == user_id,
+                                )
+                            )
+                        if target_bot_id is not None:
+                            bot_row = await session.scalar(
+                                select(Bot)
+                                .where(
+                                    Bot.id == target_bot_id,
+                                    Bot.user_id == user_id,
+                                )
+                                .with_for_update()
+                            )
+                            if bot_row is not None:
+                                current = list(bot_row.approved_mcp_server_ids or ())
+                                if server_id not in current:
+                                    bot_row.approved_mcp_server_ids = [
+                                        *current,
+                                        server_id,
+                                    ]
+                                    bot_row.updated_at = now
+                        else:
+                            chat_row = await session.scalar(
+                                select(Chat)
+                                .where(
+                                    Chat.id == chat_run.chat_id,
+                                    Chat.user_id == user_id,
+                                )
+                                .with_for_update()
+                            )
+                            if chat_row is not None:
+                                current = list(chat_row.approved_mcp_server_ids or ())
+                                if server_id not in current:
+                                    chat_row.approved_mcp_server_ids = [
+                                        *current,
+                                        server_id,
+                                    ]
+                    elif raw_scope == "chat":
+                        chat_row = await session.scalar(
+                            select(Chat)
+                            .where(
+                                Chat.id == chat_run.chat_id,
+                                Chat.user_id == user_id,
+                            )
                             .with_for_update()
                         )
-                        if bot_row is not None:
-                            current = list(bot_row.approved_mcp_server_ids or ())
+                        if chat_row is not None:
+                            current = list(chat_row.approved_mcp_server_ids or ())
                             if server_id not in current:
-                                bot_row.approved_mcp_server_ids = [*current, server_id]
-                                bot_row.updated_at = now
-                    elif raw_scope in ("chat", "bot") and chat_row is not None:
-                        current = list(chat_row.approved_mcp_server_ids or ())
-                        if server_id not in current:
-                            chat_row.approved_mcp_server_ids = [*current, server_id]
-                    elif raw_scope == "server" and (
-                        chat_row is None or not chat_row.is_incognito
-                    ):
-                        await session.execute(
-                            update(McpServer)
-                            .where(
-                                McpServer.id == server_id,
-                                McpServer.user_id == user_id,
-                            )
-                            .values(
-                                approval_policy=MCP_APPROVAL_ALLOW,
-                                updated_at=now,
+                                chat_row.approved_mcp_server_ids = [
+                                    *current,
+                                    server_id,
+                                ]
+                    elif raw_scope == "server":
+                        is_chat_incognito = await session.scalar(
+                            select(Chat.is_incognito).where(
+                                Chat.id == chat_run.chat_id,
+                                Chat.user_id == user_id,
                             )
                         )
+                        run_msg_contents = list(
+                            await session.scalars(
+                                select(Message.content).where(
+                                    Message.run_id == run_id
+                                )
+                            )
+                        )
+                        has_incognito_msg = any(
+                            isinstance(content, dict)
+                            and isinstance(content.get("metadata"), dict)
+                            and bool(content["metadata"].get("incognito"))
+                            for content in run_msg_contents
+                        )
+                        if is_chat_incognito is False and not has_incognito_msg:
+                            await session.execute(
+                                update(McpServer)
+                                .where(
+                                    McpServer.id == server_id,
+                                    McpServer.user_id == user_id,
+                                )
+                                .values(
+                                    approval_policy=MCP_APPROVAL_ALLOW,
+                                    updated_at=now,
+                                )
+                            )
                     # Auto-approve any sibling pending MCP approval requests on
                     # this same run for the newly trusted server so parallel
                     # tool calls in one step never require repeated taps.

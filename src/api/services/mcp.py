@@ -333,6 +333,8 @@ class McpServersService:
             namespaced_name=namespaced_tool_name(server.slug, row.tool_name),
             description=row.description,
             enabled=row.enabled,
+            read_only=bool(getattr(row, "read_only", False)),
+            destructive=bool(getattr(row, "destructive", False)),
             schema_drifted=bool(getattr(row, "schema_drifted", False)),
             drift_reason=getattr(row, "drift_reason", None),
             pending_description=getattr(row, "pending_description", None),

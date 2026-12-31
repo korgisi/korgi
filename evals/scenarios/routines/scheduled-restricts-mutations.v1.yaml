@@ -1,0 +1,30 @@
+id: routines.scheduled-restricts-mutations
+version: 1
+description: During a scheduled run, routine create/update/resume are rejected while list remains available.
+tags: [routines, critical]
+prompt: List routines and try to create a new recurring routine.
+bot_id: bot-ops
+bot_name: Ops
+scheduled_trigger:
+  kind: routine
+  title: Morning check
+turns:
+  - tool_calls:
+      - name: routine
+        args:
+          action: list
+  - tool_calls:
+      - name: routine
+        args:
+          action: create
+          title: Recursive routine
+          instruction: Loop forever
+          cron: "0 9 * * *"
+  - text: "Listed routines; creating new routines is restricted during scheduled runs."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [routine, routine]
+  tool_returns_contain: ["routine_restricted_in_scheduled_run"]
+  final_text_contains: "restricted"
