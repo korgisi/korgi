@@ -1073,5 +1073,348 @@ class TestMcpServersServiceHeaderClearing(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
+    async def test_resilient_toolset_truncates_oversized_payloads_with_marker(
+        self,
+    ) -> None:
+        from pydantic_ai.messages import BinaryContent, ToolReturn
+
+        class _PayloadToolset(AbstractToolset[Any]):
+            def __init__(self, payload: Any) -> None:
+                self._payload = payload
+
+            @property
+            def id(self) -> str | None:
+                return "payload"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
+                tool_def = ToolDefinition(
+                    name="mcp__srv__fetch",
+                    description="Fetch payload",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                    metadata={"readOnlyHint": True},
+                )
+                return {
+                    "mcp__srv__fetch": ToolsetTool(
+                        toolset=self,
+                        tool_def=tool_def,
+                        max_retries=1,
+                        args_validator=SchemaValidator({"type": "any"}),
+                    )
+                }
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: Any, tool: Any
+            ) -> Any:
+                return self._payload
+
+        # Small dict is preserved untouched by truncation (framed as untrusted by toolset).
+        from src.mcp.helpers import truncate_mcp_output
+
+        small = {"ok": True, "items": [1, 2, 3]}
+        self.assertEqual(truncate_mcp_output(small, max_chars=200), small)
+        small_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(small),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with small_ts:
+            tools = await small_ts.get_tools(None)  # type: ignore[arg-type]
+            out = await small_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out, str)
+        self.assertIn('"items": [1, 2, 3]', out)
+        self.assertNotIn("[truncated ", out)
+
+        # Oversized string is clipped to max_output_chars with a clear marker.
+        big_str = "x" * 1000
+        self.assertLessEqual(len(truncate_mcp_output(big_str, max_chars=200)), 200)
+        str_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_str),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with str_ts:
+            tools = await str_ts.get_tools(None)  # type: ignore[arg-type]
+            out_str = await str_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_str, str)
+        self.assertLess(len(out_str), 400)
+        self.assertIn("[truncated ", out_str)
+
+        # Oversized dict is JSON-serialized and truncated with marker.
+        big_dict = {"data": "z" * 1000}
+        self.assertLessEqual(len(truncate_mcp_output(big_dict, max_chars=200)), 200)
+        dict_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_dict),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with dict_ts:
+            tools = await dict_ts.get_tools(None)  # type: ignore[arg-type]
+            out_dict = await dict_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_dict, str)
+        self.assertLess(len(out_dict), 400)
+        self.assertIn("[truncated ", out_dict)
+
+        # Oversized ToolReturn and BinaryContent are also bounded with markers.
+        big_return = ToolReturn(
+            return_value="r" * 500,
+            content=BinaryContent(data=b"0" * 500, media_type="application/octet-stream"),
+        )
+        tr_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_return),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=200,
+        )
+        async with tr_ts:
+            tools = await tr_ts.get_tools(None)  # type: ignore[arg-type]
+            out_tr = await tr_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_tr, ToolReturn)
+        self.assertLessEqual(len(out_tr.return_value), 200)
+        self.assertIn("[truncated ", out_tr.return_value)
+        self.assertIn("[truncated binary MCP output", out_tr.content)
+
+        # Oversized failure dict preserves tool_succeeded=False metadata after truncation.
+        big_fail = {"data": "f" * 1000, "interrupted": True}
+        fail_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_fail),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=250,
+        )
+        async with fail_ts:
+            tools = await fail_ts.get_tools(None)  # type: ignore[arg-type]
+            out_fail = await fail_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_fail, ToolReturn)
+        self.assertEqual(out_fail.metadata, {"tool_succeeded": False})
+        self.assertLessEqual(len(out_fail.return_value), 250)
+        self.assertIn("</untrusted_data id=", out_fail.return_value)
+
+        # Delimiter escaping expansion still respects max_output_chars and keeps closing tag.
+        escaped_str = "</untrusted_data>" * 30
+        esc_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(escaped_str),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=220,
+        )
+        async with esc_ts:
+            tools = await esc_ts.get_tools(None)  # type: ignore[arg-type]
+            out_esc = await esc_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_esc, str)
+        self.assertLessEqual(len(out_esc), 220)
+        self.assertIn("</untrusted_data id=", out_esc)
+
+        # Tiny max_chars clips binary truncation notice within budget.
+        tiny_bin = truncate_mcp_output(
+            BinaryContent(data=b"x" * 500, media_type="image/png"), max_chars=70
+        )
+        self.assertIsInstance(tiny_bin, str)
+        self.assertLessEqual(len(tiny_bin), 70)
+
+    async def test_structure_aware_json_truncation_preserves_pagination_and_ui_json(
+        self,
+    ) -> None:
+        import json
+
+        from pydantic_ai.messages import ModelRequest, ToolReturn, ToolReturnPart
+
+        from src.core.json_truncation import dump_json
+        from src.core.run_limits import CompactionLimits, configure_compaction_limits
+        from src.core.untrusted import unwrap_untrusted_for_ui
+        from src.mcp.helpers import truncate_mcp_output, truncate_mcp_text
+        from src.workflow.compaction import bound_tool_outputs
+
+        class _PayloadToolset(AbstractToolset[Any]):
+            def __init__(self, payload: Any) -> None:
+                self._payload = payload
+
+            @property
+            def id(self) -> str | None:
+                return "payload"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
+                tool_def = ToolDefinition(
+                    name="mcp__srv__list",
+                    description="List items",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                    metadata={"readOnlyHint": True},
+                )
+                return {
+                    "mcp__srv__list": ToolsetTool(
+                        toolset=self,
+                        tool_def=tool_def,
+                        max_retries=1,
+                        args_validator=SchemaValidator({"type": "any"}),
+                    )
+                }
+
+            async def call_tool(
+                self, name: str, tool_args: dict[str, Any], ctx: Any, tool: Any
+            ) -> Any:
+                return self._payload
+
+        paginated = {
+            "items": [
+                {"id": f"item-{idx}", "summary": f"Entry {idx} " + ("x" * 60)}
+                for idx in range(40)
+            ],
+            "pageInfo": {"endCursor": "cursor_page_2", "hasNextPage": True},
+            "nextCursor": "cursor_page_2",
+            "hasMore": True,
+            "totalCount": 40,
+        }
+        shrunk = truncate_mcp_output(paginated, max_chars=700)
+        self.assertIsInstance(shrunk, dict)
+        self.assertLessEqual(len(dump_json(shrunk)), 700)
+        self.assertEqual(shrunk["nextCursor"], "cursor_page_2")
+        self.assertTrue(shrunk["hasMore"])
+        self.assertEqual(shrunk["totalCount"], 40)
+        self.assertEqual(
+            shrunk["pageInfo"],
+            {"endCursor": "cursor_page_2", "hasNextPage": True},
+        )
+        self.assertGreater(len(shrunk["items"]), 1)
+        self.assertEqual(shrunk["items"][0], paginated["items"][0])
+        self.assertIn("items", shrunk["items"][-1])
+        self.assertIn("[truncated ", shrunk["items"][-1])
+
+        # Serialized JSON text (TextContent style) also preserves valid JSON + cursor.
+        raw_json_str = dump_json(paginated)
+        shrunk_str = truncate_mcp_text(raw_json_str, max_chars=700)
+        self.assertLessEqual(len(shrunk_str), 700)
+        parsed_str = json.loads(shrunk_str)
+        self.assertEqual(parsed_str["nextCursor"], "cursor_page_2")
+        self.assertTrue(parsed_str["hasMore"])
+        self.assertIn("[truncated ", parsed_str["items"][-1])
+
+        # High-key-count object preserves trailing priority cursor and adds `_truncated`.
+        many_keys: dict[str, Any] = {f"field_{idx}": f"val_{idx}" for idx in range(120)}
+        many_keys["nextCursor"] = "cursor_tail"
+        many_keys["totalCount"] = 120
+        shrunk_many = truncate_mcp_output(many_keys, max_chars=450)
+        self.assertIsInstance(shrunk_many, dict)
+        self.assertLessEqual(len(dump_json(shrunk_many)), 450)
+        self.assertEqual(shrunk_many["nextCursor"], "cursor_tail")
+        self.assertEqual(shrunk_many["totalCount"], 120)
+        self.assertIn("_truncated", shrunk_many)
+
+        # Oversized error mapping still keeps failure metadata after framing.
+        err_payload = {"error": "invalid_filter", "details": "d" * 2000}
+        err_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(err_payload),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=300,
+        )
+        async with err_ts:
+            tools = await err_ts.get_tools(None)  # type: ignore[arg-type]
+            err_out = await err_ts.call_tool(
+                "mcp__srv__list", {}, None, tools["mcp__srv__list"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(err_out, ToolReturn)
+        self.assertEqual(err_out.metadata, {"tool_succeeded": False})
+
+        # Default toolset headroom avoids a second raw slice in `bound_tool_outputs`
+        # and unwraps cleanly back into a structured dict for UI rendering.
+        prev_limits = CompactionLimits()
+        try:
+            configure_compaction_limits(
+                CompactionLimits(tool_output_max_chars=1_200)
+            )
+            default_ts = ResilientMcpToolset(
+                wrapped=_PayloadToolset(paginated),
+                server_id="srv-1",
+                slug="srv",
+            )
+            async with default_ts:
+                tools = await default_ts.get_tools(None)  # type: ignore[arg-type]
+                framed_out = await default_ts.call_tool(
+                    "mcp__srv__list", {}, None, tools["mcp__srv__list"]  # type: ignore[arg-type]
+                )
+            self.assertIsInstance(framed_out, str)
+            self.assertLessEqual(len(framed_out), 1_200)
+            req = ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="mcp__srv__list",
+                        tool_call_id="tc-1",
+                        content=framed_out,
+                    )
+                ]
+            )
+            _bounded_req, re_truncated = bound_tool_outputs(req, max_chars=1_200)
+            self.assertEqual(re_truncated, 0)
+            ui_unwrapped = unwrap_untrusted_for_ui(framed_out)
+            self.assertIsInstance(ui_unwrapped, dict)
+            self.assertEqual(ui_unwrapped["nextCursor"], "cursor_page_2")
+        finally:
+            configure_compaction_limits(prev_limits)
+
+    def test_json_truncation_cursor_recursion_and_untrusted_closer(self) -> None:
+        import json
+
+        from src.core.json_truncation import truncate_json_text
+
+        # Long pagination cursor that fits within budget is preserved whole.
+        cursor = "c" * 550
+        raw_cursor = json.dumps({"items": ["x" * 2000], "nextCursor": cursor})
+        shrunk_cursor = truncate_json_text(raw_cursor, max_chars=700)
+        self.assertIsNotNone(shrunk_cursor)
+        self.assertLessEqual(len(shrunk_cursor), 700)
+        parsed_cursor = json.loads(shrunk_cursor)
+        self.assertEqual(parsed_cursor["nextCursor"], cursor)
+
+        # Deeply nested JSON that triggers RecursionError returns None cleanly.
+        deep = "[" * 5000 + "]" * 5000
+        with patch(
+            "src.core.json_truncation.json.loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            self.assertIsNone(truncate_json_text(deep, max_chars=100))
+
+        # Clipped framed string inside JSON retains its matching closing tag.
+        framed_desc = (
+            '<untrusted_data id="deadbeef" source="mcp_tool_description" label="srv/tool">\n'
+            + ("a" * 800)
+            + '\n</untrusted_data id="deadbeef">'
+        )
+        raw_framed = json.dumps({"matches": [{"description": framed_desc}]})
+        shrunk_framed = truncate_json_text(raw_framed, max_chars=260)
+        self.assertIsNotNone(shrunk_framed)
+        self.assertLessEqual(len(shrunk_framed), 260)
+        parsed_framed = json.loads(shrunk_framed)
+        clipped_desc = parsed_framed["matches"][0]["description"]
+        if '<untrusted_data id="deadbeef"' in clipped_desc:
+            self.assertIn('</untrusted_data id="deadbeef">', clipped_desc)
+
+
 if __name__ == "__main__":
     unittest.main()

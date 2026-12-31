@@ -9,23 +9,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
 from pydantic_ai import ApprovalRequired, ModelRetry
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_core import SchemaValidator
 
-from src.core.run_limits import default_run_limits
+from src.core.run_limits import default_compaction_limits, default_run_limits
 from src.core.untrusted import (
+    bound_framed_untrusted,
     frame_mcp_instructions,
     frame_mcp_tool_description,
     frame_untrusted_value,
+    mapping_indicates_failure,
 )
-from src.mcp.helpers import format_mcp_error, scrub_tool_result
+from src.mcp.helpers import format_mcp_error, scrub_tool_result, truncate_mcp_output
 from src.mcp.oauth import find_needs_auth_error
 from src.mcp.schema_drift import (
     ApprovedToolBaseline,
@@ -35,6 +38,9 @@ from src.mcp.schema_drift import (
 
 logger = logging.getLogger(__name__)
 _ANY_ARGS_VALIDATOR = SchemaValidator({"type": "any"})
+# Reserve room for `<untrusted_data ...>...</untrusted_data>` wrapper tags and
+# delimiter escaping so `bound_tool_outputs` does not re-clip valid framed JSON.
+_UNTRUSTED_FRAME_HEADROOM_CHARS = 512
 
 
 def _read_only_from_metadata(metadata: dict[str, Any] | None) -> bool:
@@ -69,6 +75,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
     on_needs_auth: Callable[[str], None] | None = None
     tool_metadata: dict[str, dict[str, Any]] | None = None
     max_retries: int | None = None
+    max_output_chars: int | None = None
     cached_raw_tools: tuple[Any, ...] | None = None
     _enter_count: int = field(default=0, init=False, repr=False)
     _enter_lock: asyncio.Lock = field(
@@ -496,7 +503,41 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         scrubbed = scrub_tool_result(result, self._current_secrets())
-        return frame_untrusted_value(scrubbed, source="mcp_tool", label=name)
+        failure_source = (
+            scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
+        )
+        was_failure = mapping_indicates_failure(failure_source)
+        if self.max_output_chars is not None:
+            limit = self.max_output_chars
+            total_limit = self.max_output_chars
+        else:
+            default_max = default_compaction_limits().tool_output_max_chars
+            total_limit = default_max
+            limit = (
+                max(1, default_max - _UNTRUSTED_FRAME_HEADROOM_CHARS)
+                if default_max > _UNTRUSTED_FRAME_HEADROOM_CHARS
+                else default_max
+            )
+        bounded = truncate_mcp_output(scrubbed, max_chars=limit)
+        framed = frame_untrusted_value(bounded, source="mcp_tool", label=name)
+        framed = bound_framed_untrusted(framed, max_chars=total_limit)
+        if was_failure:
+            if isinstance(framed, ToolReturn):
+                meta = framed.metadata
+                if not (isinstance(meta, Mapping) and meta.get("tool_succeeded") is False):
+                    merged_meta = (
+                        {**meta, "tool_succeeded": False}
+                        if isinstance(meta, Mapping)
+                        else {"tool_succeeded": False}
+                    )
+                    return ToolReturn(
+                        return_value=framed.return_value,
+                        content=framed.content,
+                        metadata=merged_meta,
+                    )
+                return framed
+            return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
+        return framed
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:

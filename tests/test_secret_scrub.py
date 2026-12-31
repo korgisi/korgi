@@ -217,11 +217,9 @@ class TestGenericHttpFetchErrorScrubbing(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 httpx.AsyncClient,
-                "request",
-                AsyncMock(
-                    side_effect=httpx.ConnectError(
-                        f"failed with header {secret_header} and sk-or-v1-runtime999888777666"
-                    )
+                "stream",
+                side_effect=httpx.ConnectError(
+                    f"failed with header {secret_header} and sk-or-v1-runtime999888777666"
                 ),
             ),
         ):

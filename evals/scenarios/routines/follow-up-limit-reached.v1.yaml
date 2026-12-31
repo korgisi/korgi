@@ -1,0 +1,37 @@
+id: routines.follow-up-limit-reached
+version: 1
+description: Scheduling a follow-up past the pending limit returns chat_schedule_follow_up_error_limit_reached cleanly so the assistant can inform the user.
+tags: [routines]
+follow_up_limit: 1
+prompt: Schedule two reminders for tomorrow.
+turns:
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          title: First check-in
+          instruction: Check status.
+          scheduled_for: "2099-01-15T09:00:00+00:00"
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          title: Second check-in
+          instruction: Check again.
+          scheduled_for: "2099-01-15T10:00:00+00:00"
+  - text: I scheduled the first reminder, but the second hit the pending follow-up limit.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [schedule_follow_up, schedule_follow_up]
+  tools_executed: [schedule_follow_up, schedule_follow_up]
+  retry_tools: []
+  tool_call_returns_contain:
+    - tool: schedule_follow_up
+      call: 1
+      contains:
+        - '"success":true'
+    - tool: schedule_follow_up
+      call: 2
+      contains:
+        - chat_schedule_follow_up_error_limit_reached
+  final_text_contains: follow-up limit

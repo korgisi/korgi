@@ -103,6 +103,10 @@ async def hide_incognito_tools(
         hidden.update(OPENUI_ONLY_TOOLS)
     if ctx.deps.mcp_registry is None:
         hidden.update(LAZY_MCP_ONLY_TOOLS)
+    from src.tools import http_allowlist  # deferred to avoid circular import
+
+    if not http_allowlist.ALLOWED_HOSTS:
+        hidden.add("generic_http_fetch")
     if hidden:
         return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
     return tool_defs

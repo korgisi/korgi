@@ -380,5 +380,102 @@ class TestErrorScrubbing(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[REDACTED]", result.error)
 
 
+class TestRetrieveAttachmentCountsTowardRunCostLimit(unittest.IsolatedAsyncioTestCase):
+    async def test_subagent_cost_triggers_max_cost_stop_in_step_loop(self) -> None:
+        import asyncio
+        from decimal import Decimal
+
+        from evals.harness.scripted import ScriptedModel, ScriptedTurn
+        from pydantic_ai import Agent
+        from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+        from pydantic_ai.usage import RunUsage
+
+        from src.core.run_limits import RunLimits
+        from src.domain.chat_run.models import STOP_BUDGET
+        from src.workflow.loop import run_step_loop
+        from src.workflow.state import WorkflowDeps
+
+        # Retrieval sub-agent reports an OpenRouter cost of $0.06, exceeding
+        # the parent run's $0.05 cap.
+        subagent_response = ModelResponse(
+            parts=[TextPart(content="Extracted summary.")],
+            provider_details={"cost": 0.06},
+            usage=RunUsage(input_tokens=100, output_tokens=20, requests=1),
+        )
+        fake_subagent_result = MagicMock()
+        fake_subagent_result.output = "Extracted summary."
+        fake_subagent_result.usage.return_value = RunUsage(
+            input_tokens=100, output_tokens=20, requests=1
+        )
+        fake_subagent_result.new_messages.return_value = [subagent_response]
+        fake_subagent = MagicMock()
+        fake_subagent.run = AsyncMock(return_value=fake_subagent_result)
+
+        model = ScriptedModel(
+            [
+                ScriptedTurn(
+                    tool_calls=[
+                        ToolCallPart(
+                            tool_name="retrieve_attachment",
+                            args={
+                                "s3_path": PDF_PATH,
+                                "instruction": "summarize",
+                            },
+                            tool_call_id="tc-att-1",
+                        )
+                    ]
+                ),
+                # Should never be reached once the sub-agent pushes cost >= $0.05.
+                ScriptedTurn(text="Should not run another step"),
+            ]
+        )
+        agent: Agent[RunDeps, str] = Agent(
+            model, deps_type=RunDeps, tools=[retrieve_attachment]
+        )
+        usage_collector: list[dict] = []
+        deps = WorkflowDeps(
+            event_queue=asyncio.Queue(),
+            abort_event=asyncio.Event(),
+            thread_id="t1",
+            resource_id="u1",
+            prompt="Read the file",
+            context_instructions="",
+            final_text_collector=[],
+            usage_collector=usage_collector,
+            limits=RunLimits(max_steps=10, max_cost_usd=Decimal("0.05")),
+        )
+
+        with (
+            patch(
+                "src.tools.retrieve_attachment.key_is_readable",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.tools.retrieve_attachment.get_storage",
+                return_value=_storage(
+                    sign=AsyncMock(return_value="https://s3.example/report.pdf?sig=abc")
+                ),
+            ),
+            patch(
+                "src.tools.retrieve_attachment._get_retrieval_agent",
+                return_value=fake_subagent,
+            ),
+        ):
+            loop_result = await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt="Read the file",
+                usage_agent_name="chat",
+                usage_model_name="openrouter:test/model",
+            )
+
+        self.assertEqual(loop_result.stop_reason, STOP_BUDGET)
+        retrieval_entries = [
+            entry for entry in usage_collector if entry.get("agent") == "retrieve_attachment"
+        ]
+        self.assertEqual(len(retrieval_entries), 1)
+        self.assertAlmostEqual(retrieval_entries[0]["costUsd"], 0.06)
+
+
 if __name__ == "__main__":
     unittest.main()

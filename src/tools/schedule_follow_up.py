@@ -10,6 +10,7 @@ from pydantic_ai import RunContext
 
 from src.background.queueing import defer_follow_up
 from src.deps import RunDeps
+from src.domain.scheduled_job.models import ScheduledJobLimitError
 from src.domain.scheduled_job.repository import ScheduledJobRepository
 from src.tools.idempotency import tool_idempotency_key
 from src.tools.schedule_follow_up_utils import parse_scheduled_for
@@ -149,6 +150,11 @@ async def schedule_follow_up(
             except Exception:
                 await ScheduledJobRepository.delete_by_job_id(job_id)
                 raise
+    except ScheduledJobLimitError as exc:
+        return ScheduledFollowUpError(
+            error="chat_schedule_follow_up_error_limit_reached",
+            message=str(exc),
+        )
     except Exception:
         logger.exception(
             "[schedule_follow_up] failed to store job thread_id=%s job_id=%s",
