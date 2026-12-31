@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Self
 
 from pydantic_ai import ApprovalRequired, ModelRetry
+from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
@@ -21,9 +22,11 @@ from pydantic_core import SchemaValidator
 
 from src.core.run_limits import default_compaction_limits, default_run_limits
 from src.core.untrusted import (
+    bound_framed_untrusted,
     frame_mcp_instructions,
     frame_mcp_tool_description,
     frame_untrusted_value,
+    mapping_indicates_failure,
 )
 from src.mcp.helpers import format_mcp_error, scrub_tool_result, truncate_mcp_output
 from src.mcp.oauth import find_needs_auth_error
@@ -497,13 +500,35 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         scrubbed = scrub_tool_result(result, self._current_secrets())
+        failure_source = (
+            scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
+        )
+        was_failure = mapping_indicates_failure(failure_source)
         limit = (
             self.max_output_chars
             if self.max_output_chars is not None
             else default_compaction_limits().tool_output_max_chars
         )
         bounded = truncate_mcp_output(scrubbed, max_chars=limit)
-        return frame_untrusted_value(bounded, source="mcp_tool", label=name)
+        framed = frame_untrusted_value(bounded, source="mcp_tool", label=name)
+        framed = bound_framed_untrusted(framed, max_chars=limit)
+        if was_failure:
+            if isinstance(framed, ToolReturn):
+                meta = framed.metadata
+                if not (isinstance(meta, Mapping) and meta.get("tool_succeeded") is False):
+                    merged_meta = (
+                        {**meta, "tool_succeeded": False}
+                        if isinstance(meta, Mapping)
+                        else {"tool_succeeded": False}
+                    )
+                    return ToolReturn(
+                        return_value=framed.return_value,
+                        content=framed.content,
+                        metadata=merged_meta,
+                    )
+                return framed
+            return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
+        return framed
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:
         if not self._entered:

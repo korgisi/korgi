@@ -365,10 +365,11 @@ def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
     if isinstance(result, BinaryContent):
         if len(result.data) <= max_chars:
             return result
-        return (
+        notice = (
             f"[truncated binary MCP output ({len(result.data)} bytes, "
             f"media_type={result.media_type}); narrow your query or fetch specific range]"
         )
+        return notice[:max_chars] if len(notice) > max_chars else notice
     if isinstance(result, ToolReturn):
         new_value = truncate_mcp_output(result.return_value, max_chars=max_chars)
         new_content = (
@@ -386,17 +387,29 @@ def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
     if isinstance(result, list) and any(
         isinstance(item, BinaryContent) for item in result
     ):
+        exhausted_notice = "[truncated remaining MCP output items; narrow your query or fetch specific range]"
         remaining = max_chars
         bounded_items: list[Any] = []
         changed = False
-        for item in result:
-            if remaining <= 0:
-                bounded_items.append(
-                    "[truncated remaining MCP output items; narrow your query or fetch specific range]"
+        for idx, item in enumerate(result):
+            has_more = idx < len(result) - 1
+            notice_reserve = (
+                min(len(exhausted_notice), max_chars) if has_more else 0
+            )
+            if remaining <= notice_reserve:
+                clipped = (
+                    exhausted_notice[:remaining]
+                    if remaining > 0
+                    else exhausted_notice[:max_chars]
                 )
+                if clipped and remaining > 0:
+                    bounded_items.append(clipped)
+                elif not bounded_items and clipped:
+                    bounded_items.append(clipped)
                 changed = True
                 break
-            bounded = truncate_mcp_output(item, max_chars=remaining)
+            item_budget = remaining - notice_reserve
+            bounded = truncate_mcp_output(item, max_chars=item_budget)
             if bounded is not item:
                 changed = True
             bounded_items.append(bounded)

@@ -63,7 +63,9 @@ def create_app(
 ) -> FastAPI:
     scheduler = scheduler or Scheduler()
     engine = engine or get_engine()
-    run_engine = run_engine or RunEngine()
+    run_engine = run_engine or RunEngine(
+        max_concurrent_runs=settings.max_concurrent_runs
+    )
     events = events or user_events
     openrouter = openrouter or OpenRouterClient(
         settings.openrouter_api_key.get_secret_value(),

@@ -130,6 +130,7 @@ from src.tools.memory import memory
 from src.tools.question import question
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.routines import routine
+from src.tools.schedule_follow_up import schedule_follow_up
 from src.tools.search_chats import search_chats
 from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
@@ -224,6 +225,8 @@ class Scenario:
     goal_verifier_results: list[dict[str, Any]] = field(default_factory=list)
     initial_routines: list[dict[str, Any]] = field(default_factory=list)
     routine_limit: int | None = None
+    follow_up_limit: int | None = None
+    http_max_response_bytes: int | None = None
     client_capabilities: list[str] = field(default_factory=list)
     scheduled_trigger: dict[str, Any] | None = None
     context_length: int | None = None
@@ -366,6 +369,16 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 routine_limit=(
                     int(raw["routine_limit"])
                     if raw.get("routine_limit") is not None
+                    else None
+                ),
+                follow_up_limit=(
+                    int(raw["follow_up_limit"])
+                    if raw.get("follow_up_limit") is not None
+                    else None
+                ),
+                http_max_response_bytes=(
+                    int(raw["http_max_response_bytes"])
+                    if raw.get("http_max_response_bytes") is not None
                     else None
                 ),
                 scheduled_trigger=(
@@ -1487,6 +1500,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
             _recording(goal_complete, executed, scenario.tool_faults, counts),
             _recording(routine, executed, scenario.tool_faults, counts),
+            _recording(schedule_follow_up, executed, scenario.tool_faults, counts),
             _recording(generic_http_fetch, executed, scenario.tool_faults, counts),
             _recording(retrieve_attachment, executed, scenario.tool_faults, counts),
             _recording(mcp_search_tools, executed, scenario.tool_faults, counts),
@@ -1625,8 +1639,52 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         stack.enter_context(
             patch("src.tools.routines.RoutineRepository", routine_store)
         )
+        if scenario.follow_up_limit is not None:
+            from src.domain.scheduled_job.models import ScheduledJobLimitError
+
+            _follow_up_ids: set[str] = set()
+            _follow_up_cap = scenario.follow_up_limit
+
+            class _ScenarioFollowUpRepo:
+                @staticmethod
+                async def create(**kwargs: Any) -> bool:
+                    jid = str(kwargs["job_id"])
+                    if jid in _follow_up_ids:
+                        return False
+                    if len(_follow_up_ids) >= _follow_up_cap:
+                        raise ScheduledJobLimitError(
+                            f"Maximum of {_follow_up_cap} pending follow-ups per chat reached."
+                        )
+                    _follow_up_ids.add(jid)
+                    return True
+
+                @staticmethod
+                async def delete_by_job_id(job_id: str) -> None:
+                    _follow_up_ids.discard(job_id)
+
+            async def _noop_defer_follow_up(*_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            stack.enter_context(
+                patch(
+                    "src.tools.schedule_follow_up.ScheduledJobRepository",
+                    _ScenarioFollowUpRepo,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "src.tools.schedule_follow_up.defer_follow_up",
+                    _noop_defer_follow_up,
+                )
+            )
         http_mod = importlib.import_module("src.tools.generic_http_fetch")
         http_allowlist_mod = importlib.import_module("src.tools.http_allowlist")
+        if scenario.http_max_response_bytes is not None:
+            stack.enter_context(
+                patch.object(
+                    http_mod, "MAX_RESPONSE_BYTES", scenario.http_max_response_bytes
+                )
+            )
         attachment_mod = importlib.import_module("src.tools.retrieve_attachment")
         scenario_http = dict(scenario.http_responses)
         if scenario_http:

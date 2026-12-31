@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import Annotated, Any, Literal
@@ -123,6 +124,7 @@ async def generic_http_fetch(
         chunks = bytearray()
         truncated = False
         async with (
+            asyncio.timeout(effective_timeout_ms / 1000.0),
             httpx.AsyncClient(
                 timeout=timeout,
                 follow_redirects=False,
@@ -150,14 +152,15 @@ async def generic_http_fetch(
             content_type_resp = response.headers.get("content-type", "")
             encoding = response.encoding or "utf-8"
 
-        decoded_text = bytes(chunks).decode(encoding, errors="replace")
+        raw_bytes = bytes(chunks)
+        decoded_text = raw_bytes.decode(encoding, errors="replace")
 
         # Parse body the same way the TS version does: JSON when advertised
-        # and complete, otherwise text (covers text/*, truncated JSON, and unknown types).
+        # and complete (from raw bytes so BOM / UTF-16 encodings work), otherwise text.
         if not truncated and "application/json" in content_type_resp:
             try:
-                response_body: Any = json.loads(decoded_text)
-            except json.JSONDecodeError:
+                response_body: Any = json.loads(raw_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 response_body = decoded_text
         else:
             response_body = decoded_text

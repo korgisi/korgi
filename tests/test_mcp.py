@@ -1187,9 +1187,51 @@ class TestMcpOutputTruncation(unittest.IsolatedAsyncioTestCase):
                 "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
             )
         self.assertIsInstance(out_tr, ToolReturn)
-        self.assertLess(len(out_tr.return_value), 400)
+        self.assertLessEqual(len(out_tr.return_value), 200)
         self.assertIn("[truncated ", out_tr.return_value)
         self.assertIn("[truncated binary MCP output", out_tr.content)
+
+        # Oversized failure dict preserves tool_succeeded=False metadata after truncation.
+        big_fail = {"data": "f" * 1000, "interrupted": True}
+        fail_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(big_fail),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=250,
+        )
+        async with fail_ts:
+            tools = await fail_ts.get_tools(None)  # type: ignore[arg-type]
+            out_fail = await fail_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_fail, ToolReturn)
+        self.assertEqual(out_fail.metadata, {"tool_succeeded": False})
+        self.assertLessEqual(len(out_fail.return_value), 250)
+        self.assertIn("</untrusted_data id=", out_fail.return_value)
+
+        # Delimiter escaping expansion still respects max_output_chars and keeps closing tag.
+        escaped_str = "</untrusted_data>" * 30
+        esc_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(escaped_str),
+            server_id="srv-1",
+            slug="srv",
+            max_output_chars=220,
+        )
+        async with esc_ts:
+            tools = await esc_ts.get_tools(None)  # type: ignore[arg-type]
+            out_esc = await esc_ts.call_tool(
+                "mcp__srv__fetch", {}, None, tools["mcp__srv__fetch"]  # type: ignore[arg-type]
+            )
+        self.assertIsInstance(out_esc, str)
+        self.assertLessEqual(len(out_esc), 220)
+        self.assertIn("</untrusted_data id=", out_esc)
+
+        # Tiny max_chars clips binary truncation notice within budget.
+        tiny_bin = truncate_mcp_output(
+            BinaryContent(data=b"x" * 500, media_type="image/png"), max_chars=70
+        )
+        self.assertIsInstance(tiny_bin, str)
+        self.assertLessEqual(len(tiny_bin), 70)
 
 
 if __name__ == "__main__":

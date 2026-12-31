@@ -280,7 +280,7 @@ class TestChatRunRepository(RunsTestCase):
                 chat_id="c1", job_id="cap-2", max_per_chat=2, max_total=3
             )
         )
-        # Idempotent retry of an existing job_id returns False even at the cap.
+        # Idempotent retry of an existing job_id returns False even at the per-chat cap.
         self.assertFalse(
             await ScheduledJobRepository.create(
                 chat_id="c1", job_id="cap-2", max_per_chat=2, max_total=3
@@ -289,6 +289,25 @@ class TestChatRunRepository(RunsTestCase):
         with self.assertRaises(ScheduledJobLimitError):
             await ScheduledJobRepository.create(
                 chat_id="c1", job_id="cap-3", max_per_chat=2, max_total=3
+            )
+
+        # Exercise the per-user cap independently using a second chat for the same user.
+        await ChatRepository.create_if_missing("c2", "u1", "Second chat")
+        self.assertTrue(
+            await ScheduledJobRepository.create(
+                chat_id="c2", job_id="cap-4", max_per_chat=2, max_total=3
+            )
+        )
+        # Retrying an existing job still returns False at the per-user cap.
+        self.assertFalse(
+            await ScheduledJobRepository.create(
+                chat_id="c2", job_id="cap-4", max_per_chat=2, max_total=3
+            )
+        )
+        # c2 is still below max_per_chat=2, so this rejection comes from max_total=3.
+        with self.assertRaises(ScheduledJobLimitError):
+            await ScheduledJobRepository.create(
+                chat_id="c2", job_id="cap-5", max_per_chat=2, max_total=3
             )
 
 

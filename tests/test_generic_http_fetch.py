@@ -133,3 +133,61 @@ class TestGenericHttpFetchCaps(unittest.IsolatedAsyncioTestCase):
                 agents.hide_incognito_tools(ctx, tool_defs)  # type: ignore[arg-type]
             )
         self.assertEqual([t.name for t in visible], ["calculate", "generic_http_fetch"])
+
+    async def test_json_with_utf8_bom_parses_from_raw_bytes(self) -> None:
+        bom_json = b'\xef\xbb\xbf{"status": "ok", "count": 3}'
+        transport = _ChunkedTransport(
+            [bom_json],
+            headers={"content-type": "application/json"},
+        )
+        with (
+            patch.object(http_allowlist, "ALLOWED_HOSTS", frozenset({"api.example.com"})),
+            patch.object(fetch_mod, "ALLOWED_HOSTS", frozenset({"api.example.com"})),
+            patch.object(
+                fetch_mod,
+                "AllowlistTransport",
+                side_effect=lambda: http_allowlist.AllowlistTransport(inner=transport),
+            ),
+        ):
+            result = await generic_http_fetch("https://api.example.com/bom")
+
+        self.assertTrue(result.ok)
+        self.assertFalse(result.truncated)
+        self.assertIn("status: ok", result.body)
+        self.assertIn("count: 3", result.body)
+
+    async def test_total_fetch_timeout_aborts_slow_drip_stream(self) -> None:
+        class _SlowStreamTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                class _SlowStream(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        for _ in range(10):
+                            await asyncio.sleep(0.05)
+                            yield b"x"
+
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/plain"},
+                    stream=_SlowStream(),
+                    request=request,
+                )
+
+        with (
+            patch.object(http_allowlist, "ALLOWED_HOSTS", frozenset({"api.example.com"})),
+            patch.object(fetch_mod, "ALLOWED_HOSTS", frozenset({"api.example.com"})),
+            patch.object(fetch_mod, "MIN_TIMEOUT_MS", 50),
+            patch.object(
+                fetch_mod,
+                "AllowlistTransport",
+                side_effect=lambda: http_allowlist.AllowlistTransport(
+                    inner=_SlowStreamTransport()
+                ),
+            ),
+        ):
+            result = await generic_http_fetch(
+                "https://api.example.com/slow", timeout_ms=80
+            )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, 0)
+        self.assertIn("TimeoutError", result.body)

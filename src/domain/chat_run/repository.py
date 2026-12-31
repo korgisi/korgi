@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
+from src.core.run_rate_limit import deleted_daily_spend
 from src.db.engine import session_scope
 from src.db.models import Bot, ChatRun, File, Message, RunRequest, ScheduledJob, Todo
 from src.domain.chat_run.models import (
@@ -1017,4 +1018,4 @@ class ChatRunRepository:
         )
         async with session_scope() as session:
             total = await session.scalar(stmt)
-        return Decimal(str(total or 0))
+        return Decimal(str(total or 0)) + deleted_daily_spend(user_id, target_day)

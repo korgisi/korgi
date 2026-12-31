@@ -22,6 +22,7 @@ from src.domain.chat.repository import ChatRepository
 from src.domain.chat_run.models import RUN_WAITING_INPUT
 from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.goal.repository import GoalRepository
+from src.domain.message.models import QUEUE_STATUS_QUEUED, QUEUE_STATUS_STARTING
 from src.domain.message.repository import MessageRepository
 from src.domain.run_request.repository import RunRequestRepository
 from src.runs.admission import (
@@ -89,6 +90,15 @@ class RunsService:
                 run_id=active_same.id,
                 goal_id=active_same.goal_id,
             )
+
+        # Idempotent retry of a completed message returns an empty stream
+        # without consuming rate-limit budget or tripping spend/concurrency caps.
+        existing_msg = await MessageRepository.get_by_id(message.id)
+        if existing_msg is not None and existing_msg.queue_status not in (
+            QUEUE_STATUS_QUEUED,
+            QUEUE_STATUS_STARTING,
+        ):
+            return RunStream(finished_frames())
 
         if self._rate_limiter is not None:
             retry_after = self._rate_limiter.check_and_record(user_id)
