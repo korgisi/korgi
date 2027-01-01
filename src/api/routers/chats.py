@@ -12,6 +12,7 @@ from src.api.schemas.chats import (
     ChatList,
     ChatMessagesPage,
     ChatSummary,
+    PendingFollowUp,
     PinChatResponse,
     RenameChatRequest,
     RenameChatResponse,
@@ -203,3 +204,30 @@ async def branch_chat(
     """Copies the chat up to and including the message's whole agent turn into
     a new chat. Incognito chats can't be branched."""
     return await service.branch(chat_id, user.id, body.message_id)
+
+
+@router.get(
+    "/chats/{chat_id}/follow-ups",
+    operation_id="listChatFollowUps",
+    summary="List pending one-shot follow-ups in a chat",
+    responses=NOT_FOUND,
+)
+async def list_chat_follow_ups(
+    chat_id: str, user: CurrentUserDep, service: ChatsServiceDep
+) -> list[PendingFollowUp]:
+    """Pending one-shot scheduled follow-ups in this chat, soonest first."""
+    return await service.list_follow_ups(chat_id, user.id)
+
+
+@router.delete(
+    "/chats/{chat_id}/follow-ups/{job_id}",
+    operation_id="cancelChatFollowUp",
+    summary="Cancel a pending one-shot follow-up in a chat",
+    responses=NOT_FOUND,
+)
+async def cancel_chat_follow_up(
+    chat_id: str, job_id: str, user: CurrentUserDep, service: ChatsServiceDep
+) -> OkResponse:
+    """Idempotently cancels a pending follow-up before it fires."""
+    await service.cancel_follow_up(chat_id, user.id, job_id)
+    return OkResponse()

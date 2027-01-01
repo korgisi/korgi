@@ -1,0 +1,28 @@
+id: follow_ups.cancel_missing
+version: 1
+description: Cancelling a missing or already-executed follow-up returns structured follow_up_not_found without emitting a data-follow-up event.
+tags: [follow_ups]
+prompt: Cancel reminder fu-gone.
+turns:
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          action: cancel
+          job_id: fu-gone
+  - text: There is no pending follow-up with id fu-gone in this chat.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [schedule_follow_up]
+  tools_executed: [schedule_follow_up]
+  retry_tools: []
+  tool_returns_contain:
+    - follow_up_not_found
+  stream_types:
+    - tool-input-available
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end
+  final_text_contains: fu-gone

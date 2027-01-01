@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7,8 +9,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pydantic_ai import RunContext
 
 from src.deps import RunDeps
-from src.domain.scheduled_job.models import ScheduledJobLimitError
+from src.domain.scheduled_job.models import (
+    PendingScheduledJob,
+    ScheduledJobLimitError,
+)
 from src.tools.schedule_follow_up import (
+    ScheduledFollowUpCancelSuccess,
+    ScheduledFollowUpError,
+    ScheduledFollowUpListSuccess,
     ScheduledFollowUpSuccess,
     schedule_follow_up,
 )
@@ -20,12 +28,16 @@ def _ctx(
     resource_id: str | None = "user-123",
     timezone: str | None = "Europe/Moscow",
     run_id: str | None = "run-1",
+    incognito: bool = False,
+    event_queue: asyncio.Queue[str | None] | None = None,
 ) -> RunContext[RunDeps]:
     deps = RunDeps(
         thread_id=thread_id,
         run_id=run_id,
         resource_id=resource_id,
         timezone=timezone,
+        incognito=incognito,
+        event_queue=event_queue,
     )
     return RunContext(deps=deps, model=MagicMock(), usage=MagicMock(), prompt="test")
 
@@ -165,6 +177,132 @@ class TestScheduleFollowUpQueueFailure(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.error, "chat_schedule_follow_up_error_enqueue_failed")
         delete.assert_awaited_once()
+
+
+class TestScheduleFollowUpListAndCancel(unittest.IsolatedAsyncioTestCase):
+    async def test_incognito_is_rejected(self) -> None:
+        result = await schedule_follow_up(_ctx(incognito=True), action="list")
+        self.assertIsInstance(result, ScheduledFollowUpError)
+        self.assertEqual(result.error, "schedule_follow_up_disabled_in_incognito")
+
+    async def test_list_returns_pending_follow_ups_for_chat(self) -> None:
+        due = datetime.now(UTC) + timedelta(hours=2)
+        pending = PendingScheduledJob(
+            job_id="fu-1",
+            chat_id="chat-42",
+            user_id="user-99",
+            title="Check PR",
+            instruction="Check whether CI passed.",
+            scheduled_for=due,
+            timezone="UTC",
+            created_at=datetime.now(UTC),
+        )
+        with patch(
+            "src.tools.schedule_follow_up.ScheduledJobRepository.list_pending_for_chat",
+            new=AsyncMock(return_value=[pending]),
+        ) as list_mock:
+            result = await schedule_follow_up(
+                _ctx(thread_id="chat-42", resource_id="user-99"),
+                action="list",
+            )
+
+        self.assertIsInstance(result, ScheduledFollowUpListSuccess)
+        assert isinstance(result, ScheduledFollowUpListSuccess)
+        self.assertEqual(result.chat_id, "chat-42")
+        self.assertEqual(len(result.follow_ups), 1)
+        self.assertEqual(result.follow_ups[0].job_id, "fu-1")
+        self.assertEqual(result.follow_ups[0].title, "Check PR")
+        list_mock.assert_awaited_once_with("chat-42", "user-99")
+
+    async def test_cancel_emits_sse_and_publishes_chat_updated(self) -> None:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        with (
+            patch(
+                "src.tools.schedule_follow_up.ScheduledJobRepository.delete_owned",
+                new=AsyncMock(return_value=True),
+            ) as delete_mock,
+            patch(
+                "src.tools.schedule_follow_up.publish_chat_updated"
+            ) as publish_mock,
+        ):
+            result = await schedule_follow_up(
+                _ctx(
+                    thread_id="chat-42",
+                    resource_id="user-99",
+                    run_id="run-7",
+                    event_queue=queue,
+                ),
+                action="cancel",
+                job_id="fu-1",
+            )
+
+        self.assertIsInstance(result, ScheduledFollowUpCancelSuccess)
+        assert isinstance(result, ScheduledFollowUpCancelSuccess)
+        self.assertEqual(result.cancelled_job_id, "fu-1")
+        delete_mock.assert_awaited_once_with("fu-1", "chat-42", "user-99")
+        publish_mock.assert_called_once_with("user-99", "chat-42")
+        event = json.loads(queue.get_nowait() or "")
+        self.assertEqual(event["type"], "data-follow-up")
+        self.assertEqual(event["data"]["action"], "cancelled")
+        self.assertEqual(event["data"]["followUp"]["jobId"], "fu-1")
+
+    async def test_cancel_missing_job_returns_follow_up_not_found(self) -> None:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        with patch(
+            "src.tools.schedule_follow_up.ScheduledJobRepository.delete_owned",
+            new=AsyncMock(return_value=False),
+        ):
+            result = await schedule_follow_up(
+                _ctx(event_queue=queue),
+                action="cancel",
+                job_id="fu-missing",
+            )
+
+        self.assertIsInstance(result, ScheduledFollowUpError)
+        assert isinstance(result, ScheduledFollowUpError)
+        self.assertEqual(result.error, "follow_up_not_found")
+        self.assertTrue(queue.empty())
+
+    async def test_cancel_without_job_id_returns_error(self) -> None:
+        result = await schedule_follow_up(_ctx(), action="cancel")
+        self.assertIsInstance(result, ScheduledFollowUpError)
+        assert isinstance(result, ScheduledFollowUpError)
+        self.assertEqual(result.error, "chat_schedule_follow_up_error_missing_job_id")
+
+    async def test_create_emits_data_follow_up_event(self) -> None:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        due = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        with (
+            patch(
+                "src.tools.schedule_follow_up.ScheduledJobRepository.create",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.tools.schedule_follow_up.defer_follow_up",
+                new=AsyncMock(),
+            ),
+            patch(
+                "src.tools.schedule_follow_up.publish_chat_updated"
+            ) as publish_mock,
+        ):
+            result = await schedule_follow_up(
+                _ctx(
+                    thread_id="chat-42",
+                    resource_id="user-99",
+                    run_id="run-7",
+                    event_queue=queue,
+                ),
+                title="Ping me",
+                instruction="Say hi",
+                scheduled_for=due,
+            )
+
+        self.assertIsInstance(result, ScheduledFollowUpSuccess)
+        publish_mock.assert_called_once_with("user-99", "chat-42")
+        event = json.loads(queue.get_nowait() or "")
+        self.assertEqual(event["type"], "data-follow-up")
+        self.assertEqual(event["data"]["action"], "created")
+        self.assertEqual(event["data"]["followUp"]["title"], "Ping me")
 
 
 class TestScheduleFollowUpLimit(unittest.IsolatedAsyncioTestCase):

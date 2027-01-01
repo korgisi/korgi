@@ -21,6 +21,7 @@ class PendingScheduledJob:
     instruction: str
     scheduled_for: datetime
     timezone: str | None
+    created_at: datetime | None = None
 
     @classmethod
     def from_row(cls, job, user_id: str) -> PendingScheduledJob:
@@ -32,4 +33,5 @@ class PendingScheduledJob:
             instruction=job.instruction or "",
             scheduled_for=job.scheduled_for,
             timezone=job.timezone,
+            created_at=getattr(job, "created_at", None),
         )
