@@ -1,0 +1,64 @@
+name: Resolve merge conflicts
+
+# Asks the Copilot coding agent to resolve conflicts on open PRs. The comment is
+# posted with a PAT because Copilot ignores comments made by GITHUB_TOKEN.
+# Required secret: COPILOT_DISPATCH_TOKEN (fine-grained PAT of a user with write
+# access; permissions: Pull requests + Issues read/write, Contents read).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: resolve-conflicts
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ask Copilot to resolve conflicting PRs
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_DISPATCH_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::COPILOT_DISPATCH_TOKEN secret is not set"
+            exit 1
+          fi
+
+          for pr in $(gh pr list --state open --base main --json number,isDraft --jq '.[] | select(.isDraft | not) | .number'); do
+            state=UNKNOWN
+            for _ in 1 2 3 4 5 6; do
+              state=$(gh pr view "$pr" --json mergeable --jq .mergeable)
+              [ "$state" != "UNKNOWN" ] && break
+              sleep 10
+            done
+            [ "$state" = "CONFLICTING" ] || continue
+
+            head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
+            marker="<!-- copilot-conflict-resolution head=${head_sha} base=${BASE_SHA} -->"
+            if gh pr view "$pr" --json comments --jq '.comments[].body' | grep -qF "$marker"; then
+              echo "PR #$pr already requested for this head/base"
+              continue
+            fi
+
+            body="@copilot resolve the merge conflicts in this pull request.
+
+          Follow AGENTS.md and ARCHITECTURE.md. Keep the intent of both sides.
+          - Never edit or squash an Alembic migration that already exists on main. If two migrations share a parent, add a new merge revision, then run \`uv run alembic upgrade head && uv run alembic check\`.
+          - Do not reference ticket keys in code or comments.
+          - Run the test suite (\`PYTHONPATH=. uv run python -m unittest discover -s tests -p \"test_*.py\" -v\`) and the Semgrep rules before finishing.
+
+          ${marker}"
+            gh pr comment "$pr" --body "$body"
+            echo "Requested Copilot on PR #$pr"
+          done
