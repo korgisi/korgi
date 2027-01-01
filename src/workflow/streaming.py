@@ -29,6 +29,8 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
 )
 
+from src.workflow.history import ATTACHMENT_MARKER
+
 DEFAULT_STREAM_DEBOUNCE_SECONDS = 0.012
 
 
@@ -81,9 +83,17 @@ def collect_response_text(messages: Sequence[ModelMessage]) -> str:
         if not isinstance(msg, ModelResponse):
             continue
         chunk = "".join(
-            part.content
+            cleaned
             for part in msg.parts
-            if isinstance(part, TextPart) and part.content
+            if isinstance(part, TextPart)
+            and part.content
+            and (
+                cleaned := (
+                    ATTACHMENT_MARKER.sub("", part.content).strip()
+                    if ATTACHMENT_MARKER.search(part.content)
+                    else part.content
+                )
+            )
         )
         if not chunk:
             continue

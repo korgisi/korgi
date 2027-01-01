@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from pydantic_ai import DeferredToolRequests
+from pydantic_ai.messages import BinaryImage
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_skills import SkillsCapability
 
@@ -91,7 +92,9 @@ class TestWorkflowAgents(unittest.TestCase):
                 "mcp_call_tool",
             },
         )
-        self.assertEqual(chat_kwargs["output_type"], [str, DeferredToolRequests])
+        self.assertEqual(
+            chat_kwargs["output_type"], [str, BinaryImage, DeferredToolRequests]
+        )
         self.assertIs(chat_kwargs["prepare_tools"], agents.hide_incognito_tools)
         self.assertNotIn("history_processors", chat_kwargs)
         self.assertIn("instructions", chat_kwargs)

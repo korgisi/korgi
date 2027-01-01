@@ -40,4 +40,5 @@ class ModelsService:
             capabilities=ModelCapabilities(
                 tools=model.tools, images=model.images, reasoning=model.reasoning
             ),
+            output_modalities=list(model.output_modalities),
         )

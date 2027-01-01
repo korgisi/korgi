@@ -53,6 +53,7 @@ that tool), `pending_request_kinds`, `pending_request_tools`, `resumed`,
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -74,6 +75,8 @@ import httpx
 import yaml
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.messages import (
+    BinaryContent,
+    BinaryImage,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -148,7 +151,7 @@ from src.workflow.events import emit_artifact, record_data_part
 from src.workflow.faults import NO_FAULTS
 from src.workflow.goal_progress import segment_made_progress
 from src.workflow.goal_verifier import GoalVerification
-from src.workflow.history import prepare_chat_history
+from src.workflow.history import dump_model_message, prepare_chat_history
 from src.workflow.loop import run_step_loop
 from src.workflow.resume import (
     cutoff_artifact_idempotency_keys,
@@ -242,6 +245,7 @@ class Scenario:
     attachment_extraction_output: str | None = None
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
+    generated_file_faults: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -305,6 +309,9 @@ class ScenarioRun:
     segment_made_progress: bool = False
     compaction_events: list[dict[str, Any]] = field(default_factory=list)
     retrieval_models_used: list[str] = field(default_factory=list)
+    generated_files: list[dict[str, Any]] = field(default_factory=list)
+    file_events: list[dict[str, Any]] = field(default_factory=list)
+    persisted_has_binary: bool = False
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -474,6 +481,9 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 retrieval_outputs=[
                     str(item) for item in raw.get("retrieval_outputs", [])
                 ],
+                generated_file_faults=[
+                    dict(item) for item in raw.get("generated_file_faults", [])
+                ],
             )
         )
     ids = [scenario.id for scenario in scenarios]
@@ -494,10 +504,24 @@ def _build_turns(raw_turns: list[dict[str, Any]]) -> list[ScriptedTurn]:
             )
             for index, call in enumerate(raw.get("tool_calls", []), start=1)
         ]
+        files: list[BinaryContent] = []
+        for raw_file in raw.get("files", []):
+            media_type = str(raw_file.get("media_type", "application/octet-stream"))
+            if "data_base64" in raw_file:
+                data = base64.b64decode(str(raw_file["data_base64"]))
+            elif "data_text" in raw_file:
+                data = str(raw_file["data_text"]).encode("utf-8")
+            else:
+                data = b"generated-bytes"
+            if media_type.startswith("image/"):
+                files.append(BinaryImage(data=data, media_type=media_type))
+            else:
+                files.append(BinaryContent(data=data, media_type=media_type))
         turns.append(
             ScriptedTurn(
                 text=str(raw.get("text", "")),
                 thinking=str(raw.get("thinking", "")),
+                files=files,
                 tool_calls=calls,
                 input_tokens=int(raw.get("input_tokens", 10)),
                 output_tokens=int(raw.get("output_tokens", 5)),
@@ -1581,10 +1605,10 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     todo_store = _ScenarioTodoStore(
         "scenario-thread", scenario.initial_todos, scenario.todo_store_faults
     )
-    agent: Agent[Any, str | DeferredToolRequests] = Agent(
+    agent: Agent[Any, str | BinaryImage | DeferredToolRequests] = Agent(
         ScriptedModel([]),
         deps_type=RunDeps,
-        output_type=[str, DeferredToolRequests],
+        output_type=[str, BinaryImage, DeferredToolRequests],
         retries=3,
         tools=[
             _recording(calculate, executed, scenario.tool_faults, counts),
@@ -1989,6 +2013,59 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             patch(
                 "src.tools.retrieve_attachment.get_storage",
                 return_value=_ScenarioAttachmentStorage(),
+            )
+        )
+        generated_file_put_calls = {"count": 0}
+        generated_file_rows: dict[str, dict[str, Any]] = {}
+
+        class _ScenarioGeneratedStorage:
+            async def put(
+                self,
+                key: str,
+                data: bytes,
+                *,
+                content_type: str,
+                content_disposition: str | None = None,
+            ) -> None:
+                generated_file_put_calls["count"] += 1
+                for fault in scenario.generated_file_faults:
+                    if int(fault.get("call", 1)) == generated_file_put_calls["count"]:
+                        raise RuntimeError(
+                            str(fault.get("error", "storage upload failed"))
+                        )
+                generated_file_rows.setdefault(key, {})["size"] = len(data)
+                generated_file_rows[key]["content_type"] = content_type
+                generated_file_rows[key]["content_disposition"] = content_disposition
+
+        async def _scenario_create_file(**kwargs: Any) -> str:
+            row_id = f"file-row-{len(generated_file_rows) + 1}"
+            generated_file_rows[kwargs["s3_key"]] = {"id": row_id, **kwargs}
+            return row_id
+
+        async def _scenario_attach_file(
+            row_id: str, *, chat_id: str | None = None, message_id: str | None = None
+        ) -> None:
+            for meta in generated_file_rows.values():
+                if meta.get("id") == row_id:
+                    meta["chat_id"] = chat_id
+                    meta["message_id"] = message_id
+
+        stack.enter_context(
+            patch(
+                "src.core.generated_files.get_storage",
+                return_value=_ScenarioGeneratedStorage(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.generated_files.FileRepository.create",
+                side_effect=_scenario_create_file,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.generated_files.FileRepository.attach",
+                side_effect=_scenario_attach_file,
             )
         )
         stack.enter_context(
@@ -2582,6 +2659,10 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.goal_verified = bool(current["deps"].goal_verified)
         run.goal_completion_summary = current["deps"].goal_completion_summary
         run.data_parts = list(current["deps"].data_parts_collector)
+        run.generated_files = [
+            ref.to_ui_file_part()
+            for ref in current["deps"].generated_files_collector
+        ]
     if result is not None:
         run.segment_made_progress = segment_made_progress(result.messages)
     run.child_tools_executed = child_executed
@@ -2597,6 +2678,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     artifact_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
     compaction_events: list[dict[str, Any]] = []
+    file_events: list[dict[str, Any]] = []
     while not queue.empty():
         item = queue.get_nowait()
         if item is not None:
@@ -2610,11 +2692,14 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 bot_call_events.append(parsed["data"])
             elif parsed.get("type") == "data-compaction":
                 compaction_events.append(parsed["data"])
+            elif parsed.get("type") == "data-file":
+                file_events.append(parsed["data"])
     run.stream_types = stream
     run.todo_events = todo_events
     run.artifact_events = artifact_events
     run.bot_call_events = bot_call_events
     run.compaction_events = compaction_events
+    run.file_events = file_events
     run.retrieval_models_used = list(retrieval_models_used)
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
@@ -2632,6 +2717,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.stop_reason = result.stop_reason
         run.message_kinds = [message.kind for message in result.messages]
         run.tool_calls, run.retry_tools = _tool_names(result.messages)
+        run.persisted_has_binary = any(
+            part.get("part_kind") == "file"
+            for msg in result.messages
+            for part in dump_model_message(msg).get("parts", [])
+        )
         if result.pending_requests:
             run.pending_request_kinds = [req.kind for req in result.pending_requests]
             run.pending_request_tools = [
@@ -2887,6 +2977,29 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         )
     compare("bot_consult_models", run.bot_consult_models)
     compare("retrieval_models_used", run.retrieval_models_used)
+    compare("persisted_has_binary", run.persisted_has_binary)
+    if "generated_files_count" in expect:
+        compare("generated_files_count", len(run.generated_files))
+    if "generated_file_media_types" in expect:
+        compare(
+            "generated_file_media_types",
+            [item.get("mediaType") for item in run.generated_files],
+        )
+    if "generated_file_keys_prefix" in expect:
+        prefix = str(expect["generated_file_keys_prefix"])
+        if not all(
+            str(item.get("url") or "").startswith(prefix)
+            for item in run.generated_files
+        ):
+            failures.append(
+                f"generated_file_keys_prefix: expected all keys to start with {prefix!r}, "
+                f"got {[item.get('url') for item in run.generated_files]!r}"
+            )
+    if "file_event_statuses" in expect:
+        compare(
+            "file_event_statuses",
+            [ev.get("status") for ev in run.file_events],
+        )
     if "bot_consult_instructions_contain" in expect:
         combined_bot_instr = "\n".join(run.bot_consult_instructions)
         for needle in expect["bot_consult_instructions_contain"]:

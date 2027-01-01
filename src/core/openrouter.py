@@ -54,6 +54,20 @@ class ModelInfo:
     tools: bool
     images: bool
     reasoning: bool
+    output_modalities: tuple[str, ...] = ("text",)
+
+
+def _normalize_modalities(raw_modalities: Any) -> tuple[str, ...]:
+    if not isinstance(raw_modalities, list):
+        return ("text",)
+    normalized = tuple(
+        dict.fromkeys(
+            item.strip().lower()
+            for item in raw_modalities
+            if isinstance(item, str) and item.strip()
+        )
+    )
+    return normalized or ("text",)
 
 
 def price_per_million(value: Any) -> float | None:
@@ -74,7 +88,9 @@ def parse_model(raw: dict[str, Any]) -> ModelInfo | None:
         return None
     pricing = raw.get("pricing") or {}
     supported = raw.get("supported_parameters") or []
-    modalities = (raw.get("architecture") or {}).get("input_modalities") or []
+    architecture = raw.get("architecture") or {}
+    modalities = architecture.get("input_modalities") or []
+    output_modalities = _normalize_modalities(architecture.get("output_modalities"))
     context_length = raw.get("context_length")
     return ModelInfo(
         id=model_id,
@@ -85,6 +101,7 @@ def parse_model(raw: dict[str, Any]) -> ModelInfo | None:
         tools="tools" in supported,
         images="image" in modalities,
         reasoning="reasoning" in supported,
+        output_modalities=output_modalities,
     )
 
 
@@ -155,6 +172,7 @@ class OpenRouterClient:
         self._models: list[ModelInfo] | None = None
         self._context_lengths: dict[str, int] = {}
         self._reasoning_models: dict[str, bool] = {}
+        self._output_modalities: dict[str, tuple[str, ...]] = {}
         self._models_fetched_at = 0.0
         self._fetch_task: asyncio.Task[list[ModelInfo]] | None = None
         self._prewarm_task: asyncio.Task[None] | None = None
@@ -274,6 +292,9 @@ class OpenRouterClient:
             if isinstance(model.context_length, int) and model.context_length > 0
         }
         self._reasoning_models = {model.id: model.reasoning for model in models}
+        self._output_modalities = {
+            model.id: model.output_modalities for model in models
+        }
         self._models_fetched_at = self._clock()
         return models
 
@@ -326,6 +347,17 @@ class OpenRouterClient:
         if supported is None and ":" in bare:
             supported = self._reasoning_models.get(bare.split(":", 1)[0])
         return bool(supported)
+
+    async def output_modalities_for(self, model_id: str) -> tuple[str, ...]:
+        """Normalized output modalities advertised by `model_id`, or `()` if unknown."""
+        bare = bare_openrouter_model_id(model_id)
+        if not bare:
+            return ()
+        await self.list_models()
+        modalities = self._output_modalities.get(bare)
+        if modalities is None and ":" in bare:
+            modalities = self._output_modalities.get(bare.split(":", 1)[0])
+        return modalities or ()
 
 
 _openrouter: OpenRouterClient | None = None

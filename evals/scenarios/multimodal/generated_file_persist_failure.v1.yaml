@@ -1,0 +1,26 @@
+id: multimodal_generated_file_persist_failure
+version: 1
+description: Storage upload failure while persisting a generated image emits data-file error without losing text or crashing the turn, and never persists raw binary bytes.
+tags:
+  - critical
+  - multimodal
+prompt: Generate a poster and summarize its layout.
+turns:
+  - text: The poster uses bold typography and warm colors.
+    files:
+      - media_type: image/png
+        data_base64: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=
+generated_file_faults:
+  - call: 1
+    error: S3 upload unavailable
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  retry_tools: []
+  final_text_contains: bold typography
+  generated_files_count: 0
+  file_event_statuses:
+    - transferring
+    - error
+  persisted_has_binary: false

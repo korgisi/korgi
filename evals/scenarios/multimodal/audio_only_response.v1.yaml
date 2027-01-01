@@ -1,0 +1,23 @@
+id: multimodal_audio_only_response
+version: 1
+description: Model returns an audio-only response; completes cleanly in one call with zero retries, persists to generated/*, and emits data-file transferring -> done.
+tags:
+  - multimodal
+prompt: Speak a short greeting.
+turns:
+  - files:
+      - media_type: audio/mpeg
+        data_text: fake-mp3-bytes
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  retry_tools: []
+  generated_files_count: 1
+  generated_file_media_types:
+    - audio/mpeg
+  generated_file_keys_prefix: generated/
+  file_event_statuses:
+    - transferring
+    - done
+  persisted_has_binary: false

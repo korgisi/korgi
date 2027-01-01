@@ -1,0 +1,31 @@
+id: multimodal_text_and_images_response
+version: 1
+description: Model returns explanatory text alongside two generated images; text is preserved, both images are persisted to generated/*, and no raw binary bytes land in message content.
+tags:
+  - critical
+  - multimodal
+prompt: Generate two icon variations and briefly describe them.
+turns:
+  - text: Here are two icon variations for your app.
+    files:
+      - media_type: image/png
+        data_base64: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=
+      - media_type: image/jpeg
+        data_text: fake-jpeg-bytes
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  retry_tools: []
+  final_text_contains: Here are two icon variations
+  generated_files_count: 2
+  generated_file_media_types:
+    - image/png
+    - image/jpeg
+  generated_file_keys_prefix: generated/
+  file_event_statuses:
+    - transferring
+    - done
+    - transferring
+    - done
+  persisted_has_binary: false

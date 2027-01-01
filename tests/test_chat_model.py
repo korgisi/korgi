@@ -23,14 +23,17 @@ from src.core.chat_model import (
     configure_reasoning_effort,
     default_chat_model,
     default_reasoning_effort,
+    merge_openrouter_model_settings,
     openrouter_model,
     openrouter_model_settings,
     openrouter_provider_sort,
     openrouter_reasoning_config,
+    resolve_multimodal_model_settings,
     resolve_reasoning_model_settings,
     small_model,
     to_openrouter_model,
 )
+from src.core.openrouter_multimodal import KorgiOpenRouterModel
 from src.core.openrouter import (
     OPENROUTER_APP_CATEGORIES,
     OPENROUTER_APP_TITLE,
@@ -84,7 +87,9 @@ class TestSharedOpenrouterModel(unittest.IsolatedAsyncioTestCase):
         m1 = openrouter_model("openrouter:anthropic/claude-sonnet-4.5")
         m2 = openrouter_model("moonshotai/kimi-k3.2-flash")
         self.assertIsInstance(m1, OpenRouterModel)
+        self.assertIsInstance(m1, KorgiOpenRouterModel)
         self.assertIsInstance(m2, OpenRouterModel)
+        self.assertIsInstance(m2, KorgiOpenRouterModel)
         assert isinstance(m1, OpenRouterModel) and isinstance(m2, OpenRouterModel)
         self.assertEqual(m1.model_name, "anthropic/claude-sonnet-4.5")
         self.assertEqual(m2.model_name, "moonshotai/kimi-k3.2-flash")
@@ -308,6 +313,64 @@ class TestResolveReasoningModelSettings(unittest.IsolatedAsyncioTestCase):
             "openrouter:openai/gpt-4o-mini"
         )
         self.assertIsNone(non_reasoning_settings)
+        await client.aclose()
+
+
+class TestResolveMultimodalModelSettings(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        configure_openrouter(None)
+
+    async def test_sets_modalities_for_image_output_models_only(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "google/gemini-image-text",
+                            "name": "Gemini Image Text",
+                            "architecture": {"output_modalities": ["image", "text"]},
+                        },
+                        {
+                            "id": "google/gemini-image-only",
+                            "name": "Gemini Image Only",
+                            "architecture": {"output_modalities": ["image"]},
+                        },
+                        {
+                            "id": "openai/gpt-audio",
+                            "name": "GPT Audio",
+                            "architecture": {"output_modalities": ["text", "audio"]},
+                        },
+                    ]
+                },
+            )
+
+        client = OpenRouterClient("test-key", transport=httpx.MockTransport(handler))
+        configure_openrouter(client)
+
+        self.assertEqual(
+            await resolve_multimodal_model_settings(
+                "openrouter:google/gemini-image-text"
+            ),
+            {"extra_body": {"modalities": ["image", "text"]}},
+        )
+        self.assertEqual(
+            await resolve_multimodal_model_settings("google/gemini-image-only"),
+            {"extra_body": {"modalities": ["image"]}},
+        )
+        self.assertIsNone(await resolve_multimodal_model_settings("openai/gpt-audio"))
+        self.assertIsNone(await resolve_multimodal_model_settings("unknown/model"))
+
+        base = openrouter_model_settings(session_id="chat-123")
+        merged = merge_openrouter_model_settings(
+            base,
+            {"extra_body": {"modalities": ["image", "text"]}},
+        )
+        self.assertEqual(
+            merged["extra_body"],
+            {"session_id": "chat-123", "modalities": ["image", "text"]},
+        )
+        self.assertEqual(merged["extra_headers"]["x-session-id"], "chat-123")
         await client.aclose()
 
 
