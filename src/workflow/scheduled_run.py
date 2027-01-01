@@ -210,9 +210,9 @@ async def settle_scheduled_run(run_id: str, *, incognito: bool) -> bool:
 
 
 _SETTLE_RETRY_DELAY_SECONDS = 30
-_SETTLE_BG_ATTEMPTS = 4
 _SETTLE_BG_BACKOFF_SECONDS = 1.0
-_pending_settle_retries: set[asyncio.Task[None]] = set()
+_SETTLE_BG_MAX_BACKOFF_SECONDS = 60.0
+_pending_settle_retries: dict[str, asyncio.Task[None]] = {}
 
 
 async def settle_scheduled_run_with_retry(
@@ -221,8 +221,9 @@ async def settle_scheduled_run_with_retry(
     incognito: bool = False,
 ) -> bool:
     """Settle a resumed scheduled follow-up run, falling back to durable
-    `follow_up.run` queue re-deferral (plus bounded background retry if the DB
-    queue itself is momentarily unreachable) on transient DB errors."""
+    `follow_up.run` queue re-deferral (plus capped-backoff background retry if
+    the DB queue itself is momentarily unreachable) until settlement or durable
+    enqueue succeeds."""
     try:
         return await settle_scheduled_run(run_id, incognito=incognito)
     except Exception:
@@ -245,37 +246,57 @@ async def settle_scheduled_run_with_retry(
         return False
     except Exception:
         logger.warning(
-            "Failed to enqueue follow_up retry for job_id=%s; scheduling in-process backoff",
+            "Failed to enqueue follow_up retry for job_id=%s; scheduling capped-backoff recovery",
             job_id,
             exc_info=True,
         )
 
+    existing = _pending_settle_retries.get(job_id)
+    if existing is not None and not existing.done():
+        return False
+
     async def _recover() -> None:
-        for attempt in range(1, _SETTLE_BG_ATTEMPTS + 1):
-            await asyncio.sleep(_SETTLE_BG_BACKOFF_SECONDS * attempt)
-            try:
-                if await settle_scheduled_run(run_id, incognito=incognito):
-                    return
-                with contextlib.suppress(AlreadyEnqueued):
-                    await defer_follow_up(
-                        job_id,
-                        schedule_in={"seconds": _SETTLE_RETRY_DELAY_SECONDS},
-                    )
-                return
-            except Exception:
-                logger.warning(
-                    "Scheduled settlement recovery attempt %d/%d failed for run_id=%s",
-                    attempt,
-                    _SETTLE_BG_ATTEMPTS,
-                    run_id,
-                    exc_info=True,
+        attempt = 0
+        try:
+            while True:
+                attempt += 1
+                delay = min(
+                    _SETTLE_BG_MAX_BACKOFF_SECONDS,
+                    _SETTLE_BG_BACKOFF_SECONDS * (2 ** min(attempt - 1, 6)),
                 )
+                await asyncio.sleep(delay)
+                try:
+                    await settle_scheduled_run(run_id, incognito=incognito)
+                    return
+                except Exception:
+                    logger.warning(
+                        "Scheduled settlement recovery attempt %d failed for run_id=%s",
+                        attempt,
+                        run_id,
+                        exc_info=True,
+                    )
+                try:
+                    with contextlib.suppress(AlreadyEnqueued):
+                        await defer_follow_up(
+                            job_id,
+                            schedule_in={"seconds": _SETTLE_RETRY_DELAY_SECONDS},
+                        )
+                    return
+                except Exception:
+                    logger.warning(
+                        "Scheduled durable enqueue attempt %d failed for job_id=%s",
+                        attempt,
+                        job_id,
+                        exc_info=True,
+                    )
+        finally:
+            if _pending_settle_retries.get(job_id) is asyncio.current_task():
+                _pending_settle_retries.pop(job_id, None)
 
     task = asyncio.create_task(
         _recover(), name=f"scheduled-settle-retry:{job_id}"
     )
-    _pending_settle_retries.add(task)
-    task.add_done_callback(_pending_settle_retries.discard)
+    _pending_settle_retries[job_id] = task
     return False
 
 

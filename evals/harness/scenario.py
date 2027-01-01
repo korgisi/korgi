@@ -1476,7 +1476,18 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             )
 
         # Peek whether target bot exists and guards pass before popping bot_turns.
-        target = await bot_store.get_by_name(ctx.deps.resource_id or "", bot_name)
+        from src.workflow.child_approvals import resumed_checkpoint_bot_id
+
+        resumed_bot_id = (
+            resumed_checkpoint_bot_id(getattr(ctx, "tool_call_metadata", None))
+            if getattr(ctx, "tool_call_approved", False)
+            else None
+        )
+        target = (
+            await bot_store.get_owned(resumed_bot_id, ctx.deps.resource_id or "")
+            if resumed_bot_id
+            else await bot_store.get_by_name(ctx.deps.resource_id or "", bot_name)
+        )
         from src.tools.bots import next_bot_call_chain
 
         will_run = False

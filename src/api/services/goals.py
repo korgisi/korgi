@@ -112,12 +112,16 @@ class GoalsService:
                     "Too many concurrent runs in progress; wait for an active run to finish",
                     details={"reason": "concurrency_limit"},
                 )
-            chat = existing_chat or await self._create_missing_chat(
-                chat_id=chat_id,
-                user_id=user_id,
-                model_id=body.model_id,
-                is_incognito=False,
-            )
+            if existing_chat is not None:
+                chat = existing_chat
+                chat_created = False
+            else:
+                chat, chat_created = await self._create_missing_chat(
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    model_id=body.model_id,
+                    is_incognito=False,
+                )
             caps = await self._settings_service.resolve_goal_caps(user_id)
             goal_id = str(uuid4())
             try:
@@ -156,6 +160,8 @@ class GoalsService:
             )
             if started.kind == "concurrency_limit":
                 await GoalRepository.delete_unstarted(goal.id, user_id)
+                if chat_created:
+                    await ChatRepository.delete_if_empty(chat.id, user_id)
                 raise ApiError(
                     ApiErrorCode.RATE_LIMITED,
                     "Too many concurrent runs in progress; wait for an active run to finish",
@@ -410,7 +416,7 @@ class GoalsService:
         model_id: str | None,
         is_incognito: bool,
     ):
-        chat, _ = await ChatRepository.create_if_missing(
+        chat, created = await ChatRepository.create_if_missing(
             chat_id=chat_id,
             user_id=user_id,
             title=NEW_CHAT_TITLE,
@@ -422,7 +428,7 @@ class GoalsService:
             raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
         if chat.is_incognito:
             raise ApiError(ApiErrorCode.BAD_REQUEST, INCOGNITO_NOT_SUPPORTED)
-        return chat
+        return chat, created
 
     async def _ensure_chat(
         self,
@@ -440,9 +446,10 @@ class GoalsService:
         )
         if existing is not None:
             return existing
-        return await self._create_missing_chat(
+        chat, _ = await self._create_missing_chat(
             chat_id=chat_id,
             user_id=user_id,
             model_id=model_id,
             is_incognito=is_incognito,
         )
+        return chat

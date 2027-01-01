@@ -29,6 +29,7 @@ Contract:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
 import logging
@@ -703,6 +704,15 @@ async def workflow_sse_source(
                     f"persist failed: {type(e).__name__}: {e}",
                     user_message,
                 )
+                paused_child_ids = ChatRunRepository.checkpoint_child_run_ids(
+                    [req.checkpoint for req in record.pending_requests]
+                )
+                if paused_child_ids:
+                    with contextlib.suppress(Exception):
+                        await ChatRunRepository.fail_paused_children(
+                            paused_child_ids,
+                            error=f"parent persist failed: {type(e).__name__}: {e}",
+                        )
                 raise RunPersistError(run_id) from e
             persisted_status = record.status
             logger.info(

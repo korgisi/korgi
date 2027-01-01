@@ -1,6 +1,7 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -340,6 +341,64 @@ class ChatRunRepository:
                 .returning(ChatRun.id)
             )
             return updated is not None
+
+    @staticmethod
+    def checkpoint_child_run_ids(
+        checkpoints: Sequence[Mapping[str, Any] | None],
+    ) -> list[str]:
+        """Collect every `childRunId` (including nested checkpoints) referenced by
+        a sequence of `run_request.checkpoint` mappings, deduplicated in order."""
+        seen: set[str] = set()
+        result: list[str] = []
+        stack: list[Mapping[str, Any]] = [
+            cp for cp in checkpoints if isinstance(cp, Mapping)
+        ]
+        while stack:
+            cp = stack.pop()
+            raw_id = cp.get("childRunId")
+            if isinstance(raw_id, str) and raw_id.strip():
+                cid = raw_id.strip()
+                if cid not in seen:
+                    seen.add(cid)
+                    result.append(cid)
+            nested = cp.get("nestedCheckpoints")
+            if isinstance(nested, Mapping):
+                for child_cp in nested.values():
+                    if isinstance(child_cp, Mapping):
+                        stack.append(child_cp)
+        return result
+
+    @staticmethod
+    async def fail_paused_children(
+        child_run_ids: Sequence[str],
+        *,
+        error: str,
+    ) -> int:
+        """Mark paused child `chat_run` rows `failed` when their parent run could
+        not persist its approval requests, preserving recorded usage/cost."""
+        ids = [cid for cid in child_run_ids if isinstance(cid, str) and cid]
+        if not ids:
+            return 0
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            updated = list(
+                await session.scalars(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.id.in_(ids),
+                        ChatRun.parent_run_id.is_not(None),
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_FAILED,
+                        stop_reason=STOP_ERROR,
+                        error=error[:1000],
+                        completed_at=now,
+                    )
+                    .returning(ChatRun.id)
+                )
+            )
+            return len(updated)
 
     @staticmethod
     async def finish_child(
@@ -686,19 +745,24 @@ class ChatRunRepository:
                 req.status = REQUEST_STATUS_ANSWERED
                 req.answer = answer
                 req.answered_at = now
-            await session.execute(
-                update(ChatRun)
-                .where(
-                    ChatRun.chat_id == chat_id,
-                    ChatRun.parent_run_id.is_not(None),
-                    ChatRun.status == RUN_WAITING_INPUT,
-                )
-                .values(
-                    status=RUN_ABORTED,
-                    stop_reason=STOP_USER_ABORT,
-                    completed_at=now,
-                )
+            denied_child_ids = ChatRunRepository.checkpoint_child_run_ids(
+                [req.checkpoint for req in all_pending]
             )
+            if denied_child_ids:
+                await session.execute(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.id.in_(denied_child_ids),
+                        ChatRun.chat_id == chat_id,
+                        ChatRun.parent_run_id.is_not(None),
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_USER_ABORT,
+                        completed_at=now,
+                    )
+                )
             await session.flush()
 
             run_contents = list(

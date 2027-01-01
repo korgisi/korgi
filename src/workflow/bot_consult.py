@@ -63,6 +63,7 @@ from src.workflow.child_approvals import (
     build_bubbled_permission_approval,
     extract_resumed_child_state,
     resolve_consult_trusted_servers,
+    resumed_checkpoint_bot_id,
 )
 from src.workflow.context import build_chat_instructions
 from src.workflow.loop import run_step_loop
@@ -137,23 +138,13 @@ async def _finalize_persist_failure(
 ) -> AskBotResult:
     await lifecycle.emit_status("failed", STOP_ERROR, answer=answer)
     lifecycle.report(
-        status="failed",
-        stop_reason=STOP_ERROR,
-        messages=messages,
-        questions=questions or (),
-        error=PERSIST_FINALIZE_ERROR,
-        answer=answer,
+        status="failed", stop_reason=STOP_ERROR, messages=messages,
+        questions=questions or (), error=PERSIST_FINALIZE_ERROR, answer=answer,
     )
     return AskBotResult(
-        success=False,
-        run_id=lifecycle.child_run_id,
-        bot_id=lifecycle.bot_id,
-        bot_name=lifecycle.bot_name or "",
-        status="failed",
-        stop_reason=STOP_ERROR,
-        answer=answer,
-        questions=questions,
-        error=PERSIST_FINALIZE_ERROR,
+        success=False, run_id=lifecycle.child_run_id, bot_id=lifecycle.bot_id,
+        bot_name=lifecycle.bot_name or "", status="failed", stop_reason=STOP_ERROR,
+        answer=answer, questions=questions, error=PERSIST_FINALIZE_ERROR,
         error_code="persist_finalize_failed",
     )
 
@@ -192,7 +183,16 @@ async def run_bot_consult(
             error="Provide a non-empty bot_name. Call list_bots to see available bots.",
         )
 
-    target_bot = await BotRepository.get_by_name(user_id, cleaned_name)
+    resumed_bot_id = (
+        resumed_checkpoint_bot_id(getattr(ctx, "tool_call_metadata", None))
+        if getattr(ctx, "tool_call_approved", False)
+        else None
+    )
+    target_bot = (
+        await BotRepository.get_owned(resumed_bot_id, user_id)
+        if resumed_bot_id
+        else await BotRepository.get_by_name(user_id, cleaned_name)
+    )
     if target_bot is None:
         return AskBotResult(
             success=False,
@@ -491,6 +491,11 @@ async def run_bot_consult(
                 answer=answer_so_far or None,
             )
 
+        carried_qs = (
+            list(resumed_state.carried_questions)
+            if resumed_state is not None and resumed_state.carried_questions
+            else None
+        )
         if stop_reason == STOP_END_TURN:
             answer = (
                 result.output.strip() or collect_response_text(result.messages).strip()
@@ -500,6 +505,7 @@ async def run_bot_consult(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 messages=result.messages,
+                questions=carried_qs or (),
                 answer=answer,
             )
             return AskBotResult(
@@ -510,6 +516,7 @@ async def run_bot_consult(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 answer=answer,
+                questions=carried_qs,
             )
 
         partial = partial_answer_without_notice(result.messages)

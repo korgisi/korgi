@@ -46,6 +46,33 @@ class ResumedChildState:
     existing_steps: list[ModelMessage]
     message_history: list[ModelMessage]
     deferred_tool_results: DeferredToolResults
+    carried_questions: tuple[dict[str, Any], ...] = ()
+
+
+def resumed_checkpoint_bot_id(tool_call_metadata: Any) -> str | None:
+    """Return the persisted `botId` from a resumed bot-consult checkpoint, if any."""
+    if not isinstance(tool_call_metadata, Mapping):
+        return None
+    cp = tool_call_metadata.get("child_checkpoint")
+    if isinstance(cp, Mapping):
+        raw_bot_id = cp.get("botId")
+        if isinstance(raw_bot_id, str) and raw_bot_id.strip():
+            return raw_bot_id.strip()
+    payload = tool_call_metadata.get("child_payload")
+    if isinstance(payload, Mapping):
+        raw_bot_id = payload.get("botId")
+        if isinstance(raw_bot_id, str) and raw_bot_id.strip():
+            return raw_bot_id.strip()
+    return None
+
+
+def _extract_question_items(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_questions = payload.get("questions")
+    if isinstance(raw_questions, list):
+        return [dict(item) for item in raw_questions if isinstance(item, Mapping)]
+    if isinstance(payload.get("question"), str):
+        return [dict(payload)]
+    return []
 
 
 def _is_approved_answer(answer: Mapping[str, Any]) -> bool:
@@ -282,6 +309,26 @@ def extract_resumed_child_state(
         *existing_steps,
     ]
 
+    all_calls: dict[str, Any] = {}
+    carried_questions: list[dict[str, Any]] = []
+    raw_deferred_questions = raw_checkpoint.get("deferredQuestions")
+    if isinstance(raw_deferred_questions, Sequence) and not isinstance(
+        raw_deferred_questions, (str, bytes)
+    ):
+        for q_entry in raw_deferred_questions:
+            if not isinstance(q_entry, Mapping):
+                continue
+            q_tc_id = q_entry.get("toolCallId")
+            q_payload = q_entry.get("payload")
+            if isinstance(q_tc_id, str) and q_tc_id.strip():
+                all_calls[q_tc_id.strip()] = (
+                    "The user was prompted for tool permission first. "
+                    "Your question has been recorded for the parent agent; "
+                    "call `ask_parent` again only if you still need additional input."
+                )
+            if isinstance(q_payload, Mapping):
+                carried_questions.extend(_extract_question_items(q_payload))
+
     all_approvals: dict[str, ToolApproved | ToolDenied] = {}
     all_metadata: dict[str, dict[str, Any]] = {}
     for item in pending_entries:
@@ -310,7 +357,7 @@ def extract_resumed_child_state(
                 format_permission_denial_reason(item_payload, item_answer)
             )
     deferred = DeferredToolResults(
-        approvals=all_approvals, metadata=all_metadata
+        calls=all_calls, approvals=all_approvals, metadata=all_metadata
     )
 
     return ResumedChildState(
@@ -320,6 +367,7 @@ def extract_resumed_child_state(
         existing_steps=existing_steps,
         message_history=message_history,
         deferred_tool_results=deferred,
+        carried_questions=tuple(carried_questions),
     )
 
 
@@ -368,6 +416,15 @@ def build_bubbled_permission_approval(
     active_entry = queued_requests[0]
     payload = dict(active_entry["payload"])
 
+    deferred_questions = [
+        {
+            "toolCallId": req.tool_call_id,
+            "payload": dict(req.payload),
+        }
+        for req in pending_requests
+        if getattr(req, "kind", None) == "question"
+        and getattr(req, "tool_call_id", None)
+    ]
     nested_checkpoints = {
         req.tool_call_id: dict(req.checkpoint)
         for req in perm_requests
@@ -384,6 +441,10 @@ def build_bubbled_permission_approval(
         "usage": [dict(item) for item in usage],
         "startedAt": started_at.isoformat(),
     }
+    if bot_id:
+        checkpoint["botId"] = bot_id
+    if deferred_questions:
+        checkpoint["deferredQuestions"] = deferred_questions
     if nested_checkpoints:
         checkpoint["nestedCheckpoints"] = nested_checkpoints
 

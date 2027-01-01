@@ -1636,7 +1636,6 @@ class RunEngine:
         # terminal status, settle its notification here idempotently.
         if (
             job.kind == "scheduled_job"
-            and status is not None
             and status not in (RUN_RUNNING, RUN_WAITING_INPUT)
         ):
             from src.workflow.scheduled_run import settle_scheduled_run_with_retry

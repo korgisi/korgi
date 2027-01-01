@@ -101,11 +101,18 @@ def validate_artifact_content(
     return content, normalized_language
 
 
-def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
+def apply_artifact_edits(
+    content: str,
+    edits: Sequence[ArtifactEdit],
+    *,
+    decode_framed_delimiters: bool = False,
+) -> str:
     """Apply an ordered list of exact search-and-replace edits atomically.
 
     Every `old_string` must be non-empty and match exactly once in the running
     source; otherwise raises `ArtifactPatchError` with a repair-friendly reason.
+    When `decode_framed_delimiters` is True (edits derived from `artifact_read`),
+    both `old_string` and `new_string` are reversibly unescaped consistently.
     """
     if not edits:
         raise ArtifactPatchError(
@@ -120,22 +127,13 @@ def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
                 "empty_anchor",
                 f"Edit #{index} failed: `old_string` must be non-empty.",
             )
-        anchor = edit.old_string
-        replacement = edit.new_string
-        unescaped_anchor = unescape_reversible_untrusted_delimiters(anchor)
+        if decode_framed_delimiters:
+            anchor = unescape_reversible_untrusted_delimiters(edit.old_string)
+            replacement = unescape_reversible_untrusted_delimiters(edit.new_string)
+        else:
+            anchor = edit.old_string
+            replacement = edit.new_string
         first_index = current.find(anchor)
-        if unescaped_anchor != anchor:
-            unescaped_index = current.find(unescaped_anchor)
-            if first_index == -1 and unescaped_index != -1:
-                anchor = unescaped_anchor
-                replacement = unescape_reversible_untrusted_delimiters(replacement)
-                first_index = unescaped_index
-            elif first_index != -1 and unescaped_index != -1:
-                raise ArtifactPatchError(
-                    "patch_anchor_ambiguous",
-                    f"Edit #{index} failed: `old_string` matched multiple times. "
-                    "Include more surrounding lines so `old_string` matches uniquely.",
-                )
         if first_index == -1:
             raise ArtifactPatchError(
                 "patch_anchor_not_found",

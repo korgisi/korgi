@@ -352,6 +352,11 @@ async def run_subagent(
                 answer=answer_so_far or None,
             )
 
+        carried_qs = (
+            list(resumed_state.carried_questions)
+            if resumed_state is not None and resumed_state.carried_questions
+            else None
+        )
         await lifecycle.emit_status("completed", stop_reason)
         if stop_reason == STOP_END_TURN:
             answer = result.output.strip() or collect_response_text(result.messages).strip()
@@ -359,6 +364,7 @@ async def run_subagent(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 messages=result.messages,
+                questions=carried_qs or (),
             )
             return TaskResult(
                 success=True,
@@ -368,6 +374,7 @@ async def run_subagent(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 answer=answer,
+                questions=carried_qs,
             )
 
         partial = partial_answer_without_notice(result.messages)

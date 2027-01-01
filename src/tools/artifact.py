@@ -15,6 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
 
 from src.core.untrusted import frame_reversible_untrusted_text
 from src.deps import RunDeps
@@ -226,6 +227,28 @@ async def artifact_create(
     )
 
 
+def _artifact_was_read_in_context(ctx: RunContext[RunDeps], artifact_id: str) -> bool:
+    """Whether `artifact_read` returned framed content for `artifact_id` in the
+    current model context window (including prior turns in history)."""
+    messages = getattr(ctx, "messages", None)
+    if not messages:
+        return False
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if not isinstance(part, ToolReturnPart) or part.tool_name != "artifact_read":
+                continue
+            content = part.content
+            if getattr(content, "artifact_id", None) == artifact_id:
+                return True
+            if isinstance(content, dict) and content.get("artifact_id") == artifact_id:
+                return True
+            if isinstance(content, str) and f'"artifact_id":"{artifact_id}"' in content.replace(" ", ""):
+                return True
+    return False
+
+
 async def artifact_update(
     ctx: RunContext[RunDeps],
     artifact_id: Annotated[
@@ -315,6 +338,11 @@ async def artifact_update(
             run_id=ctx.deps.run_id,
             idempotency_key=idem_key,
             incognito=bool(ctx.deps.incognito),
+            decode_framed_delimiters=(
+                _artifact_was_read_in_context(ctx, artifact_id)
+                if patch_edits is not None
+                else False
+            ),
         )
     except LookupError:
         return ArtifactError(

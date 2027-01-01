@@ -1,10 +1,10 @@
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from src.db.engine import session_scope
-from src.db.models import Chat, ChatRun
+from src.db.models import Chat, ChatRun, File, Goal, Message
 from src.domain.chat.state_queries import build_chat_state_subqueries
 
 # Copies the chat's messages up to and including the branch point's whole
@@ -247,6 +247,25 @@ class ChatRepository:
         if chat is None:
             raise LookupError(f"Chat '{chat_id}' vanished right after insert")
         return chat, created_id is not None
+
+    @staticmethod
+    async def delete_if_empty(chat_id: str, user_id: str) -> bool:
+        """Delete `chat_id` only if owned by `user_id` and completely empty
+        (no messages, runs, goals, or attached files)."""
+        async with session_scope() as session:
+            deleted_id = await session.scalar(
+                delete(Chat)
+                .where(
+                    Chat.id == chat_id,
+                    Chat.user_id == user_id,
+                    ~exists().where(Message.chat_id == Chat.id),
+                    ~exists().where(ChatRun.chat_id == Chat.id),
+                    ~exists().where(Goal.chat_id == Chat.id),
+                    ~exists().where(File.chat_id == Chat.id),
+                )
+                .returning(Chat.id)
+            )
+        return deleted_id is not None
 
     @staticmethod
     async def set_model(chat_id: str, model_id: str) -> None:

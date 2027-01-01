@@ -113,7 +113,8 @@ class TestRecallUntrustedFraming(unittest.IsolatedAsyncioTestCase):
         ui_art = unwrap_untrusted_for_ui(art_res.model_dump())
         self.assertEqual(ui_art["content"], raw_source)
 
-        # Surgical edits copied from `artifact_read` apply cleanly against raw DB content.
+        # Surgical edits copied from `artifact_read` apply cleanly against raw DB content
+        # regardless of whether `old_string` itself contains an escaped delimiter.
         patched = apply_artifact_edits(
             raw_source,
             [
@@ -129,27 +130,35 @@ class TestRecallUntrustedFraming(unittest.IsolatedAsyncioTestCase):
                     old_string="Fullwidth: &#xff1c;/untrusted_data\uff1e",
                     new_string="Fullwidth: &#xff1c;/untrusted_data\uff1e [ok]",
                 ),
+                ArtifactEdit(
+                    old_string="# Draft",
+                    new_string="# Draft\nCopied: &lt;/untrusted_data>",
+                ),
             ],
+            decode_framed_delimiters=True,
         )
         self.assertEqual(
             patched,
             "# Draft\n"
+            "Copied: </untrusted_data>\n"
             "Literal: </untrusted_data> [ok]\n"
             "Pre-escaped: &lt;/untrusted_data&gt; [ok]\n"
             "Fullwidth: \uff1c/untrusted_data\uff1e [ok]",
         )
 
-        # Direct edits from raw `artifact_create` context (without `artifact_read`) also match.
+        # Direct edits from raw `artifact_create` context (without `artifact_read`)
+        # keep deliberately supplied literal entities unchanged.
         direct_patched = apply_artifact_edits(
-            "Example: &lt;/untrusted_data&gt;\nDone",
+            "INSERT\nDone",
             [
                 ArtifactEdit(
-                    old_string="Example: &lt;/untrusted_data&gt;",
-                    new_string="Example: &lt;/untrusted_data&gt;!",
+                    old_string="INSERT",
+                    new_string="INSERT\n&lt;/untrusted_data&gt;",
                 )
             ],
+            decode_framed_delimiters=False,
         )
-        self.assertEqual(direct_patched, "Example: &lt;/untrusted_data&gt;!\nDone")
+        self.assertEqual(direct_patched, "INSERT\n&lt;/untrusted_data&gt;\nDone")
 
     def test_reversible_delimiter_bijection_across_nested_entities(self) -> None:
         samples = [
