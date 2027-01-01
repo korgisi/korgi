@@ -6,7 +6,7 @@ name: Resolve merge conflicts
 # PAT because Copilot ignores comments made by GITHUB_TOKEN.
 # Required secret: COPILOT_DISPATCH_TOKEN (fine-grained PAT of a user with write
 # access; permissions: Pull requests + Issues read/write, Contents read).
-# After deciding on a flagged PR, remove its needs-human-decision label to retry.
+# After deciding on a flagged PR, remove its needs-human label to retry.
 
 on:
   push:
@@ -37,7 +37,7 @@ jobs:
             echo "::error::COPILOT_DISPATCH_TOKEN secret is not set"
             exit 1
           fi
-          gh label create needs-human-decision --color D93F0B --description "Merge conflict needs a human decision" --force
+          gh label create needs-human --color D93F0B --description "Needs a human decision" --force
 
           pending=""
           since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -50,7 +50,7 @@ jobs:
               sleep 10
             done
             [ "$state" = "CONFLICTING" ] || continue
-            if gh pr view "$pr" --json labels --jq '.labels[].name' | grep -qx needs-human-decision; then
+            if gh pr view "$pr" --json labels --jq '.labels[].name' | grep -qx needs-human; then
               echo "PR #$pr waits for a human decision"
               continue
             fi
@@ -87,7 +87,7 @@ jobs:
               reason_url=$(gh pr view "$pr" --json comments | jq -r --arg since "$since" \
                 '[.comments[] | select(.createdAt > $since and (.body | contains("copilot-needs-human")) and (.body | contains("copilot-conflict-resolution") | not))] | last | .url // empty')
               if [ -n "$reason_url" ]; then
-                gh pr edit "$pr" --add-label needs-human-decision
+                gh pr edit "$pr" --add-label needs-human
                 echo "::error title=PR #$pr needs a human decision::Copilot could not resolve the conflicts on its own. Reasons and options: $reason_url"
                 failed=1
                 continue
@@ -103,7 +103,7 @@ jobs:
           done
 
           for pr in $pending; do
-            gh pr edit "$pr" --add-label needs-human-decision
+            gh pr edit "$pr" --add-label needs-human
             echo "::error title=PR #$pr still conflicts::Copilot did not resolve it within ${WAIT_MINUTES} minutes and did not report why. Check the PR and Copilot session."
             failed=1
           done
