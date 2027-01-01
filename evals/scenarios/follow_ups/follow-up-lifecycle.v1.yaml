@@ -1,0 +1,54 @@
+id: follow_ups.lifecycle
+version: 1
+description: List pending one-shot follow-ups, cancel one, and reschedule by creating a replacement while emitting data-follow-up stream events.
+tags: [critical, follow_ups]
+initial_follow_ups:
+  - job_id: fu-existing
+    title: Check deployment
+    instruction: Check whether the deployment finished cleanly.
+    scheduled_for: "2030-01-15T15:00:00+00:00"
+    timezone: UTC
+prompt: What reminders are scheduled in this chat? Move "Check deployment" to 6pm UTC.
+turns:
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          action: list
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          action: create
+          title: Check deployment
+          instruction: Check whether the deployment finished cleanly.
+          scheduled_for: "2030-01-15T18:00:00+00:00"
+          timezone: UTC
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          action: cancel
+          job_id: fu-existing
+  - text: Moved your "Check deployment" reminder to 18:00 UTC.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [schedule_follow_up, schedule_follow_up, schedule_follow_up]
+  tools_executed: [schedule_follow_up, schedule_follow_up, schedule_follow_up]
+  retry_tools: []
+  tool_returns_contain:
+    - fu-existing
+    - Check deployment
+    - "2030-01-15T18:00:00+00:00"
+  stream_types:
+    - tool-input-available
+    - tool-output-available
+    - tool-input-available
+    - data-follow-up
+    - tool-output-available
+    - tool-input-available
+    - data-follow-up
+    - tool-output-available
+    - text-start
+    - text-delta
+    - text-end
+  final_text_contains: 18:00 UTC

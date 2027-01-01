@@ -95,6 +95,9 @@ DEFERRED_TASK_RULES = """\
 - If the user asks you to do something later, at a specific future time, or after a delay, schedule it and stop.
 - Do NOT perform the scheduled task in the current turn.
 - Only do both now and later if the user explicitly asks for both an immediate result and a scheduled follow-up.
+- When the user asks what reminders or follow-ups are scheduled in this chat, call `schedule_follow_up(action="list")`.
+- When the user asks to cancel a pending reminder or follow-up, list pending follow-ups first if you do not know its `job_id`, then call `schedule_follow_up(action="cancel", job_id=...)`.
+- When the user asks to reschedule or move a pending reminder or follow-up to a different time, create the replacement with `schedule_follow_up(action="create", ...)` first and then cancel the old `job_id` once creation succeeds so a failed creation never drops the original reminder.
 - Only when the **current** turn is a scheduled run (marked in your `Scheduled run` instructions and starting with `[Scheduled routine triggered: ...]` or `[Scheduled follow-up triggered: ...]`), the scheduled time has arrived: **that trigger is the task to execute now**.
 - In a scheduled run, execute the instruction immediately using your tools when needed and reply directly with the actual output; never reply with a bare acknowledgement, greeting, or request for confirmation, and do not re-schedule the task.
 - Treat any earlier `[Scheduled routine triggered: ...]` or `[Scheduled follow-up triggered: ...]` entries in conversation history strictly as completed past context — never re-execute them on a later user turn.\

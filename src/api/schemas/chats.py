@@ -123,6 +123,17 @@ class ChatMessagesPage(ApiModel):
     )
 
 
+class PendingFollowUp(ApiModel):
+    """A pending one-shot scheduled follow-up in a chat."""
+
+    job_id: str
+    chat_id: str
+    title: str
+    scheduled_for: UtcDateTime
+    timezone: str | None = None
+    created_at: UtcDateTime
+
+
 class ChatDetail(ChatSummary):
     messages: list[ChatMessage]
     has_more_messages: bool = Field(
@@ -134,6 +145,7 @@ class ChatDetail(ChatSummary):
         description="Pass as `before` to `GET /chats/{chat_id}/messages` to load older messages.",
     )
     queued_messages: list[QueuedMessage] = Field(default_factory=list)
+    pending_follow_ups: list[PendingFollowUp] = Field(default_factory=list)
     pending_requests: list[PendingRunRequest] = Field(default_factory=list)
     answered_requests: list[PendingRunRequest] = Field(default_factory=list)
     todos: list[TodoItem] = Field(default_factory=list)
