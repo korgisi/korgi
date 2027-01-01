@@ -411,7 +411,10 @@ async def run_bot_consult(
                 bot_name=target_bot.name,
             )
             if bubbled_approval is not None:
-                await lifecycle.pause()
+                if not await lifecycle.pause():
+                    return await _finalize_persist_failure(
+                        lifecycle, messages=result.messages, answer=None
+                    )
                 await lifecycle.emit_status("needs_input")
                 raise bubbled_approval
             questions = extract_questions(result.pending_requests)

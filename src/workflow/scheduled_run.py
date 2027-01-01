@@ -12,10 +12,15 @@ tries again later (`ThreadBusy`).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
+from procrastinate.exceptions import AlreadyEnqueued
+
+from src.background.queueing import defer_follow_up
 from src.core.realtime import publish_chat_updated, publish_notification_created
 from src.db.models import Notification
 from src.domain.chat.repository import ChatRepository
@@ -202,6 +207,76 @@ async def settle_scheduled_run(run_id: str, *, incognito: bool) -> bool:
         incognito=incognito,
     )
     return result.get("status") in ("completed", "failed")
+
+
+_SETTLE_RETRY_DELAY_SECONDS = 30
+_SETTLE_BG_ATTEMPTS = 4
+_SETTLE_BG_BACKOFF_SECONDS = 1.0
+_pending_settle_retries: set[asyncio.Task[None]] = set()
+
+
+async def settle_scheduled_run_with_retry(
+    run_id: str,
+    *,
+    incognito: bool = False,
+) -> bool:
+    """Settle a resumed scheduled follow-up run, falling back to durable
+    `follow_up.run` queue re-deferral (plus bounded background retry if the DB
+    queue itself is momentarily unreachable) on transient DB errors."""
+    try:
+        return await settle_scheduled_run(run_id, incognito=incognito)
+    except Exception:
+        logger.warning(
+            "Transient failure settling scheduled run_id=%s inline; queueing durable retry",
+            run_id,
+            exc_info=True,
+        )
+    prefix = f"{TRIGGER_PREFIX}:"
+    if not run_id.startswith(prefix):
+        return False
+    job_id = run_id.removeprefix(prefix)
+    if not job_id:
+        return False
+    try:
+        with contextlib.suppress(AlreadyEnqueued):
+            await defer_follow_up(
+                job_id, schedule_in={"seconds": _SETTLE_RETRY_DELAY_SECONDS}
+            )
+        return False
+    except Exception:
+        logger.warning(
+            "Failed to enqueue follow_up retry for job_id=%s; scheduling in-process backoff",
+            job_id,
+            exc_info=True,
+        )
+
+    async def _recover() -> None:
+        for attempt in range(1, _SETTLE_BG_ATTEMPTS + 1):
+            await asyncio.sleep(_SETTLE_BG_BACKOFF_SECONDS * attempt)
+            try:
+                if await settle_scheduled_run(run_id, incognito=incognito):
+                    return
+                with contextlib.suppress(AlreadyEnqueued):
+                    await defer_follow_up(
+                        job_id,
+                        schedule_in={"seconds": _SETTLE_RETRY_DELAY_SECONDS},
+                    )
+                return
+            except Exception:
+                logger.warning(
+                    "Scheduled settlement recovery attempt %d/%d failed for run_id=%s",
+                    attempt,
+                    _SETTLE_BG_ATTEMPTS,
+                    run_id,
+                    exc_info=True,
+                )
+
+    task = asyncio.create_task(
+        _recover(), name=f"scheduled-settle-retry:{job_id}"
+    )
+    _pending_settle_retries.add(task)
+    task.add_done_callback(_pending_settle_retries.discard)
+    return False
 
 
 async def _settle(

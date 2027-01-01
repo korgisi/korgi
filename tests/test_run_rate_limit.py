@@ -205,7 +205,7 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 goals_service_mod.GoalsService,
-                "_ensure_chat",
+                "_validate_chat_target",
                 AsyncMock(return_value=fake_chat),
             ),
             patch.object(engine_mod, "push_reply_ready", AsyncMock()),

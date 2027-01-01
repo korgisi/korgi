@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+from src.core.untrusted import unescape_reversible_untrusted_delimiters
 from src.domain.artifact.models import (
     ARTIFACT_KINDS,
     ARTIFACT_LANGUAGE_MAX_LENGTH,
@@ -119,14 +120,29 @@ def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
                 "empty_anchor",
                 f"Edit #{index} failed: `old_string` must be non-empty.",
             )
-        first_index = current.find(edit.old_string)
+        anchor = edit.old_string
+        replacement = edit.new_string
+        unescaped_anchor = unescape_reversible_untrusted_delimiters(anchor)
+        first_index = current.find(anchor)
+        if unescaped_anchor != anchor:
+            unescaped_index = current.find(unescaped_anchor)
+            if first_index == -1 and unescaped_index != -1:
+                anchor = unescaped_anchor
+                replacement = unescape_reversible_untrusted_delimiters(replacement)
+                first_index = unescaped_index
+            elif first_index != -1 and unescaped_index != -1:
+                raise ArtifactPatchError(
+                    "patch_anchor_ambiguous",
+                    f"Edit #{index} failed: `old_string` matched multiple times. "
+                    "Include more surrounding lines so `old_string` matches uniquely.",
+                )
         if first_index == -1:
             raise ArtifactPatchError(
                 "patch_anchor_not_found",
                 f"Edit #{index} failed: `old_string` was not found in the current artifact. "
                 "Call `artifact_read` to inspect the exact source and retry with an exact anchor.",
             )
-        second_index = current.find(edit.old_string, first_index + 1)
+        second_index = current.find(anchor, first_index + 1)
         if second_index != -1:
             raise ArtifactPatchError(
                 "patch_anchor_ambiguous",
@@ -135,8 +151,8 @@ def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
             )
         current = (
             current[:first_index]
-            + edit.new_string
-            + current[first_index + len(edit.old_string) :]
+            + replacement
+            + current[first_index + len(anchor) :]
         )
 
     if not current.strip():

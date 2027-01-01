@@ -102,7 +102,7 @@ Files live in one bucket of an S3-compatible service, behind the `Storage` inter
 | `uploads/{uuid}` | `POST /api/v1/files` (`FilesService`), URL attachments in `process_attachments` | user-supplied files |
 | `generated/{uuid}` | tools that write files | files the agent produces |
 
-**`file` rows are the access list.** Client downloads (`FilesService.signed_url`) require a `file` row owned by the user, while agent reads (`key_is_readable(key, chat_id=...)` in `src/core/file_access.py`, called by `retrieve_attachment`) additionally require the `file` row to belong to `chat_id` so prompt injection in one chat cannot exfiltrate files from another chat. Never decide access from the key's shape.
+**`file` rows are the access list.** Client downloads (`FilesService.signed_url`) require a `file` row owned by the user; agent reads (`key_is_readable(key, chat_id=...)` in `src/core/file_access.py`, called by `retrieve_attachment`) allow any key backed by a `file` row in normal chats (single-user server, so regular chats and forks share objects) and pass `chat_id` on incognito runs so an incognito run can only read `file` rows attached to that incognito chat. Never decide access from the key's shape.
 
 - Uploads get a row with no chat; the run attaches it to the chat when the message is sent (`claim_uploads` in `src/core/messages.py` → `FileRepository.claim_for_chat`) and rejects a key the user has no row for.
 - Every object the server writes gets its row in the same step. The stored assistant message carries the `file` part (`url` = key); the app signs keys when rendering and never copies or rewrites files.

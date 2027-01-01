@@ -330,7 +330,7 @@ class ChatRunRepository:
                 update(ChatRun)
                 .where(
                     ChatRun.id == run_id,
-                    ChatRun.status.in_((RUN_RUNNING, RUN_WAITING_INPUT)),
+                    ChatRun.status == RUN_WAITING_INPUT,
                 )
                 .values(
                     status=RUN_RUNNING,
@@ -879,6 +879,19 @@ class ChatRunRepository:
                     else None
                 )
                 if server_id and raw_scope in ("chat", "bot", "server"):
+                    chat_meta = (
+                        await session.execute(
+                            select(Chat.bot_id, Chat.is_incognito).where(
+                                Chat.id == chat_run.chat_id,
+                                Chat.user_id == user_id,
+                            )
+                        )
+                    ).first()
+                    chat_bot_id = chat_meta.bot_id if chat_meta is not None else None
+                    is_chat_incognito = (
+                        chat_meta.is_incognito if chat_meta is not None else None
+                    )
+                    effective_bot_scope_id: str | None = None
                     if raw_scope == "bot":
                         raw_bot_id = req.payload.get("botId")
                         payload_bot_id = (
@@ -886,15 +899,11 @@ class ChatRunRepository:
                             if isinstance(raw_bot_id, str) and raw_bot_id.strip()
                             else None
                         )
-                        target_bot_id = payload_bot_id or chat_run.bot_id
-                        if target_bot_id is None:
-                            target_bot_id = await session.scalar(
-                                select(Chat.bot_id).where(
-                                    Chat.id == chat_run.chat_id,
-                                    Chat.user_id == user_id,
-                                )
-                            )
-                        if target_bot_id is not None:
+                        target_bot_id = (
+                            payload_bot_id or chat_run.bot_id or chat_bot_id
+                        )
+                        if target_bot_id is not None and is_chat_incognito is False:
+                            effective_bot_scope_id = target_bot_id
                             bot_row = await session.scalar(
                                 select(Bot)
                                 .where(
@@ -944,12 +953,6 @@ class ChatRunRepository:
                                     server_id,
                                 ]
                     elif raw_scope == "server":
-                        is_chat_incognito = await session.scalar(
-                            select(Chat.is_incognito).where(
-                                Chat.id == chat_run.chat_id,
-                                Chat.user_id == user_id,
-                            )
-                        )
                         run_msg_contents = list(
                             await session.scalars(
                                 select(Message.content).where(
@@ -976,8 +979,10 @@ class ChatRunRepository:
                                 )
                             )
                     # Auto-approve any sibling pending MCP approval requests on
-                    # this same run for the newly trusted server so parallel
-                    # tool calls in one step never require repeated taps.
+                    # this same run for the newly trusted server (matching the
+                    # same target bot under `scope == "bot"`) so parallel tool
+                    # calls in one step never require repeated taps without
+                    # leaking bot-scoped trust across distinct consulted bots.
                     sibling_pending = list(
                         await session.scalars(
                             select(RunRequest)
@@ -995,12 +1000,27 @@ class ChatRunRepository:
                             sibling.payload if isinstance(sibling.payload, dict) else {}
                         )
                         if (
-                            sib_payload.get("reason") == "mcp_tool_approval"
-                            and sib_payload.get("serverId") == server_id
+                            sib_payload.get("reason") != "mcp_tool_approval"
+                            or sib_payload.get("serverId") != server_id
                         ):
-                            sibling.status = REQUEST_STATUS_ANSWERED
-                            sibling.answer = dict(normalized)
-                            sibling.answered_at = now
+                            continue
+                        if effective_bot_scope_id is not None:
+                            sib_raw_bot = sib_payload.get("botId")
+                            sib_bot_id = (
+                                (
+                                    sib_raw_bot.strip()
+                                    if isinstance(sib_raw_bot, str)
+                                    and sib_raw_bot.strip()
+                                    else None
+                                )
+                                or chat_run.bot_id
+                                or chat_bot_id
+                            )
+                            if sib_bot_id != effective_bot_scope_id:
+                                continue
+                        sibling.status = REQUEST_STATUS_ANSWERED
+                        sibling.answer = dict(normalized)
+                        sibling.answered_at = now
             elif (
                 req.kind == "permission"
                 and normalized.get("approved") is True
@@ -1041,7 +1061,10 @@ class ChatRunRepository:
                                 tool_cfg.definition_hash = (
                                     tool_cfg.pending_definition_hash
                                 )
-                            if tool_cfg.pending_read_only_hint is not None:
+                            observed_ro = req.payload.get("observedReadOnlyHint")
+                            if isinstance(observed_ro, bool):
+                                tool_cfg.read_only_hint = observed_ro
+                            elif tool_cfg.pending_read_only_hint is not None:
                                 tool_cfg.read_only_hint = (
                                     tool_cfg.pending_read_only_hint
                                 )

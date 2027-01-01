@@ -490,9 +490,10 @@ def build_deferred_tool_results(
     calls do not yet have a stored return row.
 
     When resuming an `interrupted` run (`include_approved_permissions=False`),
-    previously approved `permission` requests are excluded so crash recovery
-    never silently re-executes a side-effecting tool that may have already run
-    before the crash; `plan_resume` handles those cut-off calls safely instead.
+    previously approved `permission` requests and checkpointed child delegations
+    are excluded so crash recovery never silently re-executes a side-effecting
+    tool or child turn that may have already run before the crash; `plan_resume`
+    handles those cut-off calls safely instead.
     """
     calls: dict[str, Any] = {}
     approvals: dict[str, ToolApproved | ToolDenied] = {}
@@ -510,7 +511,7 @@ def build_deferred_tool_results(
         elif kind == REQUEST_KIND_PERMISSION:
             approved = bool(answer.get("approved")) or answer.get("decision") == "allow"
             if isinstance(checkpoint, Mapping):
-                if approved and not include_approved_permissions:
+                if not include_approved_permissions:
                     continue
                 approvals[call_id] = ToolApproved()
                 metadata[call_id] = {
@@ -521,7 +522,17 @@ def build_deferred_tool_results(
             elif approved:
                 if include_approved_permissions:
                     approvals[call_id] = ToolApproved()
-                metadata.pop(call_id, None)
+                    if (
+                        payload.get("reason") == "mcp_tool_schema_drift"
+                        and "observedHash" in payload
+                    ):
+                        metadata[call_id] = {
+                            "approved_observed_hash": payload.get("observedHash"),
+                        }
+                    else:
+                        metadata.pop(call_id, None)
+                else:
+                    metadata.pop(call_id, None)
             else:
                 approvals[call_id] = ToolDenied(
                     format_permission_denial_reason(payload, answer)

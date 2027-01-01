@@ -74,19 +74,17 @@ class GoalsService:
                 ApiErrorCode.CONFLICT,
                 "Message id has already been used",
             )
-        chat = await self._ensure_chat(
+        existing_chat = await self._validate_chat_target(
             chat_id=chat_id,
             user_id=user_id,
-            model_id=body.model_id,
             bot_id=body.bot_id,
-            is_incognito=False,
         )
         max_concurrent = (
             self._settings.max_concurrent_runs
             if self._settings.max_concurrent_runs > 0
             else None
         )
-        with self._engine.enter_chat_mutation(chat.id) as allowed:
+        with self._engine.enter_chat_mutation(chat_id) as allowed:
             if not allowed:
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
@@ -106,7 +104,7 @@ class GoalsService:
                     )
             if (
                 max_concurrent is not None
-                and self._engine.active_for_chat(chat.id) is None
+                and self._engine.active_for_chat(chat_id) is None
                 and len(list(self._engine.active_runs())) >= max_concurrent
             ):
                 raise ApiError(
@@ -114,6 +112,12 @@ class GoalsService:
                     "Too many concurrent runs in progress; wait for an active run to finish",
                     details={"reason": "concurrency_limit"},
                 )
+            chat = existing_chat or await self._create_missing_chat(
+                chat_id=chat_id,
+                user_id=user_id,
+                model_id=body.model_id,
+                is_incognito=False,
+            )
             caps = await self._settings_service.resolve_goal_caps(user_id)
             goal_id = str(uuid4())
             try:
@@ -372,14 +376,12 @@ class GoalsService:
                 incognito=False,
             )
 
-    async def _ensure_chat(
+    async def _validate_chat_target(
         self,
         *,
         chat_id: str,
         user_id: str,
-        model_id: str | None,
         bot_id: str | None,
-        is_incognito: bool,
     ):
         existing = await ChatRepository.get_chat(chat_id)
         if existing is not None:
@@ -398,6 +400,16 @@ class GoalsService:
             if bot is None:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "Bot not found")
             raise ApiError(ApiErrorCode.BAD_REQUEST, BOT_SINGLE_CHAT_TEXT)
+        return None
+
+    async def _create_missing_chat(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        model_id: str | None,
+        is_incognito: bool,
+    ):
         chat, _ = await ChatRepository.create_if_missing(
             chat_id=chat_id,
             user_id=user_id,
@@ -411,3 +423,26 @@ class GoalsService:
         if chat.is_incognito:
             raise ApiError(ApiErrorCode.BAD_REQUEST, INCOGNITO_NOT_SUPPORTED)
         return chat
+
+    async def _ensure_chat(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        model_id: str | None,
+        bot_id: str | None,
+        is_incognito: bool,
+    ):
+        existing = await self._validate_chat_target(
+            chat_id=chat_id,
+            user_id=user_id,
+            bot_id=bot_id,
+        )
+        if existing is not None:
+            return existing
+        return await self._create_missing_chat(
+            chat_id=chat_id,
+            user_id=user_id,
+            model_id=model_id,
+            is_incognito=is_incognito,
+        )

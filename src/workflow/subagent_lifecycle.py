@@ -13,6 +13,8 @@ from typing import Any
 from pydantic_ai.messages import ModelMessage, ModelResponse
 
 from src.domain.chat_run.models import (
+    RUN_FAILED,
+    STOP_ERROR,
     TRIGGER_BOT_CONSULT,
     TRIGGER_SUBAGENT,
     RunStart,
@@ -203,7 +205,16 @@ class ChildRunLifecycle:
             return None
         if self.resuming_in_db:
             try:
-                await ChatRunRepository.resume_child(self.child_run_id)
+                resumed = await ChatRunRepository.resume_child(self.child_run_id)
+                if not resumed:
+                    logger.warning(
+                        "Cannot resume child run not in waiting_input child_run_id=%s parent_run_id=%s",
+                        self.child_run_id,
+                        self.parent_run_id,
+                    )
+                    return RuntimeError(
+                        f"Child run {self.child_run_id} is not waiting for input"
+                    )
                 self.started_in_db = True
                 return None
             except Exception as exc:
@@ -262,23 +273,40 @@ class ChildRunLifecycle:
 
     async def pause(self) -> bool:
         """Transition a persisted child run to `waiting_input` while its
-        bubbled MCP approval waits on the parent run."""
+        bubbled MCP approval waits on the parent run. On persistent failure,
+        finalizes the child row as `failed` so it never remains stuck in `running`."""
         if not self.started_in_db:
             return True
-        try:
-            await ChatRunRepository.pause_child(
-                self.child_run_id,
-                usage=list(self.usage),
-                provider_cost_usd=run_cost_usd(self.usage),
-            )
-            return True
-        except Exception:
-            logger.warning(
-                "Failed to mark child run waiting_input child_run_id=%s",
-                self.child_run_id,
-                exc_info=True,
-            )
-            return False
+        for attempt in range(1, _FINISH_INLINE_ATTEMPTS + 1):
+            try:
+                paused = await ChatRunRepository.pause_child(
+                    self.child_run_id,
+                    usage=list(self.usage),
+                    provider_cost_usd=run_cost_usd(self.usage),
+                )
+                if paused:
+                    return True
+                logger.warning(
+                    "Child run could not transition to waiting_input (not running) child_run_id=%s",
+                    self.child_run_id,
+                )
+                break
+            except Exception:
+                logger.warning(
+                    "Failed to mark child run waiting_input child_run_id=%s (attempt %d/%d)",
+                    self.child_run_id,
+                    attempt,
+                    _FINISH_INLINE_ATTEMPTS,
+                    exc_info=True,
+                )
+                if attempt < _FINISH_INLINE_ATTEMPTS:
+                    await asyncio.sleep(_FINISH_INLINE_BACKOFF_SECONDS * attempt)
+        await self.finish(
+            status=RUN_FAILED,
+            stop_reason=STOP_ERROR,
+            error=PERSIST_FINALIZE_ERROR,
+        )
+        return False
 
     async def finish(
         self,

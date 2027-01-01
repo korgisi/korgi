@@ -50,4 +50,9 @@ expect:
   child_runs_count: 1
   child_statuses: [completed]
   child_stop_reasons: [end_turn]
+  child_tool_returns_contain:
+    - "Backlog has 3 bugs"
+    - "Summarize only, do not create tickets yet"
+  child_tool_returns_exclude:
+    - "Should not run"
   final_text_contains: "3 bugs"

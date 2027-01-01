@@ -106,6 +106,28 @@ def build_mcp_approval_payload(
     }
 
 
+def approved_drift_matches_live(
+    tool_call_metadata: Any,
+    live_hash: str | None,
+) -> bool:
+    """Whether a resumed drift approval matches the currently advertised tool hash.
+
+    When `tool_call_metadata` carries `approved_observed_hash` (from the
+    `run_request.payload.observedHash` the user actually reviewed), the live
+    tool hash must still match it; if the remote server mutated the tool again
+    while the run was paused, returns False so `call_tool` re-prompts instead
+    of executing and baselining the unreviewed definition.
+    """
+    if not isinstance(tool_call_metadata, Mapping):
+        return True
+    if "approved_observed_hash" not in tool_call_metadata:
+        return True
+    approved_hash = tool_call_metadata.get("approved_observed_hash")
+    if not isinstance(approved_hash, str) or not approved_hash:
+        return False
+    return live_hash == approved_hash
+
+
 def build_mcp_drift_payload(
     *,
     tool_name: str,
@@ -120,6 +142,7 @@ def build_mcp_drift_payload(
     server_id: str = "",
     server_name: str = "",
     metadata: Mapping[str, Any] | None = None,
+    observed_read_only: bool | None = None,
 ) -> dict[str, Any]:
     """Build the structured `run_request.payload` for an `mcp_tool_schema_drift` pause."""
     payload: dict[str, Any] = {
@@ -135,11 +158,12 @@ def build_mcp_drift_payload(
         "readOnlyHint": False,
         "destructiveHint": destructive_from_metadata(metadata),
         "openWorldHint": open_world_from_metadata(metadata),
+        "newDescription": new_description,
     }
+    if isinstance(observed_read_only, bool):
+        payload["observedReadOnlyHint"] = observed_read_only
     if observed_hash is not None:
         payload["observedHash"] = observed_hash
-    if new_description is not None:
-        payload["newDescription"] = new_description
     if previous_description is not None:
         payload["previousDescription"] = previous_description
     return payload

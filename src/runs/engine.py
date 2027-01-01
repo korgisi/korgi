@@ -1639,9 +1639,11 @@ class RunEngine:
             and status is not None
             and status not in (RUN_RUNNING, RUN_WAITING_INPUT)
         ):
-            from src.workflow.scheduled_run import settle_scheduled_run
+            from src.workflow.scheduled_run import settle_scheduled_run_with_retry
 
-            await settle_scheduled_run(run.id, incognito=outcome.incognito)
+            await settle_scheduled_run_with_retry(
+                run.id, incognito=outcome.incognito
+            )
         if (
             job.kind == "chat"
             and outcome.status == "completed"

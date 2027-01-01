@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_ai import RunContext
 
-from src.core.untrusted import frame_untrusted_text
+from src.core.untrusted import frame_reversible_untrusted_text
 from src.deps import RunDeps
 from src.domain.artifact import (
     ARTIFACT_LANGUAGE_MAX_LENGTH,
@@ -414,7 +414,7 @@ async def artifact_read(
         summary=record.summary,
         bot_id=record.bot_id,
         bot_name=record.bot_name,
-        content=frame_untrusted_text(
+        content=frame_reversible_untrusted_text(
             record.content,
             source="artifact",
             label=f"{record.artifact_id}@v{record.version}",

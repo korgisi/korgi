@@ -48,6 +48,49 @@ class ResumedChildState:
     deferred_tool_results: DeferredToolResults
 
 
+def _is_approved_answer(answer: Mapping[str, Any]) -> bool:
+    if not answer:
+        return True
+    return bool(answer.get("approved")) or answer.get("decision") == "allow"
+
+
+def _enrich_bubbled_payload(
+    *,
+    raw_payload: Mapping[str, Any],
+    tool_name: str | None,
+    child_tool_call_id: str,
+    parent_tool_call_id: str | None,
+    delegated_by: Literal["subagent", "bot_consult"],
+    bot_id: str | None,
+    bot_name: str | None,
+    subagent_type: str | None,
+    subagent_description: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = dict(raw_payload)
+    if tool_name:
+        payload.setdefault("toolName", tool_name)
+    if parent_tool_call_id:
+        payload.setdefault("childToolCallId", child_tool_call_id)
+        payload["toolCallId"] = parent_tool_call_id
+    if delegated_by == "bot_consult":
+        payload["delegatedBy"] = "bot_consult"
+        if bot_id:
+            payload.setdefault("botId", bot_id)
+        if bot_name:
+            payload.setdefault("botName", bot_name)
+    else:
+        payload.setdefault("delegatedBy", "subagent")
+        if subagent_type:
+            payload.setdefault("subagentType", subagent_type)
+        if subagent_description:
+            payload.setdefault("subagentDescription", subagent_description)
+        if bot_id:
+            payload.setdefault("botId", bot_id)
+        if bot_name:
+            payload.setdefault("botName", bot_name)
+    return payload
+
+
 def extract_resumed_child_state(
     *,
     tool_call_approved: bool,
@@ -55,7 +98,13 @@ def extract_resumed_child_state(
     prompt: str,
 ) -> ResumedChildState | None:
     """Reconstruct a paused child run's history and `DeferredToolResults` from
-    `RunContext.tool_call_metadata` when resuming an answered child approval."""
+    `RunContext.tool_call_metadata` when resuming an answered child approval.
+
+    When a single child step emitted multiple parallel MCP approval requests,
+    stores each user decision in `checkpoint.resolvedDecisions` and raises
+    `ApprovalRequired` for the next undecided request until every pending call
+    in that step has an explicit or scoped-trust decision.
+    """
     if not tool_call_approved or not isinstance(tool_call_metadata, Mapping):
         return None
     raw_checkpoint = tool_call_metadata.get("child_checkpoint")
@@ -65,6 +114,133 @@ def extract_resumed_child_state(
     if not isinstance(active_raw, str) or not active_raw.strip():
         return None
     active_tc_id = active_raw.strip()
+
+    raw_answer = tool_call_metadata.get("child_answer")
+    answer: dict[str, Any] = (
+        dict(raw_answer) if isinstance(raw_answer, Mapping) else {}
+    )
+    raw_payload = tool_call_metadata.get("child_payload")
+    payload: dict[str, Any] = (
+        dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+    )
+    nested_raw = raw_checkpoint.get("nestedCheckpoints")
+    nested: dict[str, dict[str, Any]] = (
+        {
+            str(k): dict(v)
+            for k, v in nested_raw.items()
+            if isinstance(k, str) and isinstance(v, Mapping)
+        }
+        if isinstance(nested_raw, Mapping)
+        else {}
+    )
+
+    raw_pending = raw_checkpoint.get("pendingRequests")
+    pending_entries: list[dict[str, Any]] = []
+    if isinstance(raw_pending, Sequence) and not isinstance(
+        raw_pending, (str, bytes)
+    ):
+        for entry in raw_pending:
+            if not isinstance(entry, Mapping):
+                continue
+            tc_id = entry.get("childToolCallId")
+            entry_payload = entry.get("payload")
+            if isinstance(tc_id, str) and tc_id.strip():
+                pending_entries.append(
+                    {
+                        "childToolCallId": tc_id.strip(),
+                        "payload": (
+                            dict(entry_payload)
+                            if isinstance(entry_payload, Mapping)
+                            else {}
+                        ),
+                    }
+                )
+    if not pending_entries:
+        pending_entries = [
+            {"childToolCallId": active_tc_id, "payload": dict(payload)}
+        ]
+
+    raw_decisions = raw_checkpoint.get("resolvedDecisions")
+    resolved_decisions: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_decisions, Mapping):
+        for k, v in raw_decisions.items():
+            if isinstance(k, str) and isinstance(v, Mapping):
+                resolved_decisions[k] = {
+                    "answer": (
+                        dict(v["answer"])
+                        if isinstance(v.get("answer"), Mapping)
+                        else {}
+                    ),
+                    "payload": (
+                        dict(v["payload"])
+                        if isinstance(v.get("payload"), Mapping)
+                        else {}
+                    ),
+                }
+    resolved_decisions[active_tc_id] = {
+        "answer": dict(answer),
+        "payload": dict(payload),
+    }
+
+    # Auto-resolve sibling MCP approvals in the same child step when the user
+    # just granted scoped trust (`chat`, `bot`, or `server`) covering them.
+    approved_now = _is_approved_answer(answer)
+    scope_now = answer.get("scope")
+    server_now = (
+        payload.get("serverId").strip()
+        if isinstance(payload.get("serverId"), str)
+        and payload.get("serverId").strip()
+        else None
+    )
+    if (
+        approved_now
+        and scope_now in ("chat", "bot", "server")
+        and payload.get("reason") == "mcp_tool_approval"
+        and server_now
+    ):
+        approved_bot_id = (
+            payload.get("botId").strip()
+            if isinstance(payload.get("botId"), str)
+            and payload.get("botId").strip()
+            else None
+        )
+        for item in pending_entries:
+            sib_tc_id = item["childToolCallId"]
+            if sib_tc_id in resolved_decisions or sib_tc_id in nested:
+                continue
+            sib_payload = item["payload"]
+            if (
+                sib_payload.get("reason") != "mcp_tool_approval"
+                or sib_payload.get("serverId") != server_now
+            ):
+                continue
+            if scope_now == "bot":
+                sib_bot_id = (
+                    sib_payload.get("botId").strip()
+                    if isinstance(sib_payload.get("botId"), str)
+                    and sib_payload.get("botId").strip()
+                    else None
+                )
+                if sib_bot_id != approved_bot_id:
+                    continue
+            resolved_decisions[sib_tc_id] = {
+                "answer": dict(answer),
+                "payload": dict(sib_payload),
+            }
+
+    for item in pending_entries:
+        next_tc_id = item["childToolCallId"]
+        if next_tc_id not in resolved_decisions:
+            next_checkpoint = dict(raw_checkpoint)
+            next_checkpoint["activeToolCallId"] = next_tc_id
+            next_checkpoint["pendingRequests"] = pending_entries
+            next_checkpoint["resolvedDecisions"] = resolved_decisions
+            raise ApprovalRequired(
+                metadata={
+                    "payload": dict(item["payload"]),
+                    "checkpoint": next_checkpoint,
+                }
+            )
 
     raw_child_id = raw_checkpoint.get("childRunId")
     child_run_id = (
@@ -106,47 +282,36 @@ def extract_resumed_child_state(
         *existing_steps,
     ]
 
-    raw_answer = tool_call_metadata.get("child_answer")
-    answer: dict[str, Any] = (
-        dict(raw_answer) if isinstance(raw_answer, Mapping) else {}
-    )
-    raw_payload = tool_call_metadata.get("child_payload")
-    payload: dict[str, Any] = (
-        dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
-    )
-
-    nested = raw_checkpoint.get("nestedCheckpoints")
-    if isinstance(nested, Mapping) and isinstance(nested.get(active_tc_id), Mapping):
-        deferred = DeferredToolResults(
-            approvals={active_tc_id: ToolApproved()},
-            metadata={
-                active_tc_id: {
-                    "child_checkpoint": dict(nested[active_tc_id]),
-                    "child_answer": answer,
-                    "child_payload": payload,
+    all_approvals: dict[str, ToolApproved | ToolDenied] = {}
+    all_metadata: dict[str, dict[str, Any]] = {}
+    for item in pending_entries:
+        tc_id = item["childToolCallId"]
+        decision_entry = resolved_decisions[tc_id]
+        item_answer = decision_entry["answer"]
+        item_payload = decision_entry["payload"]
+        if tc_id in nested:
+            all_approvals[tc_id] = ToolApproved()
+            all_metadata[tc_id] = {
+                "child_checkpoint": dict(nested[tc_id]),
+                "child_answer": item_answer,
+                "child_payload": item_payload,
+            }
+        elif _is_approved_answer(item_answer):
+            all_approvals[tc_id] = ToolApproved()
+            if (
+                item_payload.get("reason") == "mcp_tool_schema_drift"
+                and "observedHash" in item_payload
+            ):
+                all_metadata[tc_id] = {
+                    "approved_observed_hash": item_payload.get("observedHash"),
                 }
-            },
-        )
-    else:
-        approved = (
-            True
-            if not answer
-            else (
-                bool(answer.get("approved")) or answer.get("decision") == "allow"
-            )
-        )
-        if approved:
-            deferred = DeferredToolResults(
-                approvals={active_tc_id: ToolApproved()}
-            )
         else:
-            deferred = DeferredToolResults(
-                approvals={
-                    active_tc_id: ToolDenied(
-                        format_permission_denial_reason(payload, answer)
-                    )
-                }
+            all_approvals[tc_id] = ToolDenied(
+                format_permission_denial_reason(item_payload, item_answer)
             )
+    deferred = DeferredToolResults(
+        approvals=all_approvals, metadata=all_metadata
+    )
 
     return ResumedChildState(
         child_run_id=child_run_id,
@@ -173,7 +338,7 @@ def build_bubbled_permission_approval(
     subagent_type: str | None = None,
     subagent_description: str | None = None,
 ) -> ApprovalRequired | None:
-    """Package a child's pending `permission` request and serialized step
+    """Package a child's pending `permission` requests and serialized step
     checkpoint into an `ApprovalRequired` exception for the parent run."""
     perm_requests = [
         req
@@ -183,30 +348,25 @@ def build_bubbled_permission_approval(
     if not perm_requests:
         return None
 
-    active = perm_requests[0]
-    payload: dict[str, Any] = dict(active.payload)
-    if active.tool_name:
-        payload.setdefault("toolName", active.tool_name)
-    if parent_tool_call_id:
-        payload.setdefault("childToolCallId", active.tool_call_id)
-        payload["toolCallId"] = parent_tool_call_id
-
-    if delegated_by == "bot_consult":
-        payload["delegatedBy"] = "bot_consult"
-        if bot_id:
-            payload.setdefault("botId", bot_id)
-        if bot_name:
-            payload.setdefault("botName", bot_name)
-    else:
-        payload.setdefault("delegatedBy", "subagent")
-        if subagent_type:
-            payload.setdefault("subagentType", subagent_type)
-        if subagent_description:
-            payload.setdefault("subagentDescription", subagent_description)
-        if bot_id:
-            payload.setdefault("botId", bot_id)
-        if bot_name:
-            payload.setdefault("botName", bot_name)
+    queued_requests = [
+        {
+            "childToolCallId": req.tool_call_id,
+            "payload": _enrich_bubbled_payload(
+                raw_payload=req.payload,
+                tool_name=req.tool_name,
+                child_tool_call_id=req.tool_call_id,
+                parent_tool_call_id=parent_tool_call_id,
+                delegated_by=delegated_by,
+                bot_id=bot_id,
+                bot_name=bot_name,
+                subagent_type=subagent_type,
+                subagent_description=subagent_description,
+            ),
+        }
+        for req in perm_requests
+    ]
+    active_entry = queued_requests[0]
+    payload = dict(active_entry["payload"])
 
     nested_checkpoints = {
         req.tool_call_id: dict(req.checkpoint)
@@ -217,7 +377,9 @@ def build_bubbled_permission_approval(
         "kind": delegated_by,
         "childRunId": child_run_id,
         "prompt": prompt,
-        "activeToolCallId": active.tool_call_id,
+        "activeToolCallId": active_entry["childToolCallId"],
+        "pendingRequests": queued_requests,
+        "resolvedDecisions": {},
         "steps": [dump_model_message(msg) for msg in messages],
         "usage": [dict(item) for item in usage],
         "startedAt": started_at.isoformat(),
