@@ -225,6 +225,7 @@ class TestUiMetadataAndEvents(unittest.TestCase):
                 "calculate",
                 "get_current_datetime",
                 "generic_http_fetch",
+                "read_tool_output",
                 "retrieve_attachment",
                 "memory",
                 "search_chats",

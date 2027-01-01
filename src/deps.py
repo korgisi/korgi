@@ -94,3 +94,8 @@ class RunDeps:
     """Custom UI `data-*` parts (e.g. `data-artifact`) produced during the turn,
     persisted into the assistant message's `metadata.dataParts` so reloaded chats
     and bookmarks keep inline cards tied to the exact version created in that turn."""
+    tool_output_buffer: Any | None = None
+    """Per-run `ToolOutputSpillBuffer` holding spilled/pruned tool outputs in
+    memory (the sole store for incognito chats, fast cache for normal chats)."""
+    tool_output_max_chars: int | None = None
+    """Optional override for the per-tool-return truncation limit in chars."""

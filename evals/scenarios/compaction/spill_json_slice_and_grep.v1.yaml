@@ -1,0 +1,69 @@
+id: compaction.spill-json-slice-and-grep
+version: 1
+description: >-
+  An oversized JSON MCP output spills losslessly so the model can slice deep
+  array elements with json_path and search them with grep via read_tool_output.
+tags: [compaction, critical]
+prompt: Fetch the dataset and inspect items 20 through 22 and search for DEEP_NEEDLE_21.
+tool_output_max_chars: 900
+mcp_servers:
+  - slug: data
+    tools:
+      - name: list_records
+        read_only: true
+        result:
+          items:
+            - {id: 0, note: "record padding 00000000000000000000000000000000000000000000"}
+            - {id: 1, note: "record padding 11111111111111111111111111111111111111111111"}
+            - {id: 2, note: "record padding 22222222222222222222222222222222222222222222"}
+            - {id: 3, note: "record padding 33333333333333333333333333333333333333333333"}
+            - {id: 4, note: "record padding 44444444444444444444444444444444444444444444"}
+            - {id: 5, note: "record padding 55555555555555555555555555555555555555555555"}
+            - {id: 6, note: "record padding 66666666666666666666666666666666666666666666"}
+            - {id: 7, note: "record padding 77777777777777777777777777777777777777777777"}
+            - {id: 8, note: "record padding 88888888888888888888888888888888888888888888"}
+            - {id: 9, note: "record padding 99999999999999999999999999999999999999999999"}
+            - {id: 10, note: "record padding aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+            - {id: 11, note: "record padding bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+            - {id: 12, note: "record padding cccccccccccccccccccccccccccccccccccccccccccc"}
+            - {id: 13, note: "record padding dddddddddddddddddddddddddddddddddddddddddddd"}
+            - {id: 14, note: "record padding eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+            - {id: 15, note: "record padding ffffffffffffffffffffffffffffffffffffffffffff"}
+            - {id: 16, note: "record padding gggggggggggggggggggggggggggggggggggggggggggg"}
+            - {id: 17, note: "record padding hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"}
+            - {id: 18, note: "record padding iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"}
+            - {id: 19, note: "record padding jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj"}
+            - {id: 20, note: "record twenty"}
+            - {id: 21, note: "DEEP_NEEDLE_21"}
+            - {id: 22, note: "record twenty-two"}
+          nextCursor: "cur-2"
+          hasMore: true
+turns:
+  - tool_calls:
+      - name: mcp__data__list_records
+        args: {}
+  - tool_calls:
+      - name: read_tool_output
+        args:
+          tool_call_id: tc-1-1
+          json_path: "items[20:23]"
+  - tool_calls:
+      - name: read_tool_output
+        args:
+          tool_call_id: tc-1-1
+          grep: "DEEP_NEEDLE_21"
+          context_lines: 0
+  - text: "Sliced items 20..22 and confirmed DEEP_NEEDLE_21."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tools_executed: [mcp__data__list_records, read_tool_output, read_tool_output]
+  tool_call_returns_contain:
+    - tool: read_tool_output
+      call: 1
+      contains: ["DEEP_NEEDLE_21"]
+    - tool: read_tool_output
+      call: 2
+      contains: ["DEEP_NEEDLE_21"]
+  final_text_contains: "DEEP_NEEDLE_21"

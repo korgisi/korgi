@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -55,7 +55,25 @@ COMPACTION_MAX_CONTEXT_TOKENS = DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS
 PRUNE_PROTECT_TOKENS = DEFAULT_PRUNE_PROTECT_TOKENS
 PRUNE_PROTECT_WINDOW_SHARE = 0.25
 TOOL_OUTPUT_MAX_CHARS = DEFAULT_TOOL_OUTPUT_MAX_CHARS
-PRUNED_TOOL_OUTPUT_MARKER = "[Old tool result content cleared]"
+PRUNED_TOOL_OUTPUT_MARKER_PREFIX = "[Old tool result content cleared"
+PRUNED_TOOL_OUTPUT_MARKER = f"{PRUNED_TOOL_OUTPUT_MARKER_PREFIX}]"
+
+
+def format_pruned_tool_output_marker(
+    *, tool_name: str | None, tool_call_id: str | None, char_count: int
+) -> str:
+    if not tool_call_id:
+        return PRUNED_TOOL_OUTPUT_MARKER
+    name = tool_name or "unknown"
+    return (
+        f"{PRUNED_TOOL_OUTPUT_MARKER_PREFIX}; tool={name}, "
+        f"tool_call_id={tool_call_id}, {char_count} chars; "
+        f'reload with read_tool_output(tool_call_id="{tool_call_id}")]'
+    )
+
+
+def is_pruned_tool_output_marker(text: str) -> bool:
+    return text.startswith(PRUNED_TOOL_OUTPUT_MARKER_PREFIX) and text.endswith("]")
 CHARS_PER_TOKEN = 4
 # Cap how much text is fed to the small compaction model so summarisation
 # itself never hits a context error.
@@ -321,22 +339,15 @@ def prune_tool_outputs(
     *,
     protect_tokens: int | None = None,
     protect_last_request: bool = True,
+    on_prune: Callable[[ToolReturnPart, str], None] | None = None,
 ) -> PruneResult:
-    """Replace older `ToolReturnPart` outputs with a short marker while keeping
-    every tool call paired with its return.
-
-    Walks backwards from the newest message so the newest tool outputs up to
-    `protect_tokens` stay untouched and the oldest tool outputs are pruned
-    first. When `protect_last_request` is true, the very last `ModelRequest`
-    is never pruned even if its own output exceeds `protect_tokens`, so the
-    model always sees the result of the tool it just called.
-    """
+    """Replace older `ToolReturnPart` outputs with a marker referencing
+    `tool_call_id` while keeping every tool call paired with its return."""
     effective_protect = (
         default_compaction_limits().prune_protect_tokens
         if protect_tokens is None
         else max(0, protect_tokens)
     )
-    marker_tokens = estimate_text_tokens(PRUNED_TOOL_OUTPUT_MARKER)
     last_request_index = (
         len(messages) - 1
         if protect_last_request and messages and isinstance(messages[-1], ModelRequest)
@@ -364,7 +375,7 @@ def prune_tool_outputs(
 
             rendered = part.model_response_str()
             part_tokens = estimate_text_tokens(rendered)
-            if rendered == PRUNED_TOOL_OUTPUT_MARKER:
+            if is_pruned_tool_output_marker(rendered):
                 new_parts.append(part)
                 continue
 
@@ -384,11 +395,19 @@ def prune_tool_outputs(
                 continue
 
             budget_exceeded = True
+            marker = format_pruned_tool_output_marker(
+                tool_name=part.tool_name,
+                tool_call_id=part.tool_call_id,
+                char_count=len(rendered),
+            )
+            marker_tokens = estimate_text_tokens(marker)
             if part_tokens <= marker_tokens:
                 new_parts.append(part)
                 continue
 
-            new_parts.append(replace(part, content=PRUNED_TOOL_OUTPUT_MARKER))
+            if on_prune is not None:
+                on_prune(part, rendered)
+            new_parts.append(replace(part, content=marker))
             pruned_count += 1
             tokens_saved += max(0, part_tokens - marker_tokens)
             changed = True

@@ -129,6 +129,7 @@ from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.question import question
+from src.tools.read_tool_output import read_tool_output
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.routines import routine
 from src.tools.schedule_follow_up import schedule_follow_up
@@ -1511,6 +1512,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(task, executed, scenario.tool_faults, counts),
             _recording(memory, executed, scenario.tool_faults, counts),
             _recording(search_chats, executed, scenario.tool_faults, counts),
+            _recording(read_tool_output, executed, scenario.tool_faults, counts),
             _recording(todo_write, executed, scenario.tool_faults, counts),
             _recording(todo_read, executed, scenario.tool_faults, counts),
             _recording(artifact_create, executed, scenario.tool_faults, counts),

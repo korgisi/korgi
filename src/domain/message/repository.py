@@ -743,6 +743,47 @@ class MessageRepository:
             )
 
     @staticmethod
+    async def find_tool_return_in_chat(
+        *, chat_id: str, tool_call_id: str
+    ) -> tuple[str | None, Any] | None:
+        """Return `(tool_name, content)` for the latest delivered `tool-return`
+        matching `tool_call_id` in `chat_id`, including compacted rows."""
+        if not chat_id or not tool_call_id:
+            return None
+        part = (
+            func.jsonb_array_elements(Message.content["parts"])
+            .table_valued(column("value", JSONB))
+            .lateral("part")
+        )
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    select(
+                        part.c.value["tool_name"].astext,
+                        part.c.value["content"],
+                    )
+                    .select_from(Message)
+                    .join(part, true())
+                    .where(
+                        Message.chat_id == chat_id,
+                        DELIVERED_FILTER,
+                        Message.kind == "request",
+                        part.c.value["part_kind"].astext == "tool-return",
+                        part.c.value["tool_call_id"].astext == tool_call_id,
+                    )
+                    .order_by(
+                        Message.created_at.desc(),
+                        Message.seq.desc(),
+                        Message.id.desc(),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if row is None:
+                return None
+            return row[0], row[1]
+
+    @staticmethod
     async def get_assistant_turn(message_id: str, user_id: str) -> AssistantTurn | None:
         """The agent turn of the user's assistant message `message_id`. None
         when there is no such message, it has no run (a scheduled trigger

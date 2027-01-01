@@ -75,6 +75,7 @@ class TestWorkflowAgents(unittest.TestCase):
                 "routine",
                 "schedule_follow_up",
                 "search_chats",
+                "read_tool_output",
                 "retrieve_attachment",
                 "task",
                 "todo_write",

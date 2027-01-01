@@ -49,6 +49,7 @@ from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
+from src.tools.read_tool_output import read_tool_output
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.search_chats import search_chats
 from src.tools.task import ask_parent
@@ -79,6 +80,7 @@ BOT_CONSULT_TOOLS: tuple[Callable[..., Any], ...] = (
     calculate,
     get_current_datetime,
     generic_http_fetch,
+    read_tool_output,
     retrieve_attachment,
     memory,
     search_chats,

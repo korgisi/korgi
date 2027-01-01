@@ -7,6 +7,7 @@ from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.question import question
+from src.tools.read_tool_output import read_tool_output
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.routines import routine
 from src.tools.schedule_follow_up import schedule_follow_up
@@ -25,6 +26,7 @@ CHAT_TOOLS = [
     routine,
     schedule_follow_up,
     search_chats,
+    read_tool_output,
     retrieve_attachment,
     task,
     todo_write,
