@@ -7,10 +7,12 @@ from src.api.errors import ApiError, ApiErrorCode
 from src.api.goal_mapping import goal_to_detail
 from src.api.schemas.artifacts import ArtifactSummary
 from src.api.schemas.chats import (
+    DEFAULT_CHAT_MESSAGES_LIMIT,
     ChatDetail,
     ChatList,
     ChatListItem,
     ChatMessage,
+    ChatMessagesPage,
     ChatSummary,
     PinChatResponse,
     QueuedMessage,
@@ -44,9 +46,12 @@ class ChatsService:
         groups: dict[str, list[ChatListItem]] = {
             name: [] for name in ChatList.model_fields
         }
-        for chat, unread, waiting_run_id, active_goal_status in await ChatRepository.list_for_user(
-            user_id
-        ):
+        for (
+            chat,
+            unread,
+            waiting_run_id,
+            active_goal_status,
+        ) in await ChatRepository.list_for_user(user_id):
             item = ChatListItem(
                 **ChatSummary.model_validate(chat).model_dump(),
                 unread_notification_count=unread,
@@ -56,15 +61,22 @@ class ChatsService:
             groups[chat_group(chat.pinned_at, chat.updated_at, now)].append(item)
         return ChatList(**groups)
 
-    async def get(self, chat_id: str, user_id: str) -> ChatDetail:
+    async def get(
+        self,
+        chat_id: str,
+        user_id: str,
+        *,
+        limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
+    ) -> ChatDetail:
         chat = await self._owned(chat_id, user_id)
-        rows, queued_rows = await MessageRepository.list_chat_and_queued_rows(
-            chat_id, user_id
+        page, queued_rows = await MessageRepository.list_chat_and_queued_rows_page(
+            chat_id, user_id, limit=limit
         )
         bookmarks = await BookmarkRepository.created_at_by_message(chat_id, user_id)
-        pending_requests, answered_requests = (
-            await RunRequestRepository.list_chat_requests_snapshot(chat_id, user_id)
-        )
+        (
+            pending_requests,
+            answered_requests,
+        ) = await RunRequestRepository.list_chat_requests_snapshot(chat_id, user_id)
         todos = await TodoRepository.list_for_user_chat(chat_id, user_id)
         artifacts = await ArtifactRepository.list_for_chat(chat_id, user_id)
         active_goal_row = await GoalRepository.get_active_for_chat(chat_id, user_id)
@@ -72,8 +84,14 @@ class ChatsService:
             **ChatSummary.model_validate(chat).model_dump(),
             messages=[
                 ChatMessage.model_validate(message)
-                for message in to_chat_messages(rows, bookmarks)
+                for message in to_chat_messages(
+                    page.rows,
+                    bookmarks,
+                    existing_assistant_run_ids=page.extra_assistant_run_ids,
+                )
             ],
+            has_more_messages=page.has_more,
+            next_cursor=page.next_cursor,
             queued_messages=[
                 QueuedMessage.model_validate(item)
                 for item in to_queued_messages(queued_rows)
@@ -91,7 +109,37 @@ class ChatsService:
             else None,
         )
 
-    async def rename(self, chat_id: str, user_id: str, title: str) -> RenameChatResponse:
+    async def list_messages(
+        self,
+        chat_id: str,
+        user_id: str,
+        *,
+        before: str | None = None,
+        limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
+    ) -> ChatMessagesPage:
+        await self._owned(chat_id, user_id)
+        page = await MessageRepository.list_chat_messages_page(
+            chat_id, before_message_id=before, limit=limit
+        )
+        if page is None:
+            raise ApiError(ApiErrorCode.BAD_REQUEST, "Invalid message cursor")
+        bookmarks = await BookmarkRepository.created_at_by_message(chat_id, user_id)
+        return ChatMessagesPage(
+            messages=[
+                ChatMessage.model_validate(message)
+                for message in to_chat_messages(
+                    page.rows,
+                    bookmarks,
+                    existing_assistant_run_ids=page.extra_assistant_run_ids,
+                )
+            ],
+            has_more=page.has_more,
+            next_cursor=page.next_cursor,
+        )
+
+    async def rename(
+        self, chat_id: str, user_id: str, title: str
+    ) -> RenameChatResponse:
         existing = await self._owned(chat_id, user_id)
         if existing.bot_id is not None:
             raise ApiError(
