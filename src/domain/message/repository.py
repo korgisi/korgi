@@ -32,9 +32,13 @@ from src.domain.message.models import (
     QueuedMessageRecord,
 )
 from src.domain.message.pagination import (
+    BATCH_ROW_MULTIPLIER,
     DEFAULT_CHAT_MESSAGES_LIMIT,
+    MIN_BATCH_ROWS,
     MessagePage,
-    fetch_delivered_message_page,
+    failed_user_run_ids,
+    has_complete_groups,
+    slice_newest_ui_groups,
 )
 
 CHAT_ORDER = (Message.created_at, Message.seq, Message.id)
@@ -607,7 +611,8 @@ class MessageRepository:
         limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
     ) -> tuple[MessagePage, list[Message]]:
         """Read the latest `limit` delivered UI-message groups and all pending
-        queued messages from a single database snapshot."""
+        queued messages from one repeatable-read snapshot, so a message delivered
+        concurrently is in exactly one of the two."""
         queued_filters: list[Any] = [
             Message.chat_id == chat_id,
             Message.queue_status.in_(PENDING_QUEUE_STATUSES),
@@ -615,6 +620,9 @@ class MessageRepository:
         if user_id is not None:
             queued_filters.append(Message.user_id == user_id)
         async with session_scope() as session:
+            await session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
             queued_rows = list(
                 await session.scalars(
                     select(Message)
@@ -622,7 +630,9 @@ class MessageRepository:
                     .order_by(Message.created_at, Message.id)
                 )
             )
-            page = await fetch_delivered_message_page(session, chat_id, limit=limit)
+            page = await MessageRepository._fetch_delivered_page(
+                session, chat_id, limit=limit
+            )
         assert page is not None
         return page, queued_rows
 
@@ -638,12 +648,90 @@ class MessageRepository:
         Returns `None` when `before_message_id` does not match a delivered row
         in `chat_id`."""
         async with session_scope() as session:
-            return await fetch_delivered_message_page(
+            return await MessageRepository._fetch_delivered_page(
                 session,
                 chat_id,
                 limit=limit,
                 before_message_id=before_message_id,
             )
+
+    @staticmethod
+    async def _fetch_delivered_page(
+        session: Any,
+        chat_id: str,
+        *,
+        limit: int,
+        before_message_id: str | None = None,
+    ) -> MessagePage | None:
+        """Newest `limit` delivered UI messages of `chat_id` (strictly older than
+        `before_message_id` when given), read in reverse index-range batches.
+        `None` when `before_message_id` is not a delivered row of the chat."""
+        upper_bound: tuple[Any, Any, Any] | None = None
+        if before_message_id is not None:
+            cursor_row = await session.scalar(
+                select(Message).where(
+                    Message.chat_id == chat_id,
+                    Message.id == before_message_id,
+                    DELIVERED_FILTER,
+                )
+            )
+            if cursor_row is None:
+                return None
+            upper_bound = (cursor_row.created_at, cursor_row.seq, cursor_row.id)
+
+        batch_size = max(limit * BATCH_ROW_MULTIPLIER, MIN_BATCH_ROWS)
+        collected_desc: list[Message] = []
+        reached_start = False
+        while True:
+            filters: list[Any] = [Message.chat_id == chat_id, DELIVERED_FILTER]
+            if upper_bound is not None:
+                filters.append(tuple_(*CHAT_ORDER) < tuple_(*upper_bound))
+            batch = list(
+                await session.scalars(
+                    select(Message)
+                    .options(joinedload(Message.run).joinedload(ChatRun.bot))
+                    .where(*filters)
+                    .order_by(
+                        Message.created_at.desc(), Message.seq.desc(), Message.id.desc()
+                    )
+                    .limit(batch_size)
+                )
+            )
+            if not batch:
+                reached_start = True
+                break
+            collected_desc.extend(batch)
+            if len(batch) < batch_size:
+                reached_start = True
+                break
+            if has_complete_groups(list(reversed(collected_desc)), limit):
+                break
+            oldest = batch[-1]
+            upper_bound = (oldest.created_at, oldest.seq, oldest.id)
+
+        rows, has_more, next_cursor = slice_newest_ui_groups(
+            list(reversed(collected_desc)), limit=limit, reached_start=reached_start
+        )
+        failed_ids = failed_user_run_ids(rows)
+        extra_assistant_run_ids: frozenset[str] = frozenset()
+        if failed_ids:
+            existing = await session.scalars(
+                select(Message.run_id)
+                .where(
+                    Message.chat_id == chat_id,
+                    Message.role == "assistant",
+                    Message.run_id.in_(failed_ids),
+                    DELIVERED_FILTER,
+                )
+                .distinct()
+            )
+            extra_assistant_run_ids = frozenset(r for r in existing if r is not None)
+        return MessagePage(
+            rows=rows,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            extra_assistant_run_ids=extra_assistant_run_ids,
+        )
 
     @staticmethod
     async def get_in_chat(chat_id: str, message_id: str) -> Message | None:
