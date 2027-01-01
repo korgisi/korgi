@@ -17,6 +17,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, REGCONFIG, insert
 from sqlalchemy.orm import joinedload
 
+from src.core.quotes import extract_turn_text
 from src.db.engine import session_scope
 from src.db.models import Chat, ChatRun, File, Message
 from src.domain.message.models import (
@@ -30,6 +31,7 @@ from src.domain.message.models import (
     ChatSearchSnippet,
     EnqueueHandoffResult,
     QueuedMessageRecord,
+    QuotableTurn,
 )
 from src.domain.message.pagination import (
     BATCH_ROW_MULTIPLIER,
@@ -39,6 +41,7 @@ from src.domain.message.pagination import (
     failed_user_run_ids,
     has_complete_groups,
     slice_newest_ui_groups,
+    starts_ui_message,
 )
 
 CHAT_ORDER = (Message.created_at, Message.seq, Message.id)
@@ -955,3 +958,124 @@ class MessageRepository:
             )
             for chat_id, (title, updated_at, snippets) in grouped.items()
         ]
+
+    @staticmethod
+    async def _resolve_turn_rows(session: Any, target: Message) -> list[Message]:
+        if target.role == "user":
+            return [target]
+
+        # Group the chat's delivered rows with `starts_ui_message` so runs split
+        # by injected steering messages, question replies, or forked turns
+        # resolve to the exact contiguous UI message containing `target`.
+        chat_rows = list(
+            await session.scalars(
+                select(Message)
+                .options(joinedload(Message.run).joinedload(ChatRun.bot))
+                .where(
+                    Message.chat_id == target.chat_id,
+                    DELIVERED_FILTER,
+                )
+                .order_by(*CHAT_ORDER)
+            )
+        )
+        groups: list[list[Message]] = []
+        for idx, row in enumerate(chat_rows):
+            if starts_ui_message(row, chat_rows[idx - 1] if idx else None):
+                groups.append([row])
+            else:
+                groups[-1].append(row)
+        for group in groups:
+            if any(row.id == target.id for row in group):
+                return group
+        return [target]
+
+    @staticmethod
+    def _build_quotable_turn(
+        target: Message, rows: list[Message], *, chat_is_incognito: bool = False
+    ) -> QuotableTurn:
+        first = rows[0]
+        contents = [
+            row.content for row in rows if isinstance(row.content, dict)
+        ]
+        full_text = extract_turn_text(first.role, contents)
+        run = getattr(first, "run", None)
+        bot_id = getattr(run, "bot_id", None) if run is not None else None
+        bot = getattr(run, "bot", None) if run is not None else None
+        bot_name = getattr(bot, "name", None) if bot is not None else None
+        return QuotableTurn(
+            chat_id=first.chat_id,
+            message_id=first.id,
+            role="user" if first.role == "user" else "assistant",
+            full_text=full_text,
+            compacted=any(bool(row.compacted) for row in rows),
+            created_at=first.created_at,
+            bot_id=bot_id,
+            bot_name=bot_name,
+            chat_is_incognito=chat_is_incognito,
+        )
+
+    @staticmethod
+    async def get_quotable_turn(
+        chat_id: str, user_id: str, message_id: str
+    ) -> QuotableTurn | None:
+        """Resolve a delivered user or assistant turn within `(chat_id, user_id)`
+        for quote-reply. Returns `None` if the message does not exist in the
+        chat, is still queued, or is a non-quotable system/data row."""
+        async with session_scope() as session:
+            found = (
+                await session.execute(
+                    select(Message, Chat.is_incognito)
+                    .options(joinedload(Message.run).joinedload(ChatRun.bot))
+                    .join(Chat, Chat.id == Message.chat_id)
+                    .where(
+                        Message.id == message_id,
+                        Message.chat_id == chat_id,
+                        Chat.user_id == user_id,
+                        Message.role.in_(SEARCHABLE_ROLES),
+                        DELIVERED_FILTER,
+                    )
+                )
+            ).first()
+            if found is None:
+                return None
+            target, chat_is_incognito = found
+            rows = await MessageRepository._resolve_turn_rows(session, target)
+            return MessageRepository._build_quotable_turn(
+                target, rows, chat_is_incognito=bool(chat_is_incognito)
+            )
+
+    @staticmethod
+    async def get_readable_message_for_tool(
+        user_id: str,
+        message_id: str,
+        *,
+        bot_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> QuotableTurn | None:
+        """Resolve a delivered user or assistant turn owned by `user_id` for the
+        `get_chat_message` tool. Enforces non-incognito and allows messages from
+        the active `thread_id` (including visible bot handoffs) while keeping
+        bot-chat isolation for lookups outside it."""
+        scope_filter = (
+            (Message.chat_id == thread_id) | Chat.bot_id.is_not_distinct_from(bot_id)
+            if thread_id
+            else Chat.bot_id.is_not_distinct_from(bot_id)
+        )
+        async with session_scope() as session:
+            target = await session.scalar(
+                select(Message)
+                .options(joinedload(Message.run).joinedload(ChatRun.bot))
+                .join(Chat, Chat.id == Message.chat_id)
+                .where(
+                    Message.id == message_id,
+                    Chat.user_id == user_id,
+                    Chat.is_incognito.is_(False),
+                    scope_filter,
+                    Message.role.in_(SEARCHABLE_ROLES),
+                    DELIVERED_FILTER,
+                )
+            )
+            if target is None:
+                return None
+            rows = await MessageRepository._resolve_turn_rows(session, target)
+            return MessageRepository._build_quotable_turn(target, rows)

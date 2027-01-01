@@ -15,6 +15,12 @@ from src.api.schemas.runs import (
 from src.api.services.goals import GoalsService
 from src.core.messages import AttachmentNotAllowed
 from src.core.openui import parse_client_capabilities
+from src.core.quotes import (
+    QUOTE_PART_TYPE,
+    build_quote_metadata,
+    extract_quote_message_id_from_parts,
+    make_quote_ui_part,
+)
 from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
@@ -32,7 +38,7 @@ from src.runs.admission import (
 )
 from src.runs.chunks import data_frames, finished_frames
 from src.runs.engine import RunEngine
-from src.runs.models import ActiveRun, RunJob, UserMessage
+from src.runs.models import ActiveRun, QuoteContext, RunJob, UserMessage
 from src.workflow.chat_title import message_text
 from src.workflow.goal_progress import compute_segment_limits
 from src.workflow.subagents import is_child_run_active
@@ -119,6 +125,37 @@ class RunsService:
             else None
         )
 
+        reply_to_id = body.reply_to_message_id or extract_quote_message_id_from_parts(
+            message.parts
+        )
+        quote_context: QuoteContext | None = None
+        sanitized_parts = [
+            part
+            for part in message.parts
+            if not (isinstance(part, dict) and part.get("type") == QUOTE_PART_TYPE)
+        ]
+        if reply_to_id is not None:
+            quote_turn = await MessageRepository.get_quotable_turn(
+                chat_id, user_id, reply_to_id
+            )
+            if quote_turn is None:
+                raise ApiError(
+                    ApiErrorCode.BAD_REQUEST,
+                    "Quoted message not found in this chat",
+                )
+            quote_context = QuoteContext(
+                chat_id=quote_turn.chat_id,
+                message_id=quote_turn.message_id,
+                role=quote_turn.role,
+                full_text=quote_turn.full_text,
+                compacted=quote_turn.compacted,
+                created_at=quote_turn.created_at,
+                bot_id=quote_turn.bot_id,
+                bot_name=quote_turn.bot_name,
+                chat_is_incognito=quote_turn.chat_is_incognito,
+            )
+            sanitized_parts.append(make_quote_ui_part(build_quote_metadata(quote_turn)))
+
         goal_id: str | None = None
         goal_limits = None
         if body.goal:
@@ -169,7 +206,7 @@ class RunsService:
                     chat_id=chat_id,
                     user_id=user_id,
                     messages=[message.model_dump()],
-                    user_message=UserMessage(parts=message.parts),
+                    user_message=UserMessage(parts=sanitized_parts),
                     kind="goal" if goal_id is not None else "chat",
                     goal_id=goal_id,
                     model_id=body.model_id,
@@ -178,6 +215,7 @@ class RunsService:
                     is_incognito=body.is_incognito,
                     limits=goal_limits,
                     mode=body.mode,
+                    quote=quote_context,
                     client_capabilities=parse_client_capabilities(
                         capabilities_header
                     ),

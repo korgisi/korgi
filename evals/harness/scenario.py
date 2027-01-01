@@ -105,7 +105,11 @@ from src.domain.chat_run.models import (
     TRIGGER_SCHEDULED,
     TRIGGER_USER,
 )
-from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
+from src.domain.message.models import (
+    ChatSearchResult,
+    ChatSearchSnippet,
+    QuotableTurn,
+)
 from src.domain.run_request.models import (
     REQUEST_KIND_PERMISSION,
     REQUEST_KIND_QUESTION,
@@ -125,6 +129,7 @@ from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.get_chat_message import get_chat_message
 from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
@@ -817,6 +822,51 @@ def _scenario_search_chats(
         return results
 
     return search
+
+
+def _scenario_get_chat_message(
+    chats: list[dict[str, Any]],
+) -> Callable[..., Any]:
+    async def lookup(
+        user_id: str,
+        message_id: str,
+        *,
+        bot_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> QuotableTurn | None:
+        default_ts = datetime(2026, 11, 20, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+        for raw_chat in chats:
+            if raw_chat.get("incognito"):
+                continue
+            chat_id = str(raw_chat["chat_id"])
+            raw_bot_id = (
+                str(raw_chat["bot_id"]) if raw_chat.get("bot_id") is not None else None
+            )
+            if raw_bot_id != bot_id and (not thread_id or chat_id != thread_id):
+                continue
+            for idx, msg in enumerate(raw_chat.get("messages", []), start=1):
+                mid = str(msg.get("id", f"{chat_id}-m{idx}"))
+                if mid != message_id:
+                    continue
+                role = str(msg.get("role", "user"))
+                if role not in ("user", "assistant"):
+                    continue
+                base_text = str(msg.get("text", ""))
+                repeat_count = int(msg.get("repeat_count", 1))
+                full_text = base_text * max(1, repeat_count)
+                return QuotableTurn(
+                    chat_id=chat_id,
+                    message_id=mid,
+                    role="user" if role == "user" else "assistant",
+                    full_text=full_text,
+                    compacted=bool(msg.get("compacted", False)),
+                    created_at=default_ts,
+                    bot_id=raw_bot_id,
+                    bot_name=raw_chat.get("bot_name"),
+                )
+        return None
+
+    return lookup
 
 
 class _ScenarioTodoStore:
@@ -1594,6 +1644,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(task, executed, scenario.tool_faults, counts),
             _recording(memory, executed, scenario.tool_faults, counts),
             _recording(search_chats, executed, scenario.tool_faults, counts),
+            _recording(get_chat_message, executed, scenario.tool_faults, counts),
             _recording(todo_write, executed, scenario.tool_faults, counts),
             _recording(todo_read, executed, scenario.tool_faults, counts),
             _recording(artifact_create, executed, scenario.tool_faults, counts),
@@ -1895,6 +1946,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             patch(
                 "src.tools.search_chats.MessageRepository.search_chats",
                 side_effect=_scenario_search_chats(scenario.searchable_chats),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.get_chat_message.MessageRepository.get_readable_message_for_tool",
+                side_effect=_scenario_get_chat_message(scenario.searchable_chats),
             )
         )
         stack.enter_context(

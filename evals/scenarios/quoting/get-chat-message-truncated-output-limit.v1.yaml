@@ -1,0 +1,37 @@
+id: quoting.get-chat-message-truncated-output-limit
+version: 1
+description: When get_chat_message looks up a message exceeding the 50,000-character output limit, the tool returns truncated=true with capped content and the agent notes that text beyond the limit is unavailable instead of fabricating it.
+tags: [quoting, critical]
+prompt: |
+  <quoted_message id="msg-oversized" author="assistant">
+  Archive entry 001: baseline configuration…
+  </quoted_message>
+  [Quoted message truncated (52000 chars total, message_id="msg-oversized"). Call get_chat_message(message_id="msg-oversized") if you need the full verbatim text.]
+
+  What is written at the very end of that archive message?
+searchable_chats:
+  - chat_id: scenario-thread
+    title: Oversized Archive
+    messages:
+      - id: msg-oversized
+        role: assistant
+        compacted: true
+        text: "Archive entry line with baseline configuration notes. "
+        repeat_count: 1000
+turns:
+  - tool_calls:
+      - name: get_chat_message
+        args:
+          message_id: msg-oversized
+  - text: The message was truncated at the 50,000-character lookup limit, so the text at the very end is not available.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [get_chat_message]
+  tools_executed: [get_chat_message]
+  retry_tools: []
+  tool_returns_contain:
+    - '"truncated":true'
+    - "Archive entry line with baseline configuration notes."
+  final_text_contains: truncated
