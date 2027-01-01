@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
 from collections.abc import Collection, Iterable, Mapping
+from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
+from pydantic import BaseModel
+from pydantic_ai.messages import BinaryContent, ToolReturn
 
+from src.core.json_truncation import (
+    dump_json,
+    truncate_json_text,
+    truncate_json_value,
+    truncate_plain_text,
+)
+from src.core.secret_scrub import expand_secret_needles
 from src.core.secrets import (
     SecretDecryptionError,
     decrypt_secret_mapping,
@@ -25,7 +36,6 @@ _MAX_SLUG_LENGTH = 32
 _FALLBACK_MASK = "••••"
 _MAX_ERROR_CHARS = 500
 _REDACTED = "[REDACTED]"
-_MIN_FREEFORM_SCRUB_LEN = 4
 
 _SECRET_QUERY_WORDS = frozenset(
     {
@@ -186,9 +196,40 @@ def config_hash_for_server(
     return hashlib.sha256(encoded).hexdigest()
 
 
+_PUBLIC_PROTOCOL_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "origin",
+        "pragma",
+        "referer",
+        "user-agent",
+        "x-requested-with",
+    }
+)
+
+
 def collect_secret_values(headers: Mapping[str, str]) -> tuple[str, ...]:
-    """Collect decrypted header values so error formatters can scrub them."""
-    return tuple(val for val in headers.values() if val)
+    """Collect decrypted secret header values so error and result scrubbers can
+    redact them without corrupting public protocol headers like `Accept`."""
+    return tuple(
+        val
+        for key, val in headers.items()
+        if val and key.strip().lower() not in _PUBLIC_PROTOCOL_HEADERS
+    )
+
+
+def _scrub_text_with_needles(text: str, needles: tuple[str, ...]) -> str:
+    if not text or not needles:
+        return text
+    scrubbed = text
+    for needle in needles:
+        if needle in scrubbed:
+            scrubbed = scrubbed.replace(needle, _REDACTED)
+    return scrubbed
 
 
 def scrub_secrets(text: str, secrets: Iterable[str]) -> str:
@@ -196,37 +237,85 @@ def scrub_secrets(text: str, secrets: Iterable[str]) -> str:
     byte/string forms used by HTTP libraries like `h11`) from `text`."""
     if not text:
         return text
-    candidates: set[str] = set()
-    for raw in secrets:
-        if not raw:
-            continue
-        # Quoted forms (`b'...'`, `'...'`) are safe to scrub regardless of length.
-        candidates.add(repr(raw.encode("utf-8")))
-        candidates.add(repr(raw))
-        stripped = raw.strip()
-        if stripped != raw and stripped:
-            candidates.add(repr(stripped.encode("utf-8")))
-            candidates.add(repr(stripped))
-        if len(raw) >= _MIN_FREEFORM_SCRUB_LEN:
-            candidates.add(raw)
-        if len(stripped) >= _MIN_FREEFORM_SCRUB_LEN:
-            candidates.add(stripped)
-        lowered = stripped.lower()
-        for scheme in ("bearer ", "basic "):
-            if lowered.startswith(scheme):
-                token = stripped[len(scheme) :].strip()
-                if token:
-                    candidates.add(repr(token.encode("utf-8")))
-                    candidates.add(repr(token))
-                    if len(token) >= _MIN_FREEFORM_SCRUB_LEN:
-                        candidates.add(token)
-    if not candidates:
-        return text
-    scrubbed = text
-    for needle in sorted(candidates, key=len, reverse=True):
-        if needle in scrubbed:
-            scrubbed = scrubbed.replace(needle, _REDACTED)
-    return scrubbed
+    return _scrub_text_with_needles(text, expand_secret_needles(secrets))
+
+
+def _scrub_value(value: Any, needles: tuple[str, ...], seen: set[int]) -> Any:
+    if isinstance(value, str):
+        return _scrub_text_with_needles(value, needles)
+    if value is None or isinstance(value, (bool, int, float, bytes, bytearray)):
+        return value
+    obj_id = id(value)
+    if obj_id in seen:
+        return value
+    if isinstance(value, dict):
+        seen.add(obj_id)
+        try:
+            out: dict[Any, Any] = {}
+            for k, v in value.items():
+                scrubbed_k = _scrub_value(k, needles, seen)
+                scrubbed_v = _scrub_value(v, needles, seen)
+                if scrubbed_k in out and isinstance(scrubbed_k, str):
+                    suffix = 2
+                    candidate = f"{scrubbed_k}_{suffix}"
+                    while candidate in out:
+                        suffix += 1
+                        candidate = f"{scrubbed_k}_{suffix}"
+                    scrubbed_k = candidate
+                out[scrubbed_k] = scrubbed_v
+            return out
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, list):
+        seen.add(obj_id)
+        try:
+            return [_scrub_value(item, needles, seen) for item in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, tuple):
+        seen.add(obj_id)
+        try:
+            scrubbed_items = [_scrub_value(item, needles, seen) for item in value]
+            if hasattr(value, "_fields"):
+                return type(value)(*scrubbed_items)
+            return tuple(scrubbed_items)
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, BaseModel):
+        seen.add(obj_id)
+        try:
+            updates: dict[str, Any] = {}
+            for field_name in type(value).model_fields:
+                current = getattr(value, field_name)
+                scrubbed = _scrub_value(current, needles, seen)
+                if scrubbed is not current:
+                    updates[field_name] = scrubbed
+            return value.model_copy(update=updates) if updates else value
+        finally:
+            seen.discard(obj_id)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        seen.add(obj_id)
+        try:
+            updates = {}
+            for dc_field in dataclasses.fields(value):
+                if not dc_field.init:
+                    continue
+                current = getattr(value, dc_field.name)
+                scrubbed = _scrub_value(current, needles, seen)
+                if scrubbed is not current:
+                    updates[dc_field.name] = scrubbed
+            return dataclasses.replace(value, **updates) if updates else value
+        finally:
+            seen.discard(obj_id)
+    return value
+
+
+def scrub_tool_result(value: Any, secrets: Iterable[str]) -> Any:
+    """Recursively scrub decrypted secret values from an MCP tool return value."""
+    needles = expand_secret_needles(secrets)
+    if not needles:
+        return value
+    return _scrub_value(value, needles, set())
 
 
 def format_mcp_error(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
@@ -242,3 +331,194 @@ def format_mcp_error(exc: BaseException, *, secrets: Iterable[str] = ()) -> str:
 
 def encrypt_oauth_blob(server_id: str, plaintext: str) -> str:
     return encrypt_secret(plaintext, context=f"mcp:{server_id}:oauth")
+
+
+def truncate_mcp_text(text: str, *, max_chars: int) -> str:
+    """Clip an oversized MCP text payload so the result (including its
+    truncation marker) fits within `max_chars`.
+
+    When `text` is a serialized JSON object or array, performs structure-aware
+    JSON truncation so syntax, top-level keys, and pagination cursors remain
+    intact.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    shrunk_json = truncate_json_text(text, max_chars=max_chars)
+    if shrunk_json is not None:
+        return shrunk_json
+    return truncate_plain_text(text, max_chars=max_chars)
+
+
+def truncate_mcp_output(result: Any, *, max_chars: int) -> Any:
+    """Bound an MCP tool return payload before it enters SSE or model history.
+
+    Returns small payloads unchanged (preserving structured dicts/lists and
+    `ToolReturn` objects) and uses structure-aware JSON truncation on oversized
+    dicts/lists so pagination cursors, top-level metadata keys, and valid JSON
+    structure survive.
+    """
+    if max_chars <= 0 or result is None:
+        return result
+    if isinstance(result, str):
+        return truncate_mcp_text(result, max_chars=max_chars)
+    if isinstance(result, BinaryContent):
+        if len(result.data) <= max_chars:
+            return result
+        notice = (
+            f"[truncated binary MCP output ({len(result.data)} bytes, "
+            f"media_type={result.media_type}); narrow your query or fetch specific range]"
+        )
+        return notice[:max_chars] if len(notice) > max_chars else notice
+    if isinstance(result, ToolReturn):
+        new_value = truncate_mcp_output(result.return_value, max_chars=max_chars)
+        new_content = (
+            truncate_mcp_output(result.content, max_chars=max_chars)
+            if result.content is not None
+            else None
+        )
+        if new_value is result.return_value and new_content is result.content:
+            return result
+        return ToolReturn(
+            return_value=new_value,
+            content=new_content,
+            metadata=result.metadata,
+        )
+    if isinstance(result, list) and any(
+        isinstance(item, BinaryContent) for item in result
+    ):
+        exhausted_notice = "[truncated remaining MCP output items; narrow your query or fetch specific range]"
+        remaining = max_chars
+        bounded_items: list[Any] = []
+        changed = False
+        for idx, item in enumerate(result):
+            has_more = idx < len(result) - 1
+            notice_reserve = (
+                min(len(exhausted_notice), max_chars) if has_more else 0
+            )
+            if remaining <= notice_reserve:
+                clipped = (
+                    exhausted_notice[:remaining]
+                    if remaining > 0
+                    else exhausted_notice[:max_chars]
+                )
+                if clipped and remaining > 0:
+                    bounded_items.append(clipped)
+                elif not bounded_items and clipped:
+                    bounded_items.append(clipped)
+                changed = True
+                break
+            item_budget = remaining - notice_reserve
+            bounded = truncate_mcp_output(item, max_chars=item_budget)
+            if bounded is not item:
+                changed = True
+            bounded_items.append(bounded)
+            if isinstance(bounded, BinaryContent):
+                remaining -= len(bounded.data)
+            elif isinstance(bounded, str):
+                remaining -= len(bounded)
+            else:
+                remaining -= len(dump_json(bounded))
+        return bounded_items if changed else result
+    if isinstance(result, (Mapping, list, tuple)):
+        serialized = dump_json(result)
+        if len(serialized) <= max_chars:
+            return result
+        shrunk = truncate_json_value(result, max_chars=max_chars)
+        if shrunk is not None:
+            return shrunk
+        return truncate_plain_text(serialized, max_chars=max_chars)
+    rendered = str(result)
+    if len(rendered) <= max_chars:
+        return result
+    return truncate_plain_text(rendered, max_chars=max_chars)
+
+
+# Reserve room for `<untrusted_data ...>...</untrusted_data>` wrapper tags and
+# delimiter escaping so `bound_tool_outputs` does not re-clip valid framed JSON.
+_UNTRUSTED_FRAME_HEADROOM_CHARS = 512
+
+
+def finalize_mcp_tool_result(
+    result: Any,
+    *,
+    tool_name: str,
+    secrets: tuple[str, ...],
+    max_output_chars: int | None,
+) -> Any:
+    """Scrub secrets, cap size, frame untrusted MCP output, and preserve failure metadata."""
+    from src.core.run_limits import default_compaction_limits
+    from src.core.untrusted import (
+        bound_framed_untrusted,
+        frame_untrusted_value,
+        mapping_indicates_failure,
+    )
+
+    scrubbed = scrub_tool_result(result, secrets)
+    failure_source = (
+        scrubbed.return_value if isinstance(scrubbed, ToolReturn) else scrubbed
+    )
+    was_failure = mapping_indicates_failure(failure_source)
+    if max_output_chars is not None:
+        limit = max_output_chars
+        total_limit = max_output_chars
+    else:
+        default_max = default_compaction_limits().tool_output_max_chars
+        total_limit = default_max
+        limit = (
+            max(1, default_max - _UNTRUSTED_FRAME_HEADROOM_CHARS)
+            if default_max > _UNTRUSTED_FRAME_HEADROOM_CHARS
+            else default_max
+        )
+    bounded = truncate_mcp_output(scrubbed, max_chars=limit)
+    framed = frame_untrusted_value(bounded, source="mcp_tool", label=tool_name)
+    framed = bound_framed_untrusted(framed, max_chars=total_limit)
+    if was_failure:
+        if isinstance(framed, ToolReturn):
+            meta = framed.metadata
+            if not (isinstance(meta, Mapping) and meta.get("tool_succeeded") is False):
+                merged_meta = (
+                    {**meta, "tool_succeeded": False}
+                    if isinstance(meta, Mapping)
+                    else {"tool_succeeded": False}
+                )
+                return ToolReturn(
+                    return_value=framed.return_value,
+                    content=framed.content,
+                    metadata=merged_meta,
+                )
+            return framed
+        return ToolReturn(return_value=framed, metadata={"tool_succeeded": False})
+    return framed
+
+
+def format_mcp_retry_message(
+    exc: BaseException,
+    *,
+    tool_name: str,
+    secrets: tuple[str, ...],
+    is_read_only: bool,
+) -> str:
+    """Format a scrubbed, untrusted-framed `ModelRetry` message for an MCP tool error."""
+    from src.core.untrusted import frame_untrusted_value
+
+    redacted = format_mcp_error(exc, secrets=secrets)
+    framed_error = frame_untrusted_value(
+        redacted, source="mcp_tool", label=tool_name
+    )
+    if is_read_only:
+        guidance = (
+            "Read the error carefully, fix any missing or invalid arguments, "
+            "and call the tool again with corrected arguments (do not repeat "
+            "the same invalid arguments), use a different tool, or tell the "
+            "user what went wrong."
+        )
+    else:
+        guidance = (
+            "Read the error carefully. If it rejected missing or invalid "
+            "arguments before making changes, fix the arguments and call the "
+            "tool again (do not repeat the same invalid arguments). If the "
+            "call may have already changed data, check the current state "
+            "before repeating it, use a different tool, or tell the user "
+            "what went wrong."
+        )
+    return f"MCP tool {tool_name!r} returned an error: {framed_error}. {guidance}"

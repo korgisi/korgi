@@ -87,7 +87,9 @@ def main() -> None:
     settings = load_settings()
     configure_logging(settings.log_level, log_file=resolve_log_file(settings.log_file))
     configure_models(
-        default_model=settings.default_model, small_model=settings.small_model
+        default_model=settings.default_model,
+        small_model=settings.small_model,
+        retrieval_model=settings.retrieval_model,
     )
     configure_openrouter_provider_sort(settings.openrouter_provider_sort)
     configure_reasoning_effort(settings.openrouter_reasoning_effort)
@@ -109,7 +111,7 @@ def main() -> None:
     )
     configure_storage(S3Storage.from_settings(settings))
     upgrade_to_head()
-    run_engine = RunEngine()
+    run_engine = RunEngine(max_concurrent_runs=settings.max_concurrent_runs)
     app = create_app(
         settings,
         scheduler=build_scheduler(run_engine),

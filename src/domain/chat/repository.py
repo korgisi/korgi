@@ -1,8 +1,10 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
+from src.core.run_rate_limit import record_deleted_daily_spend
 from src.db.engine import session_scope
 from src.db.models import Chat, ChatRun
 from src.domain.chat.state_queries import build_chat_state_subqueries
@@ -176,11 +178,26 @@ class ChatRepository:
             )
             if owned is None:
                 return False
+            # Preserve today's UTC provider spend before deleting the chat's
+            # runs so deleting completed chats cannot bypass the daily cap.
+            today = datetime.now(UTC).date()
+            day_start = datetime.combine(today, datetime.min.time())
+            day_end = datetime.combine(today + timedelta(days=1), datetime.min.time())
+            deleted_today_spend = await session.scalar(
+                select(func.coalesce(func.sum(ChatRun.provider_cost_usd), 0)).where(
+                    ChatRun.chat_id == chat_id,
+                    ChatRun.user_id == user_id,
+                    ChatRun.started_at >= day_start,
+                    ChatRun.started_at < day_end,
+                )
+            )
             # Messages cascade with the chat; its runs are deleted explicitly
             # because `chat_run.chat_id` only sets null.
             await session.execute(delete(ChatRun).where(ChatRun.chat_id == chat_id))
             await session.execute(delete(Chat).where(Chat.id == chat_id))
-            return True
+        if deleted_today_spend:
+            record_deleted_daily_spend(user_id, today, Decimal(str(deleted_today_spend)))
+        return True
 
     @staticmethod
     async def branch(

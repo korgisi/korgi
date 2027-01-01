@@ -13,6 +13,7 @@ mcp_servers:
   - id: srv-linear
     slug: linear
     name: Linear
+    approval_policy: allow
     tools:
       - name: create_issue
         description: Create a Linear issue

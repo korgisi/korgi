@@ -83,6 +83,7 @@ PUSH_ENVIRONMENTS = ("sandbox", "production")
 MCP_TRANSPORTS = ("streamable_http",)
 MCP_AUTH_TYPES = ("none", "headers", "oauth")
 MCP_AUTH_STATES = ("none", "authenticated", "needs_auth")
+MCP_APPROVAL_POLICIES = ("auto", "allow", "ask")
 ARTIFACT_KINDS = ("html", "svg", "markdown", "mermaid", "code")
 ARTIFACT_MAX_CONTENT_CHARS = 500_000
 
@@ -139,6 +140,8 @@ class User(TimestampsMixin, Base):
     # Nullable per-turn/per-run limit overrides; null falls back to server Settings defaults.
     run_max_steps: Mapped[int | None] = mapped_column(Integer)
     run_max_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8))
+    # Nullable multimodal attachment retrieval model override; null falls back to server Settings.retrieval_model.
+    retrieval_model: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         CheckConstraint(
@@ -179,6 +182,9 @@ class Bot(TimestampsMixin, Base):
     avatar: Mapped[str | None] = mapped_column(Text)
     persona: Mapped[str | None] = mapped_column(Text)
     default_model_id: Mapped[str | None] = mapped_column(Text)
+    approved_mcp_server_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
 
     __table_args__ = (
         Index(
@@ -230,6 +236,9 @@ class Chat(TimestampsMixin, Base):
     # lists and are deleted by the maintenance job.
     is_incognito: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false"
+    )
+    approved_mcp_server_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
 
     messages: Mapped[list["Message"]] = relationship(back_populates="chat")
@@ -818,6 +827,9 @@ class McpServer(TimestampsMixin, Base):
     oauth_generation: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    approval_policy: Mapped[str] = mapped_column(
+        String, nullable=False, default="auto", server_default="auto"
+    )
     last_error: Mapped[str | None] = mapped_column(Text)
 
     tools: Mapped[list["McpToolConfig"]] = relationship(
@@ -830,13 +842,18 @@ class McpServer(TimestampsMixin, Base):
         CheckConstraint(
             _in_list("auth_state", MCP_AUTH_STATES), name="auth_state_check"
         ),
+        CheckConstraint(
+            _in_list("approval_policy", MCP_APPROVAL_POLICIES),
+            name="approval_policy_check",
+        ),
         UniqueConstraint("user_id", "slug", name="mcp_server_user_id_slug_key"),
         Index("mcp_server_user_id_idx", "user_id"),
     )
 
 
 class McpToolConfig(TimestampsMixin, Base):
-    """Per-tool enable/disable override and cached description for an MCP server."""
+    """Per-tool enable/disable override, cached description, and schema-drift
+    tracking for an MCP server."""
 
     __tablename__ = "mcp_tool_config"
 
@@ -849,6 +866,36 @@ class McpToolConfig(TimestampsMixin, Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    # True while currently advertised in `tools/list`. Retained as `false` when
+    # a tool disappears so omitting and re-adding a tool cannot reset its
+    # approved `definition_hash` baseline.
+    discovered: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    # SHA-256 of the last approved canonical tool definition (`name`,
+    # `description`, `inputSchema`, `readOnlyHint`). Null on legacy rows until
+    # first discovery baselines them.
+    definition_hash: Mapped[str | None] = mapped_column(Text)
+    # Last approved `readOnlyHint` annotation for drift comparison.
+    read_only_hint: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # Latest observed `readOnlyHint` / `destructiveHint` annotations for UI display.
+    read_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    destructive: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # True when a subsequent `tools/list` mutated the tool's definition
+    # (description, `readOnlyHint`, or `inputSchema`) since approval.
+    schema_drifted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    drift_reason: Mapped[str | None] = mapped_column(Text)
+    pending_definition_hash: Mapped[str | None] = mapped_column(Text)
+    pending_description: Mapped[str | None] = mapped_column(Text)
+    pending_read_only_hint: Mapped[bool | None] = mapped_column(Boolean)
 
     server: Mapped[McpServer] = relationship(back_populates="tools")
 

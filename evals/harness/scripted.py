@@ -105,12 +105,14 @@ class ScriptedModel(Model):
         *,
         on_request: Callable[[list[ModelMessage]], None] | None = None,
         on_instructions: Callable[[str], None] | None = None,
+        on_tool_defs: Callable[[list[Any]], None] | None = None,
     ) -> None:
         super().__init__()
         self._turns = list(turns)
         self._index = 0
         self._on_request = on_request
         self._on_instructions = on_instructions
+        self._on_tool_defs = on_tool_defs
         self.calls: int = 0
         self.instructions_seen: list[str] = []
 
@@ -129,6 +131,8 @@ class ScriptedModel(Model):
         self.instructions_seen.append(instructions)
         if self._on_instructions is not None:
             self._on_instructions(instructions)
+        if self._on_tool_defs is not None:
+            self._on_tool_defs(list(model_request_parameters.function_tools))
 
     @property
     def model_name(self) -> str:

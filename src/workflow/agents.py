@@ -25,9 +25,11 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_skills import SkillsCapability
 
 from src.core.chat_model import (
+    DEFAULT_RETRIEVAL_MODEL_ID,
     default_chat_model,
     openrouter_model_settings,
     small_model,
+    to_openrouter_model,
 )
 from src.core.config import SKILLS_DIR
 from src.core.openui import supports_openui
@@ -37,7 +39,7 @@ from src.workflow import prompts
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.tool_errors import ToolErrorRepair
 
-RETRIEVAL_MODEL = "openrouter:~google/gemini-flash-latest"
+RETRIEVAL_MODEL = to_openrouter_model(DEFAULT_RETRIEVAL_MODEL_ID)
 
 
 async def _current_datetime_with_timezone_prompt(ctx: RunContext[RunDeps]) -> str:
@@ -101,6 +103,10 @@ async def hide_incognito_tools(
         hidden.update(OPENUI_ONLY_TOOLS)
     if ctx.deps.mcp_registry is None:
         hidden.update(LAZY_MCP_ONLY_TOOLS)
+    from src.tools import http_allowlist  # deferred to avoid circular import
+
+    if not http_allowlist.ALLOWED_HOSTS:
+        hidden.add("generic_http_fetch")
     if hidden:
         return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
     return tool_defs

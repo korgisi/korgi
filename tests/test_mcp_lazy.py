@@ -212,6 +212,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             ],
         )
         server = make_mcp_server(server_id="srv-lin", name="Linear", slug="linear")
+        server.approval_policy = "allow"
         pool = McpConnectionPool(client_factory=lambda _s, _h: client)
         mcp_ctx = await load_pool_for_servers(pool, [server])
 
@@ -365,6 +366,7 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
             headers=encrypted_headers,
             disabled_tools=["DeleteIssue"],
         )
+        server.approval_policy = "allow"
         pool = McpConnectionPool(
             client_factory=lambda _s, _h: client,
             eager_tool_threshold=1,
@@ -546,8 +548,12 @@ class TestMcpLazyDiscoveryAndCaching(unittest.IsolatedAsyncioTestCase):
                 arguments={"query": "b"},
             ),
         )
-        self.assertTrue(res_a["ok"])
-        self.assertTrue(res_b["ok"])
+        self.assertIsInstance(res_a, str)
+        self.assertIsInstance(res_b, str)
+        self.assertIn('source="mcp_tool" label="mcp__parallel__search">', res_a)
+        self.assertIn('"ok": true', res_a)
+        self.assertIn('source="mcp_tool" label="mcp__parallel__extract">', res_b)
+        self.assertIn('"ok": true', res_b)
         self.assertEqual((client.enters, client.exits), (2, 1))
         self.assertTrue(client.is_running)
 

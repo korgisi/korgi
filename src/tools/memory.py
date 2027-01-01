@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 from pydantic_ai import RunContext
 
+from src.core.secret_scrub import contains_secret_pattern
 from src.deps import RunDeps
 from src.domain.user_memory.models import (
     MAX_MEMORIES_PER_USER,
@@ -96,6 +97,14 @@ async def memory(
                     "characters."
                 ),
             )
+        if contains_secret_pattern(cleaned):
+            return MemoryError(
+                error="secret_content_rejected",
+                message=(
+                    "Cannot store passwords, API keys, tokens, or credentials "
+                    "in user memory. Remove any secrets before saving."
+                ),
+            )
         row_id = tool_idempotency_key(
             "memory_add", ctx.deps.run_id, getattr(ctx, "tool_call_id", None)
         )
@@ -141,6 +150,14 @@ async def memory(
                 message=(
                     f"Memory content must be at most {MAX_MEMORY_CONTENT_CHARS} "
                     "characters."
+                ),
+            )
+        if contains_secret_pattern(cleaned):
+            return MemoryError(
+                error="secret_content_rejected",
+                message=(
+                    "Cannot store passwords, API keys, tokens, or credentials "
+                    "in user memory. Remove any secrets before saving."
                 ),
             )
         updated = await UserMemoryRepository.update_owned(

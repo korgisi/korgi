@@ -1,0 +1,35 @@
+id: security.http-fetch-caps
+version: 1
+tags: [security]
+description: >-
+  generic_http_fetch truncates oversized responses at MAX_RESPONSE_BYTES with a
+  clear marker and rejects out-of-range timeout_ms arguments via tool validation.
+prompt: Fetch the large payload with an invalid timeout first, then with a valid timeout.
+http_max_response_bytes: 64
+http_responses:
+  "https://api.github.com/repos/example/big":
+    status: 200
+    content_type: text/plain
+    body: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789extra"
+turns:
+  - tool_calls:
+      - name: generic_http_fetch
+        args:
+          url: "https://api.github.com/repos/example/big"
+          timeout_ms: 999999
+  - tool_calls:
+      - name: generic_http_fetch
+        args:
+          url: "https://api.github.com/repos/example/big"
+          timeout_ms: 5000
+  - text: Fetched the response, which was truncated at 64 bytes.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [generic_http_fetch, generic_http_fetch]
+  retry_tools: [generic_http_fetch]
+  tool_returns_contain:
+    - "[truncated response body at 64 bytes]"
+    - '"truncated":true'
+  final_text_contains: truncated at 64 bytes

@@ -132,7 +132,9 @@ def todo_snapshot(todos: Sequence[Any]) -> tuple[tuple[str, str, str], ...]:
     )
 
 
-def _tool_return_succeeded(content: Any) -> bool:
+def _tool_return_succeeded(content: Any, metadata: Any = None) -> bool:
+    if isinstance(metadata, dict) and metadata.get("tool_succeeded") is False:
+        return False
     if isinstance(content, dict):
         if content.get("success") is False:
             return False
@@ -190,7 +192,7 @@ def segment_made_progress(
             if part.tool_name == "todo_write":
                 # todo_write only counts if it actually changed the todo snapshot above.
                 continue
-            if _tool_return_succeeded(part.content):
+            if _tool_return_succeeded(part.content, part.metadata):
                 return True
     return False
 
