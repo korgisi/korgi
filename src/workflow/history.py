@@ -20,6 +20,8 @@ from dataclasses import replace
 from typing import Any
 
 from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -44,9 +46,101 @@ INTERRUPTED_TOOL_MESSAGE = (
 )
 
 
+def _binary_placeholder(item: BinaryContent) -> dict[str, Any]:
+    return {
+        "omittedBinary": True,
+        "mediaType": item.media_type,
+        "sizeBytes": len(item.data),
+    }
+
+
+def _strip_binary_value(value: Any) -> tuple[Any, bool]:
+    """Recursively replace `BinaryContent` and raw byte buffers with compact
+    metadata placeholders. Returns `(cleaned_value, changed)`."""
+    if isinstance(value, BinaryContent):
+        return _binary_placeholder(value), True
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {
+            "omittedBinary": True,
+            "mediaType": "application/octet-stream",
+            "sizeBytes": len(value),
+        }, True
+    if isinstance(value, list):
+        changed = False
+        cleaned_list: list[Any] = []
+        for item in value:
+            cleaned_item, item_changed = _strip_binary_value(item)
+            cleaned_list.append(cleaned_item)
+            changed = changed or item_changed
+        return (cleaned_list, True) if changed else (value, False)
+    if isinstance(value, tuple):
+        changed = False
+        cleaned_items: list[Any] = []
+        for item in value:
+            cleaned_item, item_changed = _strip_binary_value(item)
+            cleaned_items.append(cleaned_item)
+            changed = changed or item_changed
+        return (tuple(cleaned_items), True) if changed else (value, False)
+    if isinstance(value, dict):
+        changed = False
+        cleaned_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            cleaned_item, item_changed = _strip_binary_value(item)
+            cleaned_dict[key] = cleaned_item
+            changed = changed or item_changed
+        return (cleaned_dict, True) if changed else (value, False)
+    return value, False
+
+
+def strip_binary_parts(message: ModelMessage) -> ModelMessage:
+    """Remove raw binary/base64 payloads from a `ModelMessage` before it is
+    serialised to Postgres `message.content` JSONB.
+
+    Generated files are persisted to S3 (`generated/{uuid}`) and referenced via
+    `metadata.files`; raw bytes must never land in `message.content`.
+    """
+    if isinstance(message, ModelResponse):
+        if not any(isinstance(part, FilePart) for part in message.parts):
+            return message
+        filtered = [part for part in message.parts if not isinstance(part, FilePart)]
+        return replace(message, parts=filtered)
+
+    if isinstance(message, ModelRequest):
+        changed = False
+        new_parts: list[Any] = []
+        for part in message.parts:
+            if isinstance(part, ToolReturnPart):
+                cleaned_content, content_changed = _strip_binary_value(part.content)
+                if content_changed:
+                    new_parts.append(replace(part, content=cleaned_content))
+                    changed = True
+                    continue
+            elif isinstance(part, UserPromptPart):
+                content = part.content
+                if (
+                    not isinstance(content, str)
+                    and isinstance(content, Sequence)
+                    and any(isinstance(item, BinaryContent) for item in content)
+                ):
+                    cleaned_user_items = [
+                        f"[omitted binary: {item.media_type}]"
+                        if isinstance(item, BinaryContent)
+                        else item
+                        for item in content
+                    ]
+                    new_parts.append(replace(part, content=cleaned_user_items))
+                    changed = True
+                    continue
+            new_parts.append(part)
+        return replace(message, parts=new_parts) if changed else message
+
+    return message
+
+
 def dump_model_message(message: ModelMessage) -> dict[str, Any]:
-    """`message.content` for one `ModelMessage`."""
-    return ModelMessagesTypeAdapter.dump_python([message], mode="json")[0]
+    """`message.content` for one `ModelMessage` (always free of raw binary)."""
+    sanitized = strip_binary_parts(message)
+    return ModelMessagesTypeAdapter.dump_python([sanitized], mode="json")[0]
 
 
 def load_model_message(content: dict[str, Any]) -> ModelMessage:

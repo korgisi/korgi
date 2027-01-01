@@ -1278,6 +1278,23 @@ class ChatRunRepository:
             if assistant_message_id is not None:
                 for message in run.assistant_messages:
                     await ChatRunRepository._insert_message(session, run, message, now)
+                assistant_file_keys = tuple(
+                    dict.fromkeys(
+                        key
+                        for message in run.assistant_messages
+                        for key in message.file_keys
+                    )
+                )
+                if assistant_file_keys:
+                    await session.execute(
+                        update(File)
+                        .where(
+                            File.chat_id == run.chat_id,
+                            File.s3_key.in_(assistant_file_keys),
+                            File.message_id.is_(None),
+                        )
+                        .values(message_id=assistant_message_id)
+                    )
                 if run.scheduled_job_ids:
                     await session.execute(
                         update(ScheduledJob)
