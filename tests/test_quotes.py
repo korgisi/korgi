@@ -213,16 +213,25 @@ class TestGetChatMessageTool(unittest.IsolatedAsyncioTestCase):
 
 class TestRunsServiceQuoteValidation(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_unknown_or_cross_chat_quote_id(self) -> None:
-        engine = SimpleNamespace(start=AsyncMock())
+        engine = SimpleNamespace(
+            start=AsyncMock(), active_for_chat=lambda *args, **kwargs: None
+        )
         service = RunsService(engine)
         body = SendMessageRequest(
             message=UiMessage(id="u-1", parts=[{"type": "text", "text": "Hi"}]),
             reply_to_message_id="msg-other-chat",
         )
-        with patch(
-            "src.api.services.runs.MessageRepository.get_quotable_turn",
-            new=AsyncMock(return_value=None),
-        ), self.assertRaises(ApiError) as ctx:
+        with (
+            patch(
+                "src.api.services.runs.MessageRepository.get_by_id",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.api.services.runs.MessageRepository.get_quotable_turn",
+                new=AsyncMock(return_value=None),
+            ),
+            self.assertRaises(ApiError) as ctx,
+        ):
             await service.send("chat-1", "user-1", body, timezone="UTC")
         self.assertEqual(ctx.exception.code, ApiErrorCode.BAD_REQUEST)
         engine.start.assert_not_awaited()
@@ -230,11 +239,14 @@ class TestRunsServiceQuoteValidation(unittest.IsolatedAsyncioTestCase):
     async def test_attaches_server_validated_quote_and_strips_client_spoof(self) -> None:
         captured_jobs = []
 
-        async def fake_start(job):
+        async def fake_start(job, **_kwargs):
             captured_jobs.append(job)
             return StartResult("duplicate")
 
-        engine = SimpleNamespace(start=AsyncMock(side_effect=fake_start))
+        engine = SimpleNamespace(
+            start=AsyncMock(side_effect=fake_start),
+            active_for_chat=lambda *args, **kwargs: None,
+        )
         service = RunsService(engine)
         body = SendMessageRequest(
             message=UiMessage(
@@ -250,9 +262,15 @@ class TestRunsServiceQuoteValidation(unittest.IsolatedAsyncioTestCase):
             reply_to_message_id="msg-1",
         )
         turn = _make_turn(message_id="msg-1", full_text="Authentic server text")
-        with patch(
-            "src.api.services.runs.MessageRepository.get_quotable_turn",
-            new=AsyncMock(return_value=turn),
+        with (
+            patch(
+                "src.api.services.runs.MessageRepository.get_by_id",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "src.api.services.runs.MessageRepository.get_quotable_turn",
+                new=AsyncMock(return_value=turn),
+            ),
         ):
             await service.send("chat-1", "user-1", body, timezone="UTC")
 

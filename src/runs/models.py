@@ -14,7 +14,14 @@ from src.runs.broadcaster import RunBroadcaster
 RunKind = Literal["chat", "scheduled_job", "goal"]
 QueueMode = Literal["steer", "queue"]
 StartKind = Literal[
-    "started", "attached", "duplicate", "busy", "queued", "resumed", "answered"
+    "started",
+    "attached",
+    "duplicate",
+    "busy",
+    "queued",
+    "resumed",
+    "answered",
+    "concurrency_limit",
 ]
 ResumeKind = Literal["resumed", "attached", "not_found", "not_resumable", "busy"]
 AnswerKind = Literal[
@@ -104,6 +111,9 @@ class RunJob(BaseModel):
     prompt: str | None = None
     quote: QuoteContext | None = None
     client_capabilities: tuple[str, ...] = ()
+    # Optional cap on total active runs across the engine; enforced atomically
+    # right before registering a new run.
+    max_concurrent_runs: int | None = None
 
 
 class ThreadBusy(Exception):

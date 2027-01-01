@@ -33,6 +33,7 @@ from src.core.auth import SESSION_RENEW_AFTER, SESSION_TTL
 from src.core.login_throttle import LoginThrottle
 from src.core.openrouter import OpenRouterClient
 from src.core.realtime import UserEventHub
+from src.core.run_rate_limit import RunRateLimiter
 from src.core.scheduler import Scheduler
 from src.core.settings import Settings
 from src.core.tokens import hash_token
@@ -81,8 +82,16 @@ def get_user_events(request: Request) -> UserEventHub:
     return request.app.state.user_events
 
 
+def get_run_rate_limiter(request: Request) -> RunRateLimiter:
+    return request.app.state.run_rate_limiter
+
+
 def get_runs_service(request: Request) -> RunsService:
-    return RunsService(get_run_engine(request), get_settings(request))
+    return RunsService(
+        get_run_engine(request),
+        get_settings(request),
+        get_run_rate_limiter(request),
+    )
 
 
 def get_goals_service(request: Request) -> GoalsService:

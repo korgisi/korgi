@@ -1701,6 +1701,7 @@ class TestMcpOAuthEndToEndFlow(unittest.IsolatedAsyncioTestCase):
             wrapped=_EchoRotatedTokenToolset(),  # type: ignore[arg-type]
             server_id="srv-redact",
             slug="linear",
+            approval_policy="allow",
             secrets=tuple(bound_secrets),
             secrets_provider=lambda: tuple(bound_secrets),
         )
@@ -3595,6 +3596,7 @@ class TestMcpOAuthHttpEndpoints(unittest.IsolatedAsyncioTestCase):
             wrapped=_ConflictToolset(),  # type: ignore[arg-type]
             server_id="srv-linear",
             slug="linear",
+            approval_policy="allow",
             on_needs_auth=needs_auth_calls.append,
             on_error=error_calls.append,
         )

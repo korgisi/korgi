@@ -1,0 +1,37 @@
+id: mcp.live-approval-parallel-sibling-scope
+version: 1
+description: Approving one MCP write call with chat scope auto-approves sibling pending calls to the same server in the same turn so both execute once.
+tags: [mcp, critical, human-in-the-loop]
+prompt: Create two Linear tickets in parallel.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ticket"
+turns:
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: Parallel ticket 1
+      - name: mcp__linear__create_issue
+        args:
+          title: Parallel ticket 2
+  - text: "Created both parallel tickets."
+answers:
+  - decision: allow
+    approved: true
+    scope: chat
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [mcp__linear__create_issue, mcp__linear__create_issue]
+  pending_request_kinds: [permission, permission]
+  final_text_contains: "Created both parallel tickets"

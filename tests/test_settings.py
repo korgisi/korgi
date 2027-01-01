@@ -438,6 +438,7 @@ class TestSettings(unittest.TestCase):
             defaults.compaction_limits.tool_output_max_chars,
             DEFAULT_TOOL_OUTPUT_MAX_CHARS,
         )
+        self.assertEqual(DEFAULT_TOOL_OUTPUT_MAX_CHARS, 100_000)
 
         blank = make(
             database_url="x",

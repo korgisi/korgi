@@ -25,6 +25,7 @@ from pydantic_ai.usage import RunUsage
 from evals.harness.scripted import ScriptedModel, ScriptedTurn
 from src.core.chat_model import (
     DEFAULT_CHAT_MODEL_ID,
+    DEFAULT_RETRIEVAL_MODEL_ID,
     DEFAULT_SMALL_MODEL_ID,
     configure_models,
 )
@@ -67,11 +68,11 @@ def _mock_openrouter_client(*, reasoning_ids: set[str]) -> OpenRouterClient:
                         ),
                     },
                     {
-                        "id": "~google/gemini-flash-latest",
+                        "id": DEFAULT_RETRIEVAL_MODEL_ID,
                         "context_length": 128000,
                         "supported_parameters": (
                             ["tools", "reasoning"]
-                            if "~google/gemini-flash-latest" in reasoning_ids
+                            if DEFAULT_RETRIEVAL_MODEL_ID in reasoning_ids
                             else ["tools"]
                         ),
                     },
@@ -204,7 +205,7 @@ class TestHelperAgentReasoningGating(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_retrieval_agent_gates_reasoning_on_capability(self) -> None:
-        client = _mock_openrouter_client(reasoning_ids={"~google/gemini-flash-latest"})
+        client = _mock_openrouter_client(reasoning_ids={DEFAULT_RETRIEVAL_MODEL_ID})
         self.addAsyncCleanup(client.aclose)
         configure_openrouter(client)
 
