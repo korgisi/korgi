@@ -25,6 +25,7 @@ class FileRepository:
         filename: str,
         media_type: str | None = None,
         size_bytes: int | None = None,
+        message_id: str | None = None,
     ) -> None:
         async with session_scope() as session:
             session.add(
@@ -32,6 +33,7 @@ class FileRepository:
                     s3_key=s3_key,
                     user_id=user_id,
                     chat_id=chat_id,
+                    message_id=message_id,
                     filename=filename,
                     media_type=media_type,
                     size_bytes=size_bytes,

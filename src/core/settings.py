@@ -21,6 +21,7 @@ from src.core.chat_model import (
     ReasoningEffort,
 )
 from src.core.config import PACKAGE_DIR, build_database_url
+from src.core.generated_files import DEFAULT_MAX_GENERATED_FILE_BYTES
 from src.core.run_limits import (
     DEFAULT_CHILD_MAX_COST_USD,
     DEFAULT_CHILD_MAX_STEPS,
@@ -101,6 +102,9 @@ class Settings(BaseSettings):
     )
     prune_protect_tokens: int = Field(default=DEFAULT_PRUNE_PROTECT_TOKENS, ge=0)
     tool_output_max_chars: int = Field(default=DEFAULT_TOOL_OUTPUT_MAX_CHARS, ge=1)
+    max_generated_file_bytes: int = Field(
+        default=DEFAULT_MAX_GENERATED_FILE_BYTES, ge=1
+    )
     admin_username: str = Field(min_length=1)
     admin_password: SecretStr | None = None
     admin_password_hash: SecretStr | None = None
@@ -392,6 +396,7 @@ class Settings(BaseSettings):
         "compaction_max_context_tokens",
         "prune_protect_tokens",
         "tool_output_max_chars",
+        "max_generated_file_bytes",
         mode="before",
     )
     @classmethod
@@ -410,6 +415,7 @@ class Settings(BaseSettings):
                 "compaction_max_context_tokens": DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS,
                 "prune_protect_tokens": DEFAULT_PRUNE_PROTECT_TOKENS,
                 "tool_output_max_chars": DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+                "max_generated_file_bytes": DEFAULT_MAX_GENERATED_FILE_BYTES,
             }
             return defaults[info.field_name]
         return value.strip() if isinstance(value, str) else value

@@ -379,6 +379,34 @@ async def emit_artifact(
     await emit_data(queue, "artifact", data)
 
 
+async def emit_file(
+    queue,
+    *,
+    file_id: str,
+    status: str,
+    filename: str,
+    media_type: str,
+    key: str | None = None,
+    size_bytes: int | None = None,
+    error: str | None = None,
+) -> None:
+    """Stream a `data-file` part (`transferring` -> `done` / `error`) matching
+    the client attachment contract."""
+    data: dict[str, object] = {
+        "id": file_id,
+        "status": status,
+        "filename": filename,
+        "mediaType": media_type,
+    }
+    if key is not None:
+        data["key"] = key
+    if size_bytes is not None:
+        data["sizeBytes"] = size_bytes
+    if error is not None:
+        data["error"] = error
+    await emit_data(queue, "file", data)
+
+
 @contextlib.asynccontextmanager
 async def step_marker(
     queue,  # noqa: ANN001 — asyncio.Queue

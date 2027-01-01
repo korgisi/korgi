@@ -407,6 +407,7 @@ async def run_step_loop(
             else None,
             client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
             data_parts_collector=deps.data_parts_collector,
+            generated_files_collector=deps.generated_files_collector,
         ),
         **iter_kwargs,
     ) as agent_run:

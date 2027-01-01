@@ -38,8 +38,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic_ai import DeferredToolResults
-from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    ToolReturnPart,
+    UserPromptPart,
+)
 
+from src.core.generated_files import (
+    GeneratedFileRef,
+    merge_generated_files,
+    record_generated_file,
+)
 from src.core.observability import record_run_usage, record_span_error
 from src.core.run_limits import RunLimits, default_run_limits, merge_run_limits
 from src.domain.artifact.repository import ArtifactRepository
@@ -97,6 +107,7 @@ from src.workflow.history import (
     run_is_incognito_from_rows,
     user_parts_from_content,
     with_ui_data_parts,
+    with_ui_files,
 )
 from src.workflow.payloads import extract_generated_files
 from src.workflow.resume import (
@@ -218,6 +229,7 @@ async def workflow_sse_source(
     usage: list[dict] = []
     tool_calls: dict[str, dict] = {}
     data_parts: list[dict[str, Any]] = []
+    generated_files: list[GeneratedFileRef] = []
     user_message: MessageRecord | None = None
     model_msg_id = assistant_message_id or str(uuid.uuid4())
     before_message_id: str | None = None
@@ -269,6 +281,27 @@ async def workflow_sse_source(
                     for part in meta.get("dataParts") or ():
                         if isinstance(part, dict):
                             record_data_part(data_parts, part)
+                    for part in meta.get("files") or ():
+                        if isinstance(part, dict) and isinstance(part.get("url"), str):
+                            raw_size = part.get("sizeBytes")
+                            record_generated_file(
+                                generated_files,
+                                GeneratedFileRef(
+                                    s3_key=part["url"],
+                                    filename=str(part.get("filename") or "file"),
+                                    media_type=str(
+                                        part.get("mediaType")
+                                        or "application/octet-stream"
+                                    ),
+                                    size_bytes=(
+                                        raw_size
+                                        if isinstance(raw_size, int)
+                                        and not isinstance(raw_size, bool)
+                                        and raw_size >= 0
+                                        else 0
+                                    ),
+                                ),
+                            )
         if not prompt:
             prompt = _prompt_from_messages(stored_run_messages)
 
@@ -473,6 +506,20 @@ async def workflow_sse_source(
         step_text_offset = len("".join(final_text))
         step_reasoning_offset = len("".join(final_reasoning))
         checkpoint_steps = list(steps)
+        if generated_files and checkpoint_steps:
+            last_resp = max(
+                (
+                    i
+                    for i, msg in enumerate(checkpoint_steps)
+                    if isinstance(msg, ModelResponse)
+                ),
+                default=None,
+            )
+            if last_resp is not None:
+                checkpoint_steps[last_resp] = with_ui_files(
+                    checkpoint_steps[last_resp],
+                    merge_generated_files(generated_files),
+                )
         if data_parts and checkpoint_steps:
             checkpoint_steps[-1] = with_ui_data_parts(
                 checkpoint_steps[-1], list(data_parts)
@@ -630,6 +677,7 @@ async def workflow_sse_source(
             goal_active=goal_row is not None,
             client_capabilities=normalized_capabilities,
             data_parts_collector=data_parts,
+            generated_files_collector=generated_files,
         )
 
         async def persist_run() -> tuple[RunRecord, list[Any]] | None:
@@ -668,6 +716,7 @@ async def workflow_sse_source(
                 step_identities=step_identities,
                 pending_requests=pending_request_records,
                 data_parts=data_parts,
+                generated_files=generated_files,
             )
             record_run_usage(record)
             try:
@@ -903,7 +952,10 @@ async def workflow_sse_source(
                             messages=list(completed_steps),
                             todos_before=todos_before,
                             files_after=len(
-                                extract_generated_files(list(tool_calls.values()))
+                                merge_generated_files(
+                                    generated_files,
+                                    extract_generated_files(list(tool_calls.values())),
+                                )
                             ),
                             verified_summary=(
                                 deps.goal_completion_summary
