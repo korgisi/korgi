@@ -328,6 +328,10 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
                 "src.api.services.chats.ArtifactRepository.list_for_chat",
                 AsyncMock(return_value=[]),
             ),
+            patch(
+                "src.api.services.chats.ScheduledJobRepository.list_pending_for_chat",
+                AsyncMock(return_value=[]),
+            ),
         ):
             detail = await service.get("c-ui", "u1")
 

@@ -61,6 +61,7 @@ def _scheduled_job_ids(tool_calls: list[dict]) -> tuple[str, ...]:
             call.get("toolName") == SCHEDULE_TOOL_NAME
             and isinstance(output, dict)
             and output.get("success")
+            and output.get("action") in (None, "create")
             and isinstance(output.get("job_id"), str)
         ):
             ids.append(output["job_id"])

@@ -91,6 +91,7 @@ from pydantic_core import SchemaValidator
 from evals.harness.artifact_fakes import ScenarioArtifactStore
 from evals.harness.bot_fakes import ScenarioBotStore, ScenarioHandoffStore
 from evals.harness.faults import FailAt
+from evals.harness.follow_up_fakes import ScenarioFollowUpStore
 from evals.harness.routine_fakes import ScenarioRoutineStore
 from evals.harness.scripted import ScriptedModel, ScriptedTurn
 from src.core.run_limits import RunLimits
@@ -223,6 +224,7 @@ class Scenario:
     goal_objective: str | None = None
     goal_verifier_results: list[dict[str, Any]] = field(default_factory=list)
     initial_routines: list[dict[str, Any]] = field(default_factory=list)
+    initial_follow_ups: list[dict[str, Any]] = field(default_factory=list)
     routine_limit: int | None = None
     follow_up_limit: int | None = None
     http_max_response_bytes: int | None = None
@@ -366,6 +368,9 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 ],
                 initial_routines=[
                     dict(item) for item in raw.get("initial_routines", [])
+                ],
+                initial_follow_ups=[
+                    dict(item) for item in raw.get("initial_follow_ups", [])
                 ],
                 routine_limit=(
                     int(raw["routine_limit"])
@@ -1839,6 +1844,28 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 return_value=httpx.MockTransport(_scenario_http_handler),
             )
         )
+        if scenario.follow_up_limit is None:
+            follow_up_store = ScenarioFollowUpStore(
+                scenario.initial_follow_ups,
+                default_user_id="scenario-user",
+                default_chat_id="scenario-thread",
+            )
+
+            async def _noop_defer_follow_up(*_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            stack.enter_context(
+                patch(
+                    "src.tools.schedule_follow_up.ScheduledJobRepository",
+                    follow_up_store,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "src.tools.schedule_follow_up.defer_follow_up",
+                    _noop_defer_follow_up,
+                )
+            )
         bot_names_by_id = {
             str(b["id"]): str(b["name"])
             for b in scenario.bots

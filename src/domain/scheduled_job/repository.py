@@ -135,3 +135,46 @@ class ScheduledJobRepository:
             )
             return [PendingScheduledJob.from_row(job, user_id) for job, user_id in rows]
 
+    @staticmethod
+    async def list_pending_for_chat(
+        chat_id: str, user_id: str
+    ) -> list[PendingScheduledJob]:
+        """Pending follow-ups in one chat owned by `user_id`, soonest first."""
+        async with session_scope() as session:
+            rows = await session.execute(
+                select(ScheduledJob, Chat.user_id)
+                .join(Chat, Chat.id == ScheduledJob.chat_id)
+                .where(
+                    ScheduledJob.chat_id == chat_id,
+                    Chat.user_id == user_id,
+                    ScheduledJob.instruction.is_not(None),
+                )
+                .order_by(
+                    ScheduledJob.scheduled_for.asc(), ScheduledJob.created_at.asc()
+                )
+            )
+            return [
+                PendingScheduledJob.from_row(job, owner_id) for job, owner_id in rows
+            ]
+
+    @staticmethod
+    async def delete_owned(job_id: str, chat_id: str, user_id: str) -> bool:
+        """Delete a pending follow-up owned by `(chat_id, user_id)`.
+        Returns True when a row was removed."""
+        async with session_scope() as session:
+            owned_chat = select(Chat.id).where(
+                Chat.id == chat_id,
+                Chat.user_id == user_id,
+            )
+            deleted_id = await session.scalar(
+                delete(ScheduledJob)
+                .where(
+                    ScheduledJob.job_id == job_id,
+                    ScheduledJob.chat_id == chat_id,
+                    ScheduledJob.instruction.is_not(None),
+                    ScheduledJob.chat_id.in_(owned_chat),
+                )
+                .returning(ScheduledJob.id)
+            )
+            return deleted_id is not None
+

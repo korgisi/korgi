@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import patch
@@ -231,6 +232,7 @@ class LiveFakes:
             self.state.scheduled_jobs.append(
                 {
                     "job_id": kwargs["job_id"],
+                    "chat_id": kwargs["chat_id"],
                     "title": kwargs["title"],
                     "instruction": kwargs["instruction"],
                     "scheduled_for": kwargs["scheduled_for"].isoformat(),
@@ -243,6 +245,42 @@ class LiveFakes:
             self.state.scheduled_jobs[:] = [
                 job for job in self.state.scheduled_jobs if job["job_id"] != job_id
             ]
+
+        async def list_pending_for_chat(chat_id: str, user_id: str) -> list[Any]:
+            pending: list[Any] = []
+            for job in self.state.scheduled_jobs:
+                if job.get("chat_id") != chat_id:
+                    continue
+                raw_scheduled = job["scheduled_for"]
+                scheduled_dt = (
+                    datetime.fromisoformat(raw_scheduled)
+                    if isinstance(raw_scheduled, str)
+                    else raw_scheduled
+                )
+                if scheduled_dt.tzinfo is None:
+                    scheduled_dt = scheduled_dt.replace(tzinfo=UTC)
+                pending.append(
+                    jobs.PendingScheduledJob(
+                        job_id=job["job_id"],
+                        chat_id=job["chat_id"],
+                        user_id=user_id,
+                        title=job.get("title") or jobs.DEFAULT_TITLE,
+                        instruction=job.get("instruction") or "",
+                        scheduled_for=scheduled_dt,
+                        timezone=job.get("timezone"),
+                    )
+                )
+            return pending
+
+        async def delete_owned(job_id: str, chat_id: str, user_id: str) -> bool:
+            del user_id
+            before = len(self.state.scheduled_jobs)
+            self.state.scheduled_jobs[:] = [
+                job
+                for job in self.state.scheduled_jobs
+                if not (job["job_id"] == job_id and job.get("chat_id") == chat_id)
+            ]
+            return len(self.state.scheduled_jobs) < before
 
         async def defer(job_id: str, *, schedule_at: Any) -> None:
             return None
@@ -326,6 +364,12 @@ class LiveFakes:
             patch.object(routines_mod, "BotRepository", bot_repo),
             patch.object(routines_mod, "try_defer_routine", try_defer_routine),
             patch.object(http_mod, "AllowlistTransport", return_value=mock_transport),
+            patch.object(
+                jobs.ScheduledJobRepository,
+                "list_pending_for_chat",
+                list_pending_for_chat,
+            ),
+            patch.object(jobs.ScheduledJobRepository, "delete_owned", delete_owned),
         ]
         if http_responses:
             from urllib.parse import urlparse

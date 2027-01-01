@@ -14,6 +14,7 @@ from src.api.schemas.chats import (
     ChatMessage,
     ChatMessagesPage,
     ChatSummary,
+    PendingFollowUp,
     PinChatResponse,
     QueuedMessage,
     RenameChatResponse,
@@ -31,6 +32,7 @@ from src.domain.chat.repository import ChatRepository
 from src.domain.goal.repository import GoalRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.run_request.repository import RunRequestRepository
+from src.domain.scheduled_job.repository import ScheduledJobRepository
 from src.domain.todo.repository import TodoRepository
 from src.runs.engine import RunEngine
 
@@ -80,6 +82,9 @@ class ChatsService:
         todos = await TodoRepository.list_for_user_chat(chat_id, user_id)
         artifacts = await ArtifactRepository.list_for_chat(chat_id, user_id)
         active_goal_row = await GoalRepository.get_active_for_chat(chat_id, user_id)
+        pending_follow_ups = await ScheduledJobRepository.list_pending_for_chat(
+            chat_id, user_id
+        )
         return ChatDetail(
             **ChatSummary.model_validate(chat).model_dump(),
             messages=[
@@ -95,6 +100,9 @@ class ChatsService:
             queued_messages=[
                 QueuedMessage.model_validate(item)
                 for item in to_queued_messages(queued_rows)
+            ],
+            pending_follow_ups=[
+                PendingFollowUp.model_validate(item) for item in pending_follow_ups
             ],
             pending_requests=[
                 PendingRunRequest.model_validate(item) for item in pending_requests
@@ -214,6 +222,21 @@ class ChatsService:
         )
         publish_chat_updated(user_id, branch.id)
         return ChatSummary.model_validate(branch)
+
+    async def list_follow_ups(
+        self, chat_id: str, user_id: str
+    ) -> list[PendingFollowUp]:
+        await self._owned(chat_id, user_id)
+        rows = await ScheduledJobRepository.list_pending_for_chat(chat_id, user_id)
+        return [PendingFollowUp.model_validate(item) for item in rows]
+
+    async def cancel_follow_up(
+        self, chat_id: str, user_id: str, job_id: str
+    ) -> None:
+        await self._owned(chat_id, user_id)
+        deleted = await ScheduledJobRepository.delete_owned(job_id, chat_id, user_id)
+        if deleted:
+            publish_chat_updated(user_id, chat_id)
 
     @staticmethod
     async def _owned(chat_id: str, user_id: str) -> Chat:
