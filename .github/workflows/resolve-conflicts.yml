@@ -1,9 +1,12 @@
 name: Resolve merge conflicts
 
-# Asks the Copilot coding agent to resolve conflicts on open PRs. The comment is
-# posted with a PAT because Copilot ignores comments made by GITHUB_TOKEN.
+# Asks the Copilot coding agent to resolve conflicts on open PRs and waits for the
+# outcome. The run fails when Copilot reports that a human decision is needed or
+# when the conflict is still open after the wait limit. Comments are posted with a
+# PAT because Copilot ignores comments made by GITHUB_TOKEN.
 # Required secret: COPILOT_DISPATCH_TOKEN (fine-grained PAT of a user with write
 # access; permissions: Pull requests + Issues read/write, Contents read).
+# After deciding on a flagged PR, remove its needs-human-decision label to retry.
 
 on:
   push:
@@ -12,28 +15,32 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
   group: resolve-conflicts
   cancel-in-progress: false
 
 jobs:
-  dispatch:
+  resolve:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 70
     steps:
-      - name: Ask Copilot to resolve conflicting PRs
+      - name: Ask Copilot to resolve conflicting PRs and wait
         env:
           GH_TOKEN: ${{ secrets.COPILOT_DISPATCH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.sha }}
+          WAIT_MINUTES: "60"
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN}" ]; then
             echo "::error::COPILOT_DISPATCH_TOKEN secret is not set"
             exit 1
           fi
+          gh label create needs-human-decision --color D93F0B --description "Merge conflict needs a human decision" --force
+
+          pending=""
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
           for pr in $(gh pr list --state open --base main --json number,isDraft --jq '.[] | select(.isDraft | not) | .number'); do
             state=UNKNOWN
@@ -59,11 +66,45 @@ jobs:
 
           Follow AGENTS.md and ARCHITECTURE.md. Keep the intent of both sides.
           - Never edit or squash an Alembic migration that already exists on main. If two migrations share a parent, add a new merge revision, then run \`uv run alembic upgrade head && uv run alembic check\`.
-          - Do not reference ticket keys in code or comments.
-          - If resolving needs a human decision (both sides change the same behaviour incompatibly, intent is unclear, a migration or API contract choice, or tests fail after a reasonable resolution), do NOT guess and do NOT push a partial resolution. Post a comment that contains the exact text \`<!-- copilot-needs-human -->\` and explains (1) which files and hunks conflict, (2) why it could not be resolved automatically, and (3) the concrete options a human must choose between, with your recommendation.
           - Run the test suite (\`PYTHONPATH=. uv run python -m unittest discover -s tests -p \"test_*.py\" -v\`) and the Semgrep rules before finishing.
+          - Do not reference ticket keys in code or comments.
+          - If resolving needs a human decision (both sides change the same behaviour incompatibly, intent is unclear, a product or contract choice, or tests fail after a reasonable resolution), do NOT guess and do NOT push a partial resolution. Post a comment that contains the exact text \`copilot-needs-human\` and explains (1) which files and hunks conflict, (2) why it could not be resolved automatically, and (3) the concrete options a human must choose between, with your recommendation.
 
           ${marker}"
             gh pr comment "$pr" --body "$body"
             echo "Requested Copilot on PR #$pr"
+            pending="$pending $pr"
           done
+
+          [ -n "$pending" ] || { echo "No conflicting PRs to resolve"; exit 0; }
+
+          failed=0
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while [ -n "$pending" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+            sleep 60
+            still=""
+            for pr in $pending; do
+              reason_url=$(gh pr view "$pr" --json comments | jq -r --arg since "$since" \
+                '[.comments[] | select(.createdAt > $since and (.body | contains("copilot-needs-human")) and (.body | contains("copilot-conflict-resolution") | not))] | last | .url // empty')
+              if [ -n "$reason_url" ]; then
+                gh pr edit "$pr" --add-label needs-human-decision
+                echo "::error title=PR #$pr needs a human decision::Copilot could not resolve the conflicts on its own. Reasons and options: $reason_url"
+                failed=1
+                continue
+              fi
+              state=$(gh pr view "$pr" --json mergeable --jq .mergeable)
+              if [ "$state" = "CONFLICTING" ] || [ "$state" = "UNKNOWN" ]; then
+                still="$still $pr"
+              else
+                echo "PR #$pr no longer conflicts"
+              fi
+            done
+            pending="$still"
+          done
+
+          for pr in $pending; do
+            gh pr edit "$pr" --add-label needs-human-decision
+            echo "::error title=PR #$pr still conflicts::Copilot did not resolve it within ${WAIT_MINUTES} minutes and did not report why. Check the PR and Copilot session."
+            failed=1
+          done
+          exit $failed
