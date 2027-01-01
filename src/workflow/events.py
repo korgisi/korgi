@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
+from src.core.untrusted import unwrap_untrusted_for_ui
 from src.mcp.discovery import unwrap_mcp_call
 from src.workflow.streaming import stream_model_text as stream_model_text
 
@@ -307,6 +308,25 @@ async def emit_routine_event(
     await emit_data(queue, "routine", data)
 
 
+async def emit_follow_up_event(
+    queue,
+    *,
+    action: str,
+    follow_up: dict[str, object],
+    run_id: str | None = None,
+) -> None:
+    """Stream a `data-follow-up` part when a one-shot follow-up is created or cancelled."""
+    job_id = str(follow_up.get("jobId") or "")
+    data: dict[str, object] = {
+        "id": f"follow-up:{job_id}",
+        "action": action,
+        "followUp": follow_up,
+    }
+    if run_id is not None:
+        data["runId"] = run_id
+    await emit_data(queue, "follow-up", data)
+
+
 def artifact_data_part(
     *,
     artifact_id: str,
@@ -458,11 +478,11 @@ def jsonable_tool_output(part: ToolReturnPart | RetryPromptPart) -> object:
     try:
         items = part.content_items(mode="jsonable")
     except Exception:  # noqa: BLE001 — fall back to a string on any serialiser issue
-        return part.model_response_str()
+        return unwrap_untrusted_for_ui(part.model_response_str())
     # Unwrap single-item lists to match how the model sees the return.
     if len(items) == 1:
-        return items[0]
-    return items
+        return unwrap_untrusted_for_ui(items[0])
+    return unwrap_untrusted_for_ui(items)
 
 
 async def stream_tool_events(

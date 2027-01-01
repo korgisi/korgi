@@ -7,7 +7,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from pydantic_ai import DeferredToolRequests, DeferredToolResults
+from pydantic_ai import (
+    DeferredToolRequests,
+    DeferredToolResults,
+    ToolApproved,
+    ToolDenied,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -58,17 +63,24 @@ def extract_pending_requests(
         raw_payload = meta.get("payload")
         if isinstance(raw_payload, dict):
             payload = dict(raw_payload)
+            payload.setdefault("toolCallId", call.tool_call_id)
+            payload.setdefault("toolName", call.tool_name)
         else:
             payload = {
                 "toolName": call.tool_name,
                 "toolCallId": call.tool_call_id,
                 "args": jsonable_tool_args(call.args),
             }
+        display_tool_name = (
+            payload["toolName"]
+            if isinstance(payload.get("toolName"), str) and payload["toolName"].strip()
+            else call.tool_name
+        )
         pending.append(
             PendingToolRequest(
                 kind=REQUEST_KIND_PERMISSION,
                 tool_call_id=call.tool_call_id,
-                tool_name=call.tool_name,
+                tool_name=display_tool_name,
                 payload=payload,
             )
         )
@@ -385,24 +397,112 @@ def resolved_tool_call_ids(messages: Sequence[ModelMessage]) -> set[str]:
     return resolved
 
 
+_PERMISSION_SCOPES = frozenset({"once", "chat", "bot", "server"})
+
+
+def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
+    """Validate and normalise a client-submitted answer for a `permission` request."""
+    approved: bool | None = None
+    scope = "once"
+    note: str | None = None
+    if isinstance(raw_answer, bool):
+        approved = raw_answer
+    elif isinstance(raw_answer, str):
+        cleaned = raw_answer.strip().lower()
+        if cleaned in ("allow", "approve", "approved", "yes", "true"):
+            approved = True
+        elif cleaned in ("deny", "denied", "reject", "rejected", "no", "false"):
+            approved = False
+    elif isinstance(raw_answer, dict):
+        raw_decision = raw_answer.get("decision")
+        raw_approved = raw_answer.get("approved")
+        if isinstance(raw_decision, str):
+            decision = raw_decision.strip().lower()
+            if decision in ("allow", "approve"):
+                approved = True
+            elif decision in ("deny", "reject"):
+                approved = False
+            else:
+                raise ValueError("Permission decision must be 'allow' or 'deny'")
+        if isinstance(raw_approved, bool):
+            if approved is not None and approved != raw_approved:
+                raise ValueError("Permission 'decision' and 'approved' disagree")
+            approved = raw_approved
+        raw_scope = raw_answer.get("scope")
+        if raw_scope is not None:
+            if not isinstance(raw_scope, str):
+                raise ValueError("Permission 'scope' must be a string")
+            cleaned_scope = raw_scope.strip().lower()
+            if cleaned_scope not in _PERMISSION_SCOPES:
+                raise ValueError(
+                    "Permission 'scope' must be one of 'once', 'chat', 'bot', or 'server'"
+                )
+            scope = cleaned_scope
+        raw_note = raw_answer.get("note")
+        if isinstance(raw_note, str) and raw_note.strip():
+            note = raw_note.strip()
+    if approved is None:
+        raise ValueError(
+            "Permission answer must specify 'allow' or 'deny' (or boolean 'approved')"
+        )
+    result: dict[str, Any] = {
+        "decision": "allow" if approved else "deny",
+        "approved": approved,
+    }
+    if approved and scope != "once":
+        result["scope"] = scope
+    if note:
+        result["note"] = note
+    return result
+
+
 def build_deferred_tool_results(
     answered_requests: Sequence[Any],
     already_resolved_ids: set[str],
+    *,
+    include_approved_permissions: bool = True,
 ) -> DeferredToolResults | None:
     """Build pydantic-ai `DeferredToolResults` for answered requests whose tool
-    calls do not yet have a stored return row."""
+    calls do not yet have a stored return row.
+
+    When resuming an `interrupted` run (`include_approved_permissions=False`),
+    previously approved `permission` requests are excluded so crash recovery
+    never silently re-executes a side-effecting tool that may have already run
+    before the crash; `plan_resume` handles those cut-off calls safely instead.
+    """
     calls: dict[str, Any] = {}
+    approvals: dict[str, ToolApproved | ToolDenied] = {}
     for req in answered_requests:
         call_id = getattr(req, "tool_call_id", None)
         if not call_id or call_id in already_resolved_ids:
             continue
-        if getattr(req, "kind", None) == REQUEST_KIND_QUESTION:
-            payload = req.payload if isinstance(req.payload, dict) else {}
-            answer = req.answer if isinstance(req.answer, dict) else {}
+        kind = getattr(req, "kind", None)
+        payload = req.payload if isinstance(req.payload, dict) else {}
+        answer = req.answer if isinstance(req.answer, dict) else {}
+        if kind == REQUEST_KIND_QUESTION:
             calls[call_id] = format_question_tool_result(payload, answer)
-    if not calls:
+        elif kind == REQUEST_KIND_PERMISSION:
+            approved = bool(answer.get("approved")) or answer.get("decision") == "allow"
+            if approved:
+                if include_approved_permissions:
+                    approvals[call_id] = ToolApproved()
+            else:
+                tool_name = payload.get("toolName")
+                label = (
+                    tool_name.strip()
+                    if isinstance(tool_name, str) and tool_name.strip()
+                    else "this tool"
+                )
+                note = answer.get("note")
+                reason = (
+                    f"The user denied permission to run {label}: {note.strip()}"
+                    if isinstance(note, str) and note.strip()
+                    else f"The user denied permission to run {label}. Do not retry it without asking."
+                )
+                approvals[call_id] = ToolDenied(reason)
+    if not calls and not approvals:
         return None
-    return DeferredToolResults(calls=calls)
+    return DeferredToolResults(calls=calls, approvals=approvals)
 
 
 def request_push_preview(request: Any) -> str | None:

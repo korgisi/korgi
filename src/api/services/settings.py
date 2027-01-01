@@ -16,10 +16,14 @@ class UserSettingsService:
         self._settings = settings
 
     async def get(self, user_id: str) -> UserSettingsResponse:
-        goal_overrides, run_overrides = await UserRepository.get_settings(user_id)
+        goal_overrides, run_overrides, retrieval_override = (
+            await UserRepository.get_settings(user_id)
+        )
         return settings_to_response(
             self._merge_caps(goal_overrides),
             self._merge_run_limits(run_overrides),
+            retrieval_model=self._merge_retrieval_model(retrieval_override),
+            default_retrieval_model=self._settings.retrieval_model,
         )
 
     async def update(
@@ -32,6 +36,7 @@ class UserSettingsService:
             "goal_max_duration_seconds",
             "run_max_steps",
             "run_max_cost_usd",
+            "retrieval_model",
         ):
             if field_name in body.model_fields_set:
                 updates[field_name] = getattr(body, field_name)
@@ -40,12 +45,16 @@ class UserSettingsService:
             updated = await UserRepository.update_settings(user_id, **updates)
             if updated is None:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "User not found")
-            goal_overrides, run_overrides = updated
+            goal_overrides, run_overrides, retrieval_override = updated
         else:
-            goal_overrides, run_overrides = await UserRepository.get_settings(user_id)
+            goal_overrides, run_overrides, retrieval_override = (
+                await UserRepository.get_settings(user_id)
+            )
         return settings_to_response(
             self._merge_caps(goal_overrides),
             self._merge_run_limits(run_overrides),
+            retrieval_model=self._merge_retrieval_model(retrieval_override),
+            default_retrieval_model=self._settings.retrieval_model,
         )
 
     async def resolve_goal_caps(self, user_id: str) -> GoalCaps:
@@ -55,6 +64,14 @@ class UserSettingsService:
     async def resolve_run_limits(self, user_id: str) -> RunLimits:
         overrides = await UserRepository.get_run_settings(user_id)
         return self._merge_run_limits(overrides)
+
+    async def resolve_retrieval_model(self, user_id: str) -> str:
+        override = await UserRepository.get_retrieval_model(user_id)
+        return self._merge_retrieval_model(override)
+
+    def _merge_retrieval_model(self, override: str | None) -> str:
+        cleaned = (override or "").strip()
+        return cleaned or self._settings.retrieval_model
 
     def _merge_caps(
         self, overrides: tuple[Decimal | None, int | None, int | None]

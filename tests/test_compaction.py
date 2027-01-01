@@ -496,6 +496,59 @@ class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tiny), 20)
         self.assertTrue(tiny.startswith("[truncated "))
 
+    def test_bound_tool_outputs_preserves_json_structure_and_pagination_keys(
+        self,
+    ) -> None:
+        from src.core.untrusted import frame_untrusted_value, unwrap_untrusted_for_ui
+
+        payload = {
+            "results": [
+                {"id": idx, "body": "content-" + ("y" * 80)} for idx in range(30)
+            ],
+            "nextCursor": "next_tok_42",
+            "hasMore": True,
+            "total": 30,
+        }
+        framed_payload = frame_untrusted_value(
+            payload, source="mcp_tool", label="mcp__docs__list"
+        )
+        request = ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name="builtin_list",
+                    tool_call_id="call-dict",
+                    content=payload,
+                ),
+                ToolReturnPart(
+                    tool_name="mcp__docs__list",
+                    tool_call_id="call-framed",
+                    content=framed_payload,
+                ),
+            ]
+        )
+
+        bounded, count = bound_tool_outputs(request, max_chars=600)
+        self.assertEqual(count, 2)
+
+        dict_part = bounded.parts[0]
+        assert isinstance(dict_part, ToolReturnPart)
+        self.assertLessEqual(len(dict_part.content), 600)
+        parsed_dict = json.loads(dict_part.content)
+        self.assertEqual(parsed_dict["nextCursor"], "next_tok_42")
+        self.assertTrue(parsed_dict["hasMore"])
+        self.assertEqual(parsed_dict["total"], 30)
+        self.assertEqual(parsed_dict["results"][0], payload["results"][0])
+        self.assertIn("[truncated ", parsed_dict["results"][-1])
+
+        framed_part = bounded.parts[1]
+        assert isinstance(framed_part, ToolReturnPart)
+        self.assertLessEqual(len(framed_part.content), 600)
+        unwrapped = unwrap_untrusted_for_ui(framed_part.content)
+        self.assertIsInstance(unwrapped, dict)
+        self.assertEqual(unwrapped["nextCursor"], "next_tok_42")
+        self.assertTrue(unwrapped["hasMore"])
+        self.assertIn("[truncated ", unwrapped["results"][-1])
+
     def test_needs_context_management_uses_step_usage_then_falls_back(self) -> None:
         # 80% of 1000 = 800
         self.assertEqual(context_threshold_tokens(1_000), 800)

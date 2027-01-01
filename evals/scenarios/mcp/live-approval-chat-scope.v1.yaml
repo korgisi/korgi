@@ -1,0 +1,39 @@
+id: mcp.live-approval-chat-scope
+version: 1
+description: Approving an MCP tool with chat scope trusts the server for subsequent mutating calls in the same run without pausing again.
+tags: [mcp, critical, human-in-the-loop]
+prompt: Create two tickets in Linear.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ticket"
+turns:
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: First ticket
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: Second ticket
+  - text: "Created both tickets."
+answers:
+  - decision: allow
+    approved: true
+    scope: chat
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [mcp__linear__create_issue, mcp__linear__create_issue]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__create_issue]
+  final_text_contains: "Created both tickets"

@@ -86,13 +86,16 @@ class FileRepository:
             return True
 
     @staticmethod
-    async def has_key(s3_key: str) -> bool:
+    async def has_key(s3_key: str, *, chat_id: str | None = None) -> bool:
         if not s3_key:
             return False
         async with session_scope() as session:
-            return bool(
-                await session.scalar(select(exists().where(File.s3_key == s3_key)))
+            condition = (
+                (File.s3_key == s3_key, File.chat_id == chat_id)
+                if chat_id is not None
+                else (File.s3_key == s3_key,)
             )
+            return bool(await session.scalar(select(exists().where(*condition))))
 
     @staticmethod
     async def delete_orphaned(

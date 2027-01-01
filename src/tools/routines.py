@@ -11,6 +11,7 @@ from src.background.queueing import try_defer_routine
 from src.core.realtime import publish_bot_updated
 from src.deps import RunDeps
 from src.domain.bot.repository import BotRepository
+from src.domain.chat_run.models import TRIGGER_SCHEDULED
 from src.domain.routine.models import (
     InvalidCronError,
     InvalidTimezoneError,
@@ -219,6 +220,17 @@ async def routine(
         return RoutineSuccess(
             action="list",
             routines=[_to_view(row) for row in rows],
+        )
+
+    if action in ("create", "update", "resume") and (
+        ctx.deps.trigger == TRIGGER_SCHEDULED
+    ):
+        return RoutineError(
+            error="routine_restricted_in_scheduled_run",
+            message=(
+                "Creating, updating, or resuming routines is restricted during "
+                "scheduled runs."
+            ),
         )
 
     if action == "create":

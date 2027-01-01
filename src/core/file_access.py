@@ -1,10 +1,13 @@
 """Whether the agent or the app may read a stored object.
 
-The server has one user, who owns every file, so access is not per chat: a
-key is readable when a `file` row names it. Rows are what keep the agent (and
-the signing endpoint) from reaching other objects in the bucket, whatever key
-a model or a client makes up. Where the key lives in the bucket doesn't
-matter, so forks can share objects.
+The server has one user, who owns every file, so normal access is not per
+chat: a key is readable when a `file` row names it. Rows are what keep the
+agent (and the signing endpoint) from reaching other objects in the bucket,
+whatever key a model or a client makes up. Where the key lives in the bucket
+doesn't matter, so forks can share objects.
+
+Incognito runs pass `chat_id` so they can only read `file` rows attached to
+the current incognito chat and cannot reach attachments from other chats.
 """
 
 from src.core.storage.keys import GENERATED_PREFIX, UPLOADS_PREFIX
@@ -36,5 +39,7 @@ def is_file_row_key(key: str | None) -> bool:
     )
 
 
-async def key_is_readable(s3_key: str) -> bool:
-    return is_safe_key(s3_key) and await FileRepository.has_key(s3_key)
+async def key_is_readable(s3_key: str, *, chat_id: str | None = None) -> bool:
+    return is_safe_key(s3_key) and await FileRepository.has_key(
+        s3_key, chat_id=chat_id
+    )

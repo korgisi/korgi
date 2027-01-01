@@ -70,52 +70,71 @@ class TestSingleChatBotMigrationSafety(MigratedDbTestCase):
                 {"id": "u1", "username": "admin", "password_hash": "x"},
             )
             await session.flush()
-            session.add_all(
+            await session.execute(
+                text(
+                    "INSERT INTO bot (id, user_id, name, created_at, updated_at) "
+                    "VALUES (:id, :user_id, :name, :created_at, :updated_at)"
+                ),
                 [
-                    Bot(id="bot-1", user_id="u1", name="Coder", created_at=base, updated_at=base),
-                    Bot(id="bot-2", user_id="u1", name="EmptyBot", created_at=base, updated_at=base),
-                ]
+                    {
+                        "id": "bot-1",
+                        "user_id": "u1",
+                        "name": "Coder",
+                        "created_at": base,
+                        "updated_at": base,
+                    },
+                    {
+                        "id": "bot-2",
+                        "user_id": "u1",
+                        "name": "EmptyBot",
+                        "created_at": base,
+                        "updated_at": base,
+                    },
+                ],
             )
-            await session.flush()
-            session.add_all(
+            await session.execute(
+                text(
+                    "INSERT INTO chat (id, user_id, bot_id, title, is_incognito, created_at, updated_at) "
+                    "VALUES (:id, :user_id, :bot_id, :title, :is_incognito, :created_at, :updated_at)"
+                ),
                 [
-                    Chat(
-                        id="c-incog",
-                        user_id="u1",
-                        bot_id="bot-1",
-                        title="Secret",
-                        is_incognito=True,
-                        created_at=base,
-                        updated_at=base + timedelta(minutes=10),
-                    ),
-                    Chat(
-                        id="c-canon",
-                        user_id="u1",
-                        bot_id="bot-1",
-                        title="Old Title",
-                        is_incognito=False,
-                        created_at=base,
-                        updated_at=base + timedelta(minutes=5),
-                    ),
-                    Chat(
-                        id="c-dup-goal",
-                        user_id="u1",
-                        bot_id="bot-1",
-                        title="Goal Chat",
-                        is_incognito=False,
-                        created_at=base,
-                        updated_at=base + timedelta(minutes=2),
-                    ),
-                    Chat(
-                        id="c-dup-empty",
-                        user_id="u1",
-                        bot_id="bot-1",
-                        title="Empty",
-                        is_incognito=False,
-                        created_at=base,
-                        updated_at=base + timedelta(minutes=1),
-                    ),
-                ]
+                    {
+                        "id": "c-incog",
+                        "user_id": "u1",
+                        "bot_id": "bot-1",
+                        "title": "Secret",
+                        "is_incognito": True,
+                        "created_at": base,
+                        "updated_at": base + timedelta(minutes=10),
+                    },
+                    {
+                        "id": "c-canon",
+                        "user_id": "u1",
+                        "bot_id": "bot-1",
+                        "title": "Old Title",
+                        "is_incognito": False,
+                        "created_at": base,
+                        "updated_at": base + timedelta(minutes=5),
+                    },
+                    {
+                        "id": "c-dup-goal",
+                        "user_id": "u1",
+                        "bot_id": "bot-1",
+                        "title": "Goal Chat",
+                        "is_incognito": False,
+                        "created_at": base,
+                        "updated_at": base + timedelta(minutes=2),
+                    },
+                    {
+                        "id": "c-dup-empty",
+                        "user_id": "u1",
+                        "bot_id": "bot-1",
+                        "title": "Empty",
+                        "is_incognito": False,
+                        "created_at": base,
+                        "updated_at": base + timedelta(minutes=1),
+                    },
+                ],
             )
             await session.flush()
             session.add(

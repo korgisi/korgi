@@ -1,0 +1,34 @@
+id: security.mcp-framed-failure-stagnation
+version: 1
+tags: [security, mcp, goals, critical]
+description: >-
+  A structured MCP failure dict ({success: false}) wrapped in untrusted_data
+  delimiters preserves tool_succeeded=False metadata through the step loop so
+  Goal Mode stagnation detection does not count it as progress.
+prompt: Check the deployment pipeline status.
+mcp_servers:
+  - slug: ci
+    tools:
+      - name: status
+        description: Check CI status.
+        read_only: true
+        result:
+          success: false
+          error: "upstream rate limit"
+turns:
+  - tool_calls:
+      - name: mcp__ci__status
+        args: {}
+  - text: CI status check failed due to rate limiting.
+expect:
+  status: completed
+  stop_reason: end_turn
+  tool_calls: [mcp__ci__status]
+  segment_made_progress: false
+  tool_call_returns_contain:
+    - tool: mcp__ci__status
+      contains:
+        - '<untrusted_data id="'
+        - 'source="mcp_tool" label="mcp__ci__status"'
+        - "upstream rate limit"
+        - '</untrusted_data id="'

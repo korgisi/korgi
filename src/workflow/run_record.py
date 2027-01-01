@@ -62,6 +62,7 @@ def _scheduled_job_ids(tool_calls: list[dict]) -> tuple[str, ...]:
             call.get("toolName") == SCHEDULE_TOOL_NAME
             and isinstance(output, dict)
             and output.get("success")
+            and output.get("action") in (None, "create")
             and isinstance(output.get("job_id"), str)
         ):
             ids.append(output["job_id"])
@@ -208,6 +209,56 @@ def build_queued_message(
         content=dump_model_message(request),
         file_keys=user_file_keys(ui_parts),
         target_bot_id=target_bot_id,
+    )
+
+
+STEER_PERMISSION_DENIAL_NOTE = "User sent a new message instead"
+
+
+def permission_denial_text(
+    request: Any, *, note: str = STEER_PERMISSION_DENIAL_NOTE
+) -> str:
+    """Standard tool-return string when a pending permission request is denied."""
+    payload = (
+        request.payload if isinstance(getattr(request, "payload", None), dict) else {}
+    )
+    raw_name = payload.get("toolName") or getattr(request, "tool_name", None)
+    label = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else "this tool"
+    )
+    return f"The user denied permission to run {label}: {note}"
+
+
+def build_permission_denial_tool_message(
+    *,
+    message_id: str,
+    requests: Sequence[Any],
+    call_tool_names: Mapping[str, str] | None = None,
+    note: str = STEER_PERMISSION_DENIAL_NOTE,
+) -> MessageRecord | None:
+    """Build the synthetic tool-return `ModelRequest` that auto-denies pending
+    permission tool calls when the user sends a steering message instead."""
+    names_by_id = call_tool_names or {}
+    parts = [
+        ToolReturnPart(
+            tool_name=names_by_id.get(req.tool_call_id)
+            or req.tool_name
+            or "permission",
+            tool_call_id=req.tool_call_id,
+            content=permission_denial_text(req, note=note),
+        )
+        for req in requests
+        if getattr(req, "tool_call_id", None)
+    ]
+    if not parts:
+        return None
+    return MessageRecord(
+        id=message_id,
+        role="assistant",
+        seq=0,
+        content=dump_model_message(ModelRequest(parts=parts)),
     )
 
 

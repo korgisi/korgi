@@ -248,6 +248,11 @@ class BotRepository:
                     chat_updates["title"] = updated.name
                 if "default_model_id" in fields:
                     chat_updates["model_id"] = None
+                if (
+                    "approved_mcp_server_ids" in fields
+                    and not fields["approved_mcp_server_ids"]
+                ):
+                    chat_updates["approved_mcp_server_ids"] = []
                 if chat_updates:
                     await session.execute(
                         update(Chat)
@@ -311,7 +316,12 @@ class BotRepository:
             await session.execute(
                 update(Chat)
                 .where(Chat.id == chat.id)
-                .values(title=bot.name, model_id=None, updated_at=now)
+                .values(
+                    title=bot.name,
+                    model_id=None,
+                    approved_mcp_server_ids=[],
+                    updated_at=now,
+                )
             )
             return chat.id
 
