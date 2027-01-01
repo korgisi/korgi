@@ -1,6 +1,7 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -21,7 +22,6 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
-from src.core.run_rate_limit import deleted_daily_spend
 from src.db.engine import session_scope
 from src.db.models import (
     Bot,
@@ -29,6 +29,7 @@ from src.db.models import (
     ChatRun,
     File,
     McpServer,
+    McpToolConfig,
     Message,
     RunRequest,
     ScheduledJob,
@@ -165,6 +166,22 @@ class ChatRunRepository:
             )
             if run_id is not None:
                 await session.execute(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.parent_run_id.is_not(None),
+                        ChatRun.chat_id
+                        == select(ChatRun.chat_id)
+                        .where(ChatRun.id == run_id)
+                        .scalar_subquery(),
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_USER_ABORT,
+                        completed_at=now,
+                    )
+                )
+                await session.execute(
                     update(RunRequest)
                     .where(
                         RunRequest.run_id == run_id,
@@ -203,6 +220,20 @@ class ChatRunRepository:
             ).one_or_none()
             if aborted is None:
                 return False
+            if aborted.chat_id is not None:
+                await session.execute(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.chat_id == aborted.chat_id,
+                        ChatRun.parent_run_id.is_not(None),
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_TIMEOUT,
+                        completed_at=now,
+                    )
+                )
             await session.execute(
                 update(RunRequest)
                 .where(
@@ -259,9 +290,115 @@ class ChatRunRepository:
         async with session_scope() as session:
             await session.execute(
                 update(ChatRun)
-                .where(ChatRun.id == run_id, ChatRun.status == RUN_RUNNING)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.status.in_((RUN_RUNNING, RUN_WAITING_INPUT)),
+                )
                 .values(**ChatRunRepository._usage_columns(usage, provider_cost_usd))
             )
+
+    @staticmethod
+    async def pause_child(
+        run_id: str,
+        *,
+        usage: Sequence[dict] = (),
+        provider_cost_usd: Decimal = Decimal(0),
+    ) -> bool:
+        """Transition a running child `chat_run` row to `waiting_input` when a
+        child MCP approval bubbles up to the parent turn."""
+        async with session_scope() as session:
+            updated = await session.scalar(
+                update(ChatRun)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.status.in_((RUN_RUNNING, RUN_WAITING_INPUT)),
+                )
+                .values(
+                    status=RUN_WAITING_INPUT,
+                    stop_reason=None,
+                    completed_at=None,
+                    **ChatRunRepository._usage_columns(usage, provider_cost_usd),
+                )
+                .returning(ChatRun.id)
+            )
+            return updated is not None
+
+    @staticmethod
+    async def resume_child(run_id: str) -> bool:
+        """Transition a `waiting_input` child `chat_run` row back to `running`."""
+        async with session_scope() as session:
+            updated = await session.scalar(
+                update(ChatRun)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.status == RUN_WAITING_INPUT,
+                )
+                .values(
+                    status=RUN_RUNNING,
+                    stop_reason=None,
+                    completed_at=None,
+                )
+                .returning(ChatRun.id)
+            )
+            return updated is not None
+
+    @staticmethod
+    def checkpoint_child_run_ids(
+        checkpoints: Sequence[Mapping[str, Any] | None],
+    ) -> list[str]:
+        """Collect every `childRunId` (including nested checkpoints) referenced by
+        a sequence of `run_request.checkpoint` mappings, deduplicated in order."""
+        seen: set[str] = set()
+        result: list[str] = []
+        stack: list[Mapping[str, Any]] = [
+            cp for cp in checkpoints if isinstance(cp, Mapping)
+        ]
+        while stack:
+            cp = stack.pop()
+            raw_id = cp.get("childRunId")
+            if isinstance(raw_id, str) and raw_id.strip():
+                cid = raw_id.strip()
+                if cid not in seen:
+                    seen.add(cid)
+                    result.append(cid)
+            nested = cp.get("nestedCheckpoints")
+            if isinstance(nested, Mapping):
+                for child_cp in nested.values():
+                    if isinstance(child_cp, Mapping):
+                        stack.append(child_cp)
+        return result
+
+    @staticmethod
+    async def fail_paused_children(
+        child_run_ids: Sequence[str],
+        *,
+        error: str,
+    ) -> int:
+        """Mark paused child `chat_run` rows `failed` when their parent run could
+        not persist its approval requests, preserving recorded usage/cost."""
+        ids = [cid for cid in child_run_ids if isinstance(cid, str) and cid]
+        if not ids:
+            return 0
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with session_scope() as session:
+            updated = list(
+                await session.scalars(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.id.in_(ids),
+                        ChatRun.parent_run_id.is_not(None),
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_FAILED,
+                        stop_reason=STOP_ERROR,
+                        error=error[:1000],
+                        completed_at=now,
+                    )
+                    .returning(ChatRun.id)
+                )
+            )
+            return len(updated)
 
     @staticmethod
     async def finish_child(
@@ -273,12 +410,15 @@ class ChatRunRepository:
         usage: Sequence[dict] = (),
         provider_cost_usd: Decimal = Decimal(0),
     ) -> bool:
-        """Finalise a running child `chat_run` row without writing chat messages."""
+        """Finalise a running or paused child `chat_run` row without writing chat messages."""
         now = datetime.now(UTC).replace(tzinfo=None)
         async with session_scope() as session:
             updated = await session.scalar(
                 update(ChatRun)
-                .where(ChatRun.id == run_id, ChatRun.status == RUN_RUNNING)
+                .where(
+                    ChatRun.id == run_id,
+                    ChatRun.status.in_((RUN_RUNNING, RUN_WAITING_INPUT)),
+                )
                 .values(
                     status=status,
                     stop_reason=stop_reason,
@@ -605,6 +745,24 @@ class ChatRunRepository:
                 req.status = REQUEST_STATUS_ANSWERED
                 req.answer = answer
                 req.answered_at = now
+            denied_child_ids = ChatRunRepository.checkpoint_child_run_ids(
+                [req.checkpoint for req in all_pending]
+            )
+            if denied_child_ids:
+                await session.execute(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.id.in_(denied_child_ids),
+                        ChatRun.chat_id == chat_id,
+                        ChatRun.parent_run_id.is_not(None),
+                        ChatRun.status == RUN_WAITING_INPUT,
+                    )
+                    .values(
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_USER_ABORT,
+                        completed_at=now,
+                    )
+                )
             await session.flush()
 
             run_contents = list(
@@ -785,16 +943,31 @@ class ChatRunRepository:
                     else None
                 )
                 if server_id and raw_scope in ("chat", "bot", "server"):
-                    if raw_scope == "bot":
-                        target_bot_id = chat_run.bot_id
-                        if target_bot_id is None:
-                            target_bot_id = await session.scalar(
-                                select(Chat.bot_id).where(
-                                    Chat.id == chat_run.chat_id,
-                                    Chat.user_id == user_id,
-                                )
+                    chat_meta = (
+                        await session.execute(
+                            select(Chat.bot_id, Chat.is_incognito).where(
+                                Chat.id == chat_run.chat_id,
+                                Chat.user_id == user_id,
                             )
-                        if target_bot_id is not None:
+                        )
+                    ).first()
+                    chat_bot_id = chat_meta.bot_id if chat_meta is not None else None
+                    is_chat_incognito = (
+                        chat_meta.is_incognito if chat_meta is not None else None
+                    )
+                    effective_bot_scope_id: str | None = None
+                    if raw_scope == "bot":
+                        raw_bot_id = req.payload.get("botId")
+                        payload_bot_id = (
+                            raw_bot_id.strip()
+                            if isinstance(raw_bot_id, str) and raw_bot_id.strip()
+                            else None
+                        )
+                        target_bot_id = (
+                            payload_bot_id or chat_run.bot_id or chat_bot_id
+                        )
+                        if target_bot_id is not None and is_chat_incognito is False:
+                            effective_bot_scope_id = target_bot_id
                             bot_row = await session.scalar(
                                 select(Bot)
                                 .where(
@@ -844,12 +1017,6 @@ class ChatRunRepository:
                                     server_id,
                                 ]
                     elif raw_scope == "server":
-                        is_chat_incognito = await session.scalar(
-                            select(Chat.is_incognito).where(
-                                Chat.id == chat_run.chat_id,
-                                Chat.user_id == user_id,
-                            )
-                        )
                         run_msg_contents = list(
                             await session.scalars(
                                 select(Message.content).where(
@@ -876,8 +1043,10 @@ class ChatRunRepository:
                                 )
                             )
                     # Auto-approve any sibling pending MCP approval requests on
-                    # this same run for the newly trusted server so parallel
-                    # tool calls in one step never require repeated taps.
+                    # this same run for the newly trusted server (matching the
+                    # same target bot under `scope == "bot"`) so parallel tool
+                    # calls in one step never require repeated taps without
+                    # leaking bot-scoped trust across distinct consulted bots.
                     sibling_pending = list(
                         await session.scalars(
                             select(RunRequest)
@@ -895,12 +1064,86 @@ class ChatRunRepository:
                             sibling.payload if isinstance(sibling.payload, dict) else {}
                         )
                         if (
-                            sib_payload.get("reason") == "mcp_tool_approval"
-                            and sib_payload.get("serverId") == server_id
+                            sib_payload.get("reason") != "mcp_tool_approval"
+                            or sib_payload.get("serverId") != server_id
                         ):
-                            sibling.status = REQUEST_STATUS_ANSWERED
-                            sibling.answer = dict(normalized)
-                            sibling.answered_at = now
+                            continue
+                        if effective_bot_scope_id is not None:
+                            sib_raw_bot = sib_payload.get("botId")
+                            sib_bot_id = (
+                                (
+                                    sib_raw_bot.strip()
+                                    if isinstance(sib_raw_bot, str)
+                                    and sib_raw_bot.strip()
+                                    else None
+                                )
+                                or chat_run.bot_id
+                                or chat_bot_id
+                            )
+                            if sib_bot_id != effective_bot_scope_id:
+                                continue
+                        sibling.status = REQUEST_STATUS_ANSWERED
+                        sibling.answer = dict(normalized)
+                        sibling.answered_at = now
+            elif (
+                req.kind == "permission"
+                and normalized.get("approved") is True
+                and isinstance(req.payload, dict)
+                and req.payload.get("reason") == "mcp_tool_schema_drift"
+            ):
+                raw_server_id = req.payload.get("serverId")
+                raw_tool_name = req.payload.get("rawToolName")
+                observed_hash = req.payload.get("observedHash")
+                if (
+                    isinstance(raw_server_id, str)
+                    and raw_server_id.strip()
+                    and isinstance(raw_tool_name, str)
+                    and raw_tool_name.strip()
+                ):
+                    owned_server = await session.scalar(
+                        select(McpServer.id).where(
+                            McpServer.id == raw_server_id.strip(),
+                            McpServer.user_id == user_id,
+                        )
+                    )
+                    if owned_server is not None:
+                        tool_cfg = await session.scalar(
+                            select(McpToolConfig)
+                            .where(
+                                McpToolConfig.server_id == owned_server,
+                                McpToolConfig.tool_name == raw_tool_name.strip(),
+                            )
+                            .with_for_update()
+                        )
+                        if tool_cfg is not None and (
+                            not isinstance(observed_hash, str)
+                            or tool_cfg.pending_definition_hash in (None, observed_hash)
+                        ):
+                            if isinstance(observed_hash, str) and observed_hash:
+                                tool_cfg.definition_hash = observed_hash
+                            elif tool_cfg.pending_definition_hash is not None:
+                                tool_cfg.definition_hash = (
+                                    tool_cfg.pending_definition_hash
+                                )
+                            observed_ro = req.payload.get("observedReadOnlyHint")
+                            if isinstance(observed_ro, bool):
+                                tool_cfg.read_only_hint = observed_ro
+                            elif tool_cfg.pending_read_only_hint is not None:
+                                tool_cfg.read_only_hint = (
+                                    tool_cfg.pending_read_only_hint
+                                )
+                            if "newDescription" in req.payload:
+                                new_desc = req.payload.get("newDescription")
+                                if new_desc is None or isinstance(new_desc, str):
+                                    tool_cfg.description = new_desc
+                            elif tool_cfg.pending_description is not None:
+                                tool_cfg.description = tool_cfg.pending_description
+                            tool_cfg.schema_drifted = False
+                            tool_cfg.drift_reason = None
+                            tool_cfg.pending_definition_hash = None
+                            tool_cfg.pending_description = None
+                            tool_cfg.pending_read_only_hint = None
+                            tool_cfg.updated_at = now
 
             await session.flush()
 
@@ -1071,6 +1314,7 @@ class ChatRunRepository:
                         tool_call_id=req.tool_call_id,
                         tool_name=req.tool_name,
                         payload=req.payload,
+                        checkpoint=req.checkpoint,
                     )
                     session.add(row)
                     if req.tool_call_id is not None:
@@ -1326,23 +1570,3 @@ class ChatRunRepository:
             ],
             runs or 0,
         )
-
-    @staticmethod
-    async def daily_spend_usd(
-        user_id: str, *, day: date | None = None
-    ) -> Decimal:
-        """Total provider cost in USD across all runs started by `user_id` on
-        the given UTC day (defaults to today)."""
-        target_day = day or datetime.now(UTC).date()
-        window_start = datetime.combine(target_day, datetime.min.time())
-        window_end = datetime.combine(
-            target_day + timedelta(days=1), datetime.min.time()
-        )
-        stmt = select(func.coalesce(func.sum(ChatRun.provider_cost_usd), 0)).where(
-            ChatRun.user_id == user_id,
-            ChatRun.started_at >= window_start,
-            ChatRun.started_at < window_end,
-        )
-        async with session_scope() as session:
-            total = await session.scalar(stmt)
-        return Decimal(str(total or 0)) + deleted_daily_spend(user_id, target_day)

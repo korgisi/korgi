@@ -1,12 +1,10 @@
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from datetime import datetime
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
-from src.core.run_rate_limit import record_deleted_daily_spend
 from src.db.engine import session_scope
-from src.db.models import Chat, ChatRun
+from src.db.models import Chat, ChatRun, File, Goal, Message
 from src.domain.chat.state_queries import build_chat_state_subqueries
 
 # Copies the chat's messages up to and including the branch point's whole
@@ -178,25 +176,10 @@ class ChatRepository:
             )
             if owned is None:
                 return False
-            # Preserve today's UTC provider spend before deleting the chat's
-            # runs so deleting completed chats cannot bypass the daily cap.
-            today = datetime.now(UTC).date()
-            day_start = datetime.combine(today, datetime.min.time())
-            day_end = datetime.combine(today + timedelta(days=1), datetime.min.time())
-            deleted_today_spend = await session.scalar(
-                select(func.coalesce(func.sum(ChatRun.provider_cost_usd), 0)).where(
-                    ChatRun.chat_id == chat_id,
-                    ChatRun.user_id == user_id,
-                    ChatRun.started_at >= day_start,
-                    ChatRun.started_at < day_end,
-                )
-            )
             # Messages cascade with the chat; its runs are deleted explicitly
             # because `chat_run.chat_id` only sets null.
             await session.execute(delete(ChatRun).where(ChatRun.chat_id == chat_id))
             await session.execute(delete(Chat).where(Chat.id == chat_id))
-        if deleted_today_spend:
-            record_deleted_daily_spend(user_id, today, Decimal(str(deleted_today_spend)))
         return True
 
     @staticmethod
@@ -264,6 +247,25 @@ class ChatRepository:
         if chat is None:
             raise LookupError(f"Chat '{chat_id}' vanished right after insert")
         return chat, created_id is not None
+
+    @staticmethod
+    async def delete_if_empty(chat_id: str, user_id: str) -> bool:
+        """Delete `chat_id` only if owned by `user_id` and completely empty
+        (no messages, runs, goals, or attached files)."""
+        async with session_scope() as session:
+            deleted_id = await session.scalar(
+                delete(Chat)
+                .where(
+                    Chat.id == chat_id,
+                    Chat.user_id == user_id,
+                    ~exists().where(Message.chat_id == Chat.id),
+                    ~exists().where(ChatRun.chat_id == Chat.id),
+                    ~exists().where(Goal.chat_id == Chat.id),
+                    ~exists().where(File.chat_id == Chat.id),
+                )
+                .returning(Chat.id)
+            )
+        return deleted_id is not None
 
     @staticmethod
     async def set_model(chat_id: str, model_id: str) -> None:

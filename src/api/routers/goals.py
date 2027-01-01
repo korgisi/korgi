@@ -38,6 +38,10 @@ GoalsServiceDep = Annotated[GoalsService, Depends(get_goals_service)]
         400: {"model": ErrorResponse, "description": "`bad_request` or `validation_error`"},
         404: {"model": ErrorResponse, "description": "`not_found`"},
         409: {"model": ErrorResponse, "description": "`conflict`: chat already has an active goal"},
+        429: {
+            "model": ErrorResponse,
+            "description": "`rate_limited`: per-minute rate limit or concurrency cap reached",
+        },
     },
 )
 async def create_goal(

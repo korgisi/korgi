@@ -1,0 +1,60 @@
+id: mcp.child-ask-bot-approval-chat-scope
+version: 1
+description: Approving a consulted bot's MCP write request with chat scope in a regular chat trusts subsequent consulted-bot and direct chat calls in that conversation.
+tags: [mcp, bots, human-in-the-loop]
+prompt: Ask Ops to create two tickets, then create a follow-up ticket directly in this chat.
+bots:
+  - id: bot-ops
+    name: Ops
+    description: Operations specialist
+    persona: Handle ops tickets.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ticket"
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Ops
+          prompt: Create two ops tickets.
+  - tool_calls:
+      - name: mcp__linear__create_issue
+        args:
+          title: Follow-up ticket
+  - text: "All three tickets were created under chat-scoped trust."
+bot_turns:
+  - - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Ops ticket 1
+    - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Ops ticket 2
+    - text: "Created both Ops tickets."
+answers:
+  - decision: allow
+    approved: true
+    scope: chat
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed:
+    - ask_bot
+    - mcp__linear__create_issue
+    - mcp__linear__create_issue
+    - mcp__linear__create_issue
+  child_runs_count: 1
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  final_text_contains: three tickets

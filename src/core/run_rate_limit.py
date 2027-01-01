@@ -11,38 +11,11 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable
-from datetime import date
-from decimal import Decimal
 
 DEFAULT_RUN_RATE_LIMIT_PER_MINUTE = 30
 DEFAULT_MAX_CONCURRENT_RUNS = 5
-DEFAULT_DAILY_SPEND_LIMIT_USD = Decimal("25.00")
 WINDOW_SECONDS = 60.0
 MAX_TRACKED_KEYS = 10_000
-
-# In-memory UTC-day ledger of provider spend belonging to chats deleted today,
-# so deleting completed chats cannot reset the daily spend cap.
-_deleted_daily_spend: dict[tuple[str, date], Decimal] = {}
-
-
-def record_deleted_daily_spend(user_id: str, day: date, amount: Decimal) -> None:
-    """Remember provider cost from deleted runs for `(user_id, day)`."""
-    if amount <= 0:
-        return
-    for key in [k for k in _deleted_daily_spend if k[1] < day]:
-        _deleted_daily_spend.pop(key, None)
-    key = (user_id, day)
-    _deleted_daily_spend[key] = _deleted_daily_spend.get(key, Decimal("0")) + amount
-
-
-def deleted_daily_spend(user_id: str, day: date) -> Decimal:
-    """Recorded provider cost from chats deleted on `day` for `user_id`."""
-    return _deleted_daily_spend.get((user_id, day), Decimal("0"))
-
-
-def clear_deleted_daily_spend() -> None:
-    """Reset the in-memory deleted-spend ledger (used by tests)."""
-    _deleted_daily_spend.clear()
 
 
 class RunRateLimiter:
