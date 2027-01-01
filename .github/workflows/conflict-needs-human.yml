@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   flag:
-    if: github.event.issue.pull_request && contains(github.event.comment.body, copilot-needs-human)
+    if: github.event.issue.pull_request && contains(github.event.comment.body, 'copilot-needs-human') && !contains(github.event.comment.body, 'copilot-conflict-resolution')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
