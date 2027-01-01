@@ -41,7 +41,6 @@ from src.core.run_limits import (
     RunLimits,
 )
 from src.core.run_rate_limit import (
-    DEFAULT_DAILY_SPEND_LIMIT_USD,
     DEFAULT_MAX_CONCURRENT_RUNS,
     DEFAULT_RUN_RATE_LIMIT_PER_MINUTE,
 )
@@ -116,7 +115,6 @@ class Settings(BaseSettings):
         default=DEFAULT_RUN_RATE_LIMIT_PER_MINUTE, ge=0
     )
     max_concurrent_runs: int = Field(default=DEFAULT_MAX_CONCURRENT_RUNS, ge=0)
-    daily_spend_limit_usd: Decimal = Field(default=DEFAULT_DAILY_SPEND_LIMIT_USD, ge=0)
     admin_username: str = Field(min_length=1)
     admin_password: SecretStr | None = None
     admin_password_hash: SecretStr | None = None
@@ -412,7 +410,6 @@ class Settings(BaseSettings):
         "max_generated_file_bytes",
         "run_rate_limit_per_minute",
         "max_concurrent_runs",
-        "daily_spend_limit_usd",
         mode="before",
     )
     @classmethod
@@ -434,7 +431,6 @@ class Settings(BaseSettings):
                 "max_generated_file_bytes": DEFAULT_MAX_GENERATED_FILE_BYTES,
                 "run_rate_limit_per_minute": DEFAULT_RUN_RATE_LIMIT_PER_MINUTE,
                 "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
-                "daily_spend_limit_usd": DEFAULT_DAILY_SPEND_LIMIT_USD,
             }
             return defaults[info.field_name]
         return value.strip() if isinstance(value, str) else value

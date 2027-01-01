@@ -384,7 +384,6 @@ class McpServerRepository:
                             discovered=True,
                             definition_hash=current_hash,
                             read_only_hint=tool.read_only,
-                            read_only=tool.read_only,
                             destructive=tool.destructive,
                             schema_drifted=False,
                             drift_reason=None,
@@ -399,7 +398,6 @@ class McpServerRepository:
                     existing.description = tool.description
                     existing.definition_hash = current_hash
                     existing.read_only_hint = tool.read_only
-                    existing.read_only = tool.read_only
                     existing.destructive = tool.destructive
                     existing.schema_drifted = False
                     existing.drift_reason = None
@@ -410,7 +408,6 @@ class McpServerRepository:
                     # Matches approved baseline (or reverted back to it).
                     existing.discovered = True
                     existing.description = tool.description
-                    existing.read_only = tool.read_only
                     existing.destructive = tool.destructive
                     existing.schema_drifted = False
                     existing.drift_reason = None
@@ -419,7 +416,6 @@ class McpServerRepository:
                     existing.pending_read_only_hint = None
                 else:
                     existing.discovered = True
-                    existing.read_only = tool.read_only
                     existing.destructive = tool.destructive
                     reason = describe_tool_drift(
                         prev_description=existing.description,

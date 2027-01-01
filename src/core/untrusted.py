@@ -1,9 +1,10 @@
 """Untrusted-data delimiter framing, escaping, and length capping.
 
 External and stored data (MCP tool outputs, MCP server instructions and tool
-descriptions, HTTP response bodies, attachment text, and stored user memories)
-is wrapped in `<untrusted_data ...>...</untrusted_data>` tags so the model can
-distinguish passive data from system/user instructions.
+descriptions, HTTP response bodies, attachment text, stored user memories,
+recalled chat-search snippets, and read artifact source) is wrapped in
+`<untrusted_data ...>...</untrusted_data>` tags so the model can distinguish
+passive data from system/user instructions.
 
 Any literal `<untrusted_data` or `</untrusted_data` sequence inside the payload
 is escaped before wrapping so untrusted content cannot forge a closing tag.
@@ -65,6 +66,15 @@ _FRAMED_BLOCK_RE = re.compile(
 )
 _FULLWIDTH_SLASH_RE = re.compile(rf"[{_SLASH}]")
 _ATTR_STRIP_RE = re.compile(r'["\'<>\r\n\t]+')
+_REVERSIBLE_TAG_TAIL = rf"(?=\s*(?:[{_SLASH}]\s*)?untrusted[_-]?data\b)"
+_REVERSIBLE_ENTITY_RE = re.compile(
+    rf"&(?P<amps>(?:amp;)*)(?P<ent>lt;|#x(?:ff1c|fe64|2039|27e8|3008);){_REVERSIBLE_TAG_TAIL}",
+    re.IGNORECASE,
+)
+_REVERSIBLE_OPEN_RE = re.compile(
+    rf"(?P<open>[{_OPEN_ANGLE}]){_REVERSIBLE_TAG_TAIL}",
+    re.IGNORECASE,
+)
 _MULTIMODAL_TYPES = (BinaryContent, ImageUrl, AudioUrl, DocumentUrl, VideoUrl)
 _FALLBACK_HMAC_KEY = secrets.token_bytes(32)
 
@@ -131,6 +141,65 @@ def escape_untrusted_delimiters(text: str) -> str:
     if not text:
         return ""
     return _UNTRUSTED_TAG_RE.sub(_replace_untrusted_tag, text)
+
+
+def escape_reversible_untrusted_delimiters(text: str) -> str:
+    """Bijectively neutralize `<untrusted_data` tag openers so read-then-patch
+    flows (`artifact_read` -> `artifact_update`) can invert escaping losslessly
+    even when the original text already contained `&lt;/untrusted_data&gt;`."""
+    if not text:
+        return ""
+    shifted = _REVERSIBLE_ENTITY_RE.sub(
+        lambda m: f"&amp;{m.group('amps')}{m.group('ent')}",
+        text,
+    )
+    return _REVERSIBLE_OPEN_RE.sub(
+        lambda m: (
+            "&lt;"
+            if m.group("open") == "<"
+            else f"&#x{ord(m.group('open')):04x};"
+        ),
+        shifted,
+    )
+
+
+def unescape_reversible_untrusted_delimiters(text: str) -> str:
+    """Exact inverse of `escape_reversible_untrusted_delimiters`."""
+    if not text:
+        return ""
+
+    def _decode(match: re.Match[str]) -> str:
+        amps = match.group("amps")
+        ent = match.group("ent")
+        if amps:
+            return f"&{amps[4:]}{ent}"
+        if ent.lower() == "lt;":
+            return "<"
+        return chr(int(ent[2:-1], 16))
+
+    return _REVERSIBLE_ENTITY_RE.sub(_decode, text)
+
+
+def frame_reversible_untrusted_text(
+    text: str,
+    *,
+    source: str,
+    label: str | None = None,
+    boundary_id: str | None = None,
+) -> str:
+    """Wrap `text` in `<untrusted_data id="...">` tags using reversible delimiter
+    escaping so exact substrings copied by the model round-trip cleanly."""
+    escaped = escape_reversible_untrusted_delimiters(text)
+    bid = _sanitize_attr(boundary_id) if boundary_id else new_boundary_id()
+    if not bid:
+        bid = new_boundary_id()
+    safe_source = _sanitize_attr(source) or "external"
+    attrs = f'id="{bid}" source="{safe_source}"'
+    if label:
+        safe_label = _sanitize_attr(label)
+        if safe_label:
+            attrs = f'{attrs} label="{safe_label}"'
+    return f'<{UNTRUSTED_TAG} {attrs}>\n{escaped}\n</{UNTRUSTED_TAG} id="{bid}">'
 
 
 def truncate_text(text: str, max_chars: int) -> str:
@@ -465,6 +534,8 @@ def unwrap_untrusted_for_ui(value: Any) -> Any:
         if match is None:
             return value
         source, inner = match.group(2), match.group(3)
+        if source == "artifact":
+            return unescape_reversible_untrusted_delimiters(inner)
         if source == "mcp_tool":
             stripped = inner.strip()
             if stripped.startswith(("{", "[")):

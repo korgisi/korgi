@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+from src.core.untrusted import unescape_reversible_untrusted_delimiters
 from src.domain.artifact.models import (
     ARTIFACT_KINDS,
     ARTIFACT_LANGUAGE_MAX_LENGTH,
@@ -100,11 +101,18 @@ def validate_artifact_content(
     return content, normalized_language
 
 
-def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
+def apply_artifact_edits(
+    content: str,
+    edits: Sequence[ArtifactEdit],
+    *,
+    decode_framed_delimiters: bool = False,
+) -> str:
     """Apply an ordered list of exact search-and-replace edits atomically.
 
     Every `old_string` must be non-empty and match exactly once in the running
     source; otherwise raises `ArtifactPatchError` with a repair-friendly reason.
+    When `decode_framed_delimiters` is True (edits derived from `artifact_read`),
+    both `old_string` and `new_string` are reversibly unescaped consistently.
     """
     if not edits:
         raise ArtifactPatchError(
@@ -119,14 +127,20 @@ def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
                 "empty_anchor",
                 f"Edit #{index} failed: `old_string` must be non-empty.",
             )
-        first_index = current.find(edit.old_string)
+        if decode_framed_delimiters:
+            anchor = unescape_reversible_untrusted_delimiters(edit.old_string)
+            replacement = unescape_reversible_untrusted_delimiters(edit.new_string)
+        else:
+            anchor = edit.old_string
+            replacement = edit.new_string
+        first_index = current.find(anchor)
         if first_index == -1:
             raise ArtifactPatchError(
                 "patch_anchor_not_found",
                 f"Edit #{index} failed: `old_string` was not found in the current artifact. "
                 "Call `artifact_read` to inspect the exact source and retry with an exact anchor.",
             )
-        second_index = current.find(edit.old_string, first_index + 1)
+        second_index = current.find(anchor, first_index + 1)
         if second_index != -1:
             raise ArtifactPatchError(
                 "patch_anchor_ambiguous",
@@ -135,8 +149,8 @@ def apply_artifact_edits(content: str, edits: Sequence[ArtifactEdit]) -> str:
             )
         current = (
             current[:first_index]
-            + edit.new_string
-            + current[first_index + len(edit.old_string) :]
+            + replacement
+            + current[first_index + len(anchor) :]
         )
 
     if not current.strip():

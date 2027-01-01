@@ -1,0 +1,62 @@
+id: mcp.child-nested-ask-bot-approval
+version: 1
+description: Nested bot consultations (Planner -> Ops) that both use their first tool call id pause on an MCP write call and resume each layer from its own scripted turns without colliding.
+tags: [mcp, bots, human-in-the-loop]
+prompt: Ask Planner to coordinate filing the ops ticket.
+bots:
+  - id: bot-planner
+    name: Planner
+    description: Planning coordinator
+    persona: Delegate ops tickets to Ops.
+  - id: bot-ops
+    name: Ops
+    description: Operations specialist
+    persona: Create ops tickets in Linear.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created nested OPS-77"
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: Planner
+          prompt: Have Ops file the ticket.
+  - text: "Planner coordinated with Ops and created nested OPS-77."
+bot_turns:
+  - - tool_calls:
+        - name: ask_bot
+          args:
+            bot_name: Ops
+            prompt: Create the ticket in Linear.
+    - text: "Ops created nested OPS-77."
+  - - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Nested ops ticket
+    - text: "Filed nested OPS-77."
+answers:
+  - decision: allow
+    approved: true
+    scope: once
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [ask_bot, mcp__linear__create_issue]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__create_issue]
+  child_runs_count: 2
+  child_statuses: [completed, completed]
+  child_stop_reasons: [end_turn, end_turn]
+  child_tool_returns_contain:
+    - "Created nested OPS-77"
+  final_text_contains: OPS-77

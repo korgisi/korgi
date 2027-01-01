@@ -9,6 +9,7 @@ from src.api.mcp_mapping import (
     mcp_catalog_response,
     mcp_probe_response,
     mcp_server_response,
+    mcp_tool_info,
     mcp_tool_infos,
 )
 from src.api.schemas.mcp import (
@@ -43,10 +44,10 @@ from src.domain.mcp_server.models import (
     McpServerUpdate,
 )
 from src.domain.mcp_server.repository import McpServerRepository
+from src.mcp.catalog import CatalogSnapshot, McpCatalogClient
 from src.mcp.helpers import (
     encrypt_server_headers,
     merge_server_headers,
-    namespaced_tool_name,
     slugify_server_name,
 )
 from src.mcp.oauth import (
@@ -58,7 +59,6 @@ from src.mcp.oauth import (
     build_app_auth_redirect_url,
     validate_oauth_endpoint_url,
 )
-from src.mcp.catalog import CatalogSnapshot, McpCatalogClient
 from src.mcp.oauth_storage import decrypt_oauth_state, encrypt_oauth_state
 from src.mcp.pool import McpConnectionPool, PoolSnapshot
 from src.mcp.probe import probe_remote_mcp
@@ -338,17 +338,7 @@ class McpServersService:
         )
         if row is None:
             raise ApiError(ApiErrorCode.NOT_FOUND, "MCP server not found")
-        return McpToolInfo(
-            name=row.tool_name,
-            namespaced_name=namespaced_tool_name(server.slug, row.tool_name),
-            description=row.description,
-            enabled=row.enabled,
-            read_only=bool(getattr(row, "read_only", False)),
-            destructive=bool(getattr(row, "destructive", False)),
-            schema_drifted=bool(getattr(row, "schema_drifted", False)),
-            drift_reason=getattr(row, "drift_reason", None),
-            pending_description=getattr(row, "pending_description", None),
-        )
+        return mcp_tool_info(server.slug, row)
 
     async def test(self, server_id: str, user_id: str) -> McpTestResponse:
         server = await McpServerRepository.get_for_user(server_id, user_id)

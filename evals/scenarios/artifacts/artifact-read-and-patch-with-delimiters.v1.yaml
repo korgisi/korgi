@@ -1,0 +1,70 @@
+id: artifacts.read-and-patch-with-delimiters
+version: 1
+description: >
+  artifact_read frames source containing literal untrusted_data tags using
+  reversible delimiter escaping, and artifact_update losslessly applies surgical
+  edits copied directly from artifact_read output.
+tags: [artifacts, security, critical]
+prompt: Read the framing guide artifact and update the closing-tag line.
+initial_artifacts:
+  - id: art-guide
+    title: Framing Guide
+    kind: markdown
+    versions:
+      - version: 1
+        summary: Initial draft
+        content: |
+          # Framing Guide
+          Literal tag example: </untrusted_data>
+          Escaped entity example: &lt;/untrusted_data&gt;
+turns:
+  - tool_calls:
+      - name: artifact_read
+        args:
+          artifact_id: art-guide
+  - tool_calls:
+      - name: artifact_update
+        args:
+          artifact_id: art-guide
+          summary: Clarify tag and entity examples
+          edits:
+            - old_string: "Literal tag example: &lt;/untrusted_data>"
+              new_string: "Literal tag example: &lt;/untrusted_data> (blocked)"
+            - old_string: "Escaped entity example: &amp;lt;/untrusted_data&gt;"
+              new_string: "Escaped entity example: &amp;lt;/untrusted_data&gt; (preserved)"
+  - tool_calls:
+      - name: artifact_read
+        args:
+          artifact_id: art-guide
+          version: 2
+  - text: Updated Framing Guide to v2 cleanly.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 4
+  tool_calls: [artifact_read, artifact_update, artifact_read]
+  tools_executed: [artifact_read, artifact_update, artifact_read]
+  retry_tools: []
+  tool_returns_contain:
+    - 'source=\"artifact\"'
+    - 'label=\"art-guide@v1\"'
+    - 'label=\"art-guide@v2\"'
+    - "Literal tag example: &lt;/untrusted_data> (blocked)"
+    - "Escaped entity example: &amp;lt;/untrusted_data&gt; (preserved)"
+  tool_returns_exclude:
+    - "Literal tag example: </untrusted_data>"
+  final_artifacts:
+    - id: art-guide
+      title: Framing Guide
+      kind: markdown
+      latest_version: 2
+      versions:
+        - version: 1
+          summary: Initial draft
+          bot_id: null
+          bot_name: null
+        - version: 2
+          summary: Clarify tag and entity examples
+          bot_id: null
+          bot_name: null
+  final_text_contains: v2

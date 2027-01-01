@@ -48,6 +48,7 @@ class PendingToolRequest:
     tool_call_id: str
     tool_name: str
     payload: dict[str, Any]
+    checkpoint: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

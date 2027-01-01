@@ -1,0 +1,54 @@
+id: mcp.child-task-approval-allow
+version: 1
+description: A general subagent executes read-only MCP calls directly, bubbles mutating MCP tool approval up to the parent run, and resumes from its paused step once approved.
+tags: [mcp, subagents, critical, human-in-the-loop]
+prompt: Delegate backlog triage and ticket creation to a general subagent.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+        result: "Found 2 open issues"
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created ISS-204"
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Triage and create Linear ticket
+          prompt: List open issues and create a follow-up ticket.
+          agent_type: general
+  - text: "The subagent triaged the backlog and created ISS-204."
+child_turns:
+  - - tool_calls:
+        - name: mcp__linear__list_issues
+          args: {}
+    - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Follow up on triage
+    - text: "Listed 2 open issues and created ISS-204."
+answers:
+  - decision: allow
+    approved: true
+    scope: once
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [task]
+  tools_executed: [task, mcp__linear__list_issues, mcp__linear__create_issue]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__create_issue]
+  child_runs_count: 1
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  final_text_contains: "ISS-204"
