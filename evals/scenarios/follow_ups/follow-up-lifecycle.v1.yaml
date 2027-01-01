@@ -17,16 +17,16 @@ turns:
   - tool_calls:
       - name: schedule_follow_up
         args:
-          action: cancel
-          job_id: fu-existing
-  - tool_calls:
-      - name: schedule_follow_up
-        args:
           action: create
           title: Check deployment
           instruction: Check whether the deployment finished cleanly.
           scheduled_for: "2030-01-15T18:00:00+00:00"
           timezone: UTC
+  - tool_calls:
+      - name: schedule_follow_up
+        args:
+          action: cancel
+          job_id: fu-existing
   - text: Moved your "Check deployment" reminder to 18:00 UTC.
 expect:
   status: completed

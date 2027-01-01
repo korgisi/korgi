@@ -191,7 +191,8 @@ async def schedule_follow_up(
 
     When scheduling a future follow-up (`action='create'`), it replaces doing
     that task now. After scheduling successfully, stop and reply with a short
-    confirmation. Do not also run web search, browsing, or other data-gathering
+    confirmation (when rescheduling, first cancel the old `job_id`, then reply).
+    Do not also run web search, browsing, or other data-gathering
     tools for the same future task in the current turn unless the user explicitly
     asks for both an immediate result and a scheduled follow-up.
     """
