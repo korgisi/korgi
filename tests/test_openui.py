@@ -20,6 +20,7 @@ from src.core.openui import (
     supports_openui,
     validate_openui_program,
 )
+from src.domain.message.pagination import MessagePage
 from src.tools.ui_prompt import ui_prompt
 from src.workflow.context import build_chat_instructions
 from src.workflow.run_requests import (
@@ -299,8 +300,13 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
                 AsyncMock(return_value=fake_chat),
             ),
             patch(
-                "src.api.services.chats.MessageRepository.list_chat_and_queued_rows",
-                AsyncMock(return_value=([], [])),
+                "src.api.services.chats.MessageRepository.list_chat_and_queued_rows_page",
+                AsyncMock(
+                    return_value=(
+                        MessagePage(rows=[], has_more=False, next_cursor=None),
+                        [],
+                    )
+                ),
             ),
             patch(
                 "src.api.services.chats.BookmarkRepository.created_at_by_message",
@@ -320,6 +326,10 @@ class TestChatDetailAnsweredRequestsSerialization(unittest.IsolatedAsyncioTestCa
             ),
             patch(
                 "src.api.services.chats.ArtifactRepository.list_for_chat",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "src.api.services.chats.ScheduledJobRepository.list_pending_for_chat",
                 AsyncMock(return_value=[]),
             ),
         ):

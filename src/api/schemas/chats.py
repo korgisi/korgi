@@ -7,8 +7,31 @@ from src.api.schemas.base import ApiModel
 from src.api.schemas.goals import GoalDetail, GoalStatus
 from src.api.schemas.runs import PendingRunRequest
 from src.api.serialization import UtcDateTime
+from src.domain.message.pagination import (
+    DEFAULT_CHAT_MESSAGES_LIMIT,
+    MAX_CHAT_MESSAGES_LIMIT,
+)
 
 CHAT_TITLE_MAX_LENGTH = 200
+__all__ = [
+    "CHAT_TITLE_MAX_LENGTH",
+    "DEFAULT_CHAT_MESSAGES_LIMIT",
+    "MAX_CHAT_MESSAGES_LIMIT",
+    "BranchChatRequest",
+    "ChatDetail",
+    "ChatList",
+    "ChatListItem",
+    "ChatMessage",
+    "ChatMessagesPage",
+    "ChatSummary",
+    "PinChatResponse",
+    "QueuedMessage",
+    "RenameChatRequest",
+    "RenameChatResponse",
+    "SetChatModelRequest",
+    "SetChatModelResponse",
+    "TodoItem",
+]
 
 
 class ChatSummary(ApiModel):
@@ -89,9 +112,40 @@ class TodoItem(ApiModel):
     updated_at: UtcDateTime
 
 
+class ChatMessagesPage(ApiModel):
+    """One chronological page of chat messages (oldest to newest)."""
+
+    messages: list[ChatMessage]
+    has_more: bool = Field(description="Whether older messages exist before this page.")
+    next_cursor: str | None = Field(
+        default=None,
+        description="Pass as `before` to fetch the next older page; null when no older messages exist.",
+    )
+
+
+class PendingFollowUp(ApiModel):
+    """A pending one-shot scheduled follow-up in a chat."""
+
+    job_id: str
+    chat_id: str
+    title: str
+    scheduled_for: UtcDateTime
+    timezone: str | None = None
+    created_at: UtcDateTime
+
+
 class ChatDetail(ChatSummary):
     messages: list[ChatMessage]
+    has_more_messages: bool = Field(
+        default=False,
+        description="Whether older messages exist before the returned `messages` page.",
+    )
+    next_cursor: str | None = Field(
+        default=None,
+        description="Pass as `before` to `GET /chats/{chat_id}/messages` to load older messages.",
+    )
     queued_messages: list[QueuedMessage] = Field(default_factory=list)
+    pending_follow_ups: list[PendingFollowUp] = Field(default_factory=list)
     pending_requests: list[PendingRunRequest] = Field(default_factory=list)
     answered_requests: list[PendingRunRequest] = Field(default_factory=list)
     todos: list[TodoItem] = Field(default_factory=list)

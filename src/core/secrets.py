@@ -30,6 +30,7 @@ ENCRYPTED_PREFIX = "enc:v1:"
 
 _KDF_SALT = b"korgi-secret-store-v1"
 _KDF_INFO = b"secret-store-aes256gcm-v1"
+_BOUNDARY_HMAC_KDF_INFO = b"untrusted-boundary-hmac-v1"
 _NONCE_BYTES = 12
 _TAG_BYTES = 16
 _BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -80,14 +81,18 @@ def validate_secret_key(secret_key: object) -> str:
     return cleaned
 
 
-def _derive_aead_key(secret_key: str) -> bytes:
+def _derive_subkey(secret_key: str, *, info: bytes) -> bytes:
     hkdf = HKDF(
         algorithm=hashes.SHA256(),
         length=32,
         salt=_KDF_SALT,
-        info=_KDF_INFO,
+        info=info,
     )
     return hkdf.derive(secret_key.encode("utf-8"))
+
+
+def _derive_aead_key(secret_key: str) -> bytes:
+    return _derive_subkey(secret_key, info=_KDF_INFO)
 
 
 def _encode_aad(*parts: str | None) -> bytes:
@@ -108,6 +113,11 @@ class SecretStore:
     def __init__(self, secret_key: str) -> None:
         cleaned = validate_secret_key(secret_key)
         self._aead = AESGCM(_derive_aead_key(cleaned))
+        self._boundary_hmac_key = _derive_subkey(cleaned, info=_BOUNDARY_HMAC_KDF_INFO)
+
+    @property
+    def boundary_hmac_key(self) -> bytes:
+        return self._boundary_hmac_key
 
     def __repr__(self) -> str:
         return "SecretStore(<configured>)"
@@ -210,6 +220,11 @@ def get_secret_store() -> SecretStore:
             "Secret store is not configured; call configure_secrets() at startup"
         )
     return _store
+
+
+def get_boundary_hmac_key() -> bytes | None:
+    """Return the domain-separated HMAC key for untrusted-data boundary IDs, or None."""
+    return _store.boundary_hmac_key if _store is not None else None
 
 
 def is_encrypted_secret(value: str) -> bool:

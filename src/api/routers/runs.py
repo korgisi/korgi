@@ -36,6 +36,10 @@ STREAM_RESPONSE = {
     summary="Send a message and stream the run",
     responses={
         **STREAM_RESPONSE,
+        429: {
+            "model": ErrorResponse,
+            "description": "`rate_limited`: per-minute rate limit, concurrency cap, or daily spend limit reached",
+        },
         502: {"model": ErrorResponse, "description": "`upstream_error`"},
     },
 )

@@ -46,6 +46,8 @@ class RunDeps:
     check for None before use (e.g. in tests or non-streaming calls)."""
     chat_model: str | None = None
     """OpenRouter model string used by the current turn (inherited by child runs)."""
+    retrieval_model: str | None = None
+    """Optional OpenRouter model id override for `retrieve_attachment`."""
     abort_event: asyncio.Event | None = None
     """Parent run's abort signal, propagated to child sub-agent runs."""
     toolsets: list[Any] = field(default_factory=list)
@@ -53,10 +55,14 @@ class RunDeps:
     child runs may borrow in read-only or full mode depending on agent type."""
     mcp_registry: Any | None = None
     """In-memory `LazyMcpRegistry` when the run is in lazy MCP discovery mode."""
+    trusted_mcp_server_ids: frozenset[str] | None = None
+    """Per-run override of MCP server IDs trusted for autonomous execution in this run/child."""
     child_limits: RunLimits | None = None
     """Optional override for child sub-agent run limits; None uses defaults."""
     persist_child_runs: bool = False
     """True inside workflow runs backed by Postgres so child runs are persisted."""
+    is_child_run: bool = False
+    """True when executing inside a delegated child run (`task` or `ask_bot`)."""
     subagent_runner: Callable[..., Awaitable[Any]] | None = None
     """Optional override for executing a child sub-agent (used by deterministic
     scenarios and unit tests to inject scripted models)."""
@@ -74,6 +80,8 @@ class RunDeps:
     `hand_off_to_bot` turn onto the chat's queue and schedule draining."""
     goal_id: str | None = None
     """Active goal id when this run is executing a Goal Mode segment."""
+    trigger: str = "user"
+    """Run trigger (`user`, `scheduled`, `goal`, `subagent`, `bot_consult`)."""
     goal_objective: str | None = None
     """Objective of the active goal, checked by `goal_complete`."""
     goal_verifier: Callable[..., Awaitable[Any]] | None = None

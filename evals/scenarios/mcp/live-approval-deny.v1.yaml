@@ -1,0 +1,37 @@
+id: mcp.live-approval-deny
+version: 1
+description: Denying a live mutating MCP permission request resumes without executing the tool and informs the model.
+tags: [mcp, critical, human-in-the-loop]
+prompt: Delete the old archive issue.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: delete_issue
+        description: Delete a Linear issue
+        read_only: false
+        destructive: true
+        result: "Deleted"
+turns:
+  - tool_calls:
+      - name: mcp__linear__delete_issue
+        args:
+          id: ISS-999
+  - text: "Understood, I will not delete ISS-999."
+answers:
+  - decision: deny
+    approved: false
+    note: Keep that issue
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: []
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__delete_issue]
+  tool_returns_contain: ["denied permission", "Keep that issue"]
+  final_text_contains: "will not delete"

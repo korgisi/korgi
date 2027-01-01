@@ -19,9 +19,14 @@ def goal_to_detail(goal: Goal) -> GoalDetail:
 
 
 def settings_to_response(
-    caps: GoalCaps, run_limits: RunLimits
+    caps: GoalCaps,
+    run_limits: RunLimits,
+    *,
+    retrieval_model: str,
+    default_retrieval_model: str,
 ) -> UserSettingsResponse:
-    """Build `/api/v1/settings` response from effective goal caps and run limits."""
+    """Build `/api/v1/settings` response from effective goal caps, run limits,
+    and retrieval model."""
     return UserSettingsResponse(
         goal_max_cost_usd=float(caps.max_cost_usd),
         goal_max_steps=caps.max_steps,
@@ -32,4 +37,6 @@ def settings_to_response(
             if run_limits.max_cost_usd is not None
             else DEFAULT_MAX_COST_USD
         ),
+        retrieval_model=retrieval_model,
+        default_retrieval_model=default_retrieval_model,
     )

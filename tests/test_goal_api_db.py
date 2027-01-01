@@ -76,6 +76,8 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
                 "goalMaxDurationSeconds",
                 "runMaxSteps",
                 "runMaxCostUsd",
+                "retrievalModel",
+                "defaultRetrievalModel",
             },
         )
         self.assertEqual(data["goalMaxCostUsd"], 5.0)
@@ -83,6 +85,8 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         self.assertEqual(data["goalMaxDurationSeconds"], 3600)
         self.assertEqual(data["runMaxSteps"], 25)
         self.assertEqual(data["runMaxCostUsd"], 2.0)
+        self.assertEqual(data["retrievalModel"], "google/gemini-3.5-flash-lite")
+        self.assertEqual(data["defaultRetrievalModel"], "google/gemini-3.5-flash-lite")
 
         patched = await self.client.patch(
             f"{V1}/settings",
@@ -91,6 +95,7 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
                 "goalMaxSteps": 400,
                 "runMaxSteps": 40,
                 "runMaxCostUsd": 4.5,
+                "retrievalModel": "google/gemini-3.8-flash",
             },
         )
         self.assertEqual(patched.status_code, 200, patched.text)
@@ -100,17 +105,26 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
         self.assertEqual(body["goalMaxDurationSeconds"], 3600)
         self.assertEqual(body["runMaxSteps"], 40)
         self.assertEqual(body["runMaxCostUsd"], 4.5)
+        self.assertEqual(body["retrievalModel"], "google/gemini-3.8-flash")
+        self.assertEqual(body["defaultRetrievalModel"], "google/gemini-3.5-flash-lite")
 
         # Reset individual fields back to server defaults via null
         reset = await self.client.patch(
             f"{V1}/settings",
-            json={"goalMaxSteps": None, "runMaxCostUsd": None},
+            json={
+                "goalMaxSteps": None,
+                "runMaxCostUsd": None,
+                "retrievalModel": None,
+            },
         )
         self.assertEqual(reset.status_code, 200, reset.text)
         self.assertEqual(reset.json()["goalMaxSteps"], 200)
         self.assertEqual(reset.json()["goalMaxCostUsd"], 12.5)
         self.assertEqual(reset.json()["runMaxCostUsd"], 2.0)
         self.assertEqual(reset.json()["runMaxSteps"], 40)
+        self.assertEqual(
+            reset.json()["retrievalModel"], "google/gemini-3.5-flash-lite"
+        )
 
         # Invalid caps rejected with 400 validation_error
         for bad_payload in (
@@ -119,6 +133,9 @@ class TestGoalSettingsAndApiDb(SharedDbTestCase):
             {"runMaxSteps": 0},
             {"runMaxCostUsd": 0},
             {"runMaxCostUsd": "0.000000001"},
+            {"retrievalModel": "   "},
+            {"retrievalModel": "openrouter:"},
+            {"retrievalModel": "openrouter:   "},
         ):
             bad = await self.client.patch(f"{V1}/settings", json=bad_payload)
             self.assertEqual(bad.status_code, 400, bad_payload)

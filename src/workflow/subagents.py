@@ -186,14 +186,19 @@ async def run_subagent(
             incognito=parent_deps.incognito,
             run_id=child_run_id,
             chat_model=model_name,
+            retrieval_model=parent_deps.retrieval_model,
             persist_steps=lifecycle.persist_usage if lifecycle.started_in_db else None,
             persist_compaction=None,
             drain_steering=None,
             limits=limits,
             child_limits=limits,
             persist_child_runs=False,
+            is_child_run=True,
+            goal_id=parent_deps.goal_id,
+            trigger=parent_deps.trigger,
             toolsets=child_toolsets,
             mcp_registry=child_mcp_registry,
+            trusted_mcp_server_ids=parent_deps.trusted_mcp_server_ids,
         )
 
         resolve_agent = agent_factory or subagent_for
@@ -220,6 +225,38 @@ async def run_subagent(
 
         if result.status == RUN_WAITING_INPUT:
             questions = extract_questions(result.pending_requests)
+            permission_tools = [
+                req.tool_name
+                for req in result.pending_requests
+                if getattr(req, "kind", None) == "permission" and req.tool_name
+            ]
+            if permission_tools and not questions:
+                perm_msg = (
+                    "Sub-agent paused because tool approval is required at the "
+                    f"top level for: {', '.join(permission_tools)}."
+                )
+                await lifecycle.finish(
+                    status=RUN_FAILED,
+                    stop_reason=STOP_ERROR,
+                    error=perm_msg,
+                )
+                await lifecycle.emit_status("failed", STOP_ERROR, error=perm_msg)
+                lifecycle.report(
+                    status="failed",
+                    stop_reason=STOP_ERROR,
+                    messages=result.messages,
+                    error=perm_msg,
+                )
+                return TaskResult(
+                    success=False,
+                    run_id=child_run_id,
+                    agent_type=agent_type,
+                    description=description,
+                    status="failed",
+                    stop_reason=STOP_ERROR,
+                    error_code="permission_required",
+                    error=perm_msg,
+                )
             partial = collect_response_text(result.messages).strip() or None
             finalized = await lifecycle.finish(
                 status=RUN_COMPLETED,

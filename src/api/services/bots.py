@@ -37,6 +37,9 @@ class BotsService:
             avatar=row.avatar,
             persona=row.persona,
             default_model_id=row.default_model_id,
+            approved_mcp_server_ids=list(
+                getattr(row, "approved_mcp_server_ids", None) or ()
+            ),
             unread_notification_count=item.unread_notification_count,
             waiting_run_id=item.waiting_run_id,
             active_goal_status=item.active_goal_status,  # type: ignore[arg-type]
@@ -91,6 +94,16 @@ class BotsService:
             fields["persona"] = body.persona if body.persona else None
         if "default_model_id" in body.model_fields_set:
             fields["default_model_id"] = self._clean_optional(body.default_model_id)
+        if "approved_mcp_server_ids" in body.model_fields_set:
+            raw_ids = body.approved_mcp_server_ids or []
+            seen: set[str] = set()
+            cleaned_ids: list[str] = []
+            for raw_id in raw_ids:
+                cleaned = raw_id.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    cleaned_ids.append(cleaned)
+            fields["approved_mcp_server_ids"] = cleaned_ids
 
         try:
             row = await BotRepository.update_owned(

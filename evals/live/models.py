@@ -21,11 +21,28 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class McpToolFixture(Strict):
+    name: str
+    description: str = ""
+    read_only: bool = True
+    result: Any = ""
+
+
+class McpServerFixture(Strict):
+    slug: str
+    instructions: str | None = None
+    tools: list[McpToolFixture] = Field(default_factory=list)
+
+
 class Fixtures(Strict):
     attachments: dict[str, str] = Field(default_factory=dict)
     attachment_fail_calls: list[int] = Field(
         default_factory=list, description="1-based attachment storage reads that raise"
     )
+    memories: list[dict[str, str]] = Field(default_factory=list)
+    mcp_servers: list[McpServerFixture] = Field(default_factory=list)
+    bot_id: str | None = None
+    http_responses: dict[str, str] = Field(default_factory=dict)
 
 
 class LiveInput(Strict):

@@ -1,0 +1,15 @@
+id: follow_ups.hidden_in_incognito
+version: 1
+description: In incognito chats, schedule_follow_up is hidden from the toolset.
+tags: [follow_ups]
+incognito: true
+prompt: List my scheduled reminders.
+turns:
+  - text: Scheduled follow-ups are disabled in incognito chats.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  tool_calls: []
+  tools_executed: []
+  final_text_contains: incognito

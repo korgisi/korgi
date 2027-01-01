@@ -955,3 +955,81 @@ class TestUsage(V1ApiCase):
         response = await self.client.get("/api/v1/usage", params={"from": "soon"})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "validation_error")
+
+
+class TestChatFollowUpsApi(V1ApiCase):
+    async def test_chat_detail_and_follow_up_endpoints(self) -> None:
+        from src.domain.scheduled_job.repository import ScheduledJobRepository
+
+        await self.seed_chat("fu-chat")
+        await self.seed_chat("fu-other-chat", user_id=OTHER)
+        soon = datetime.now(UTC) + timedelta(hours=1)
+        later = datetime.now(UTC) + timedelta(hours=3)
+        await ScheduledJobRepository.create(
+            chat_id="fu-chat",
+            job_id="fu-later",
+            title="Later check",
+            instruction="Check later.",
+            scheduled_for=later,
+            timezone="UTC",
+        )
+        await ScheduledJobRepository.create(
+            chat_id="fu-chat",
+            job_id="fu-soon",
+            title="Soon check",
+            instruction="Check soon.",
+            scheduled_for=soon,
+            timezone="Europe/Ljubljana",
+        )
+        await ScheduledJobRepository.create(
+            chat_id="fu-other-chat",
+            job_id="fu-other",
+            title="Other user",
+            instruction="Not mine.",
+            scheduled_for=soon,
+            timezone="UTC",
+        )
+
+        detail = await self.client.get("/api/v1/chats/fu-chat")
+        self.assertEqual(detail.status_code, 200)
+        pending = detail.json()["pendingFollowUps"]
+        self.assertEqual([item["jobId"] for item in pending], ["fu-soon", "fu-later"])
+        self.assertEqual(pending[0]["title"], "Soon check")
+        self.assertEqual(pending[0]["timezone"], "Europe/Ljubljana")
+        self.assertIn("createdAt", pending[0])
+
+        listed = await self.client.get("/api/v1/chats/fu-chat/follow-ups")
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(
+            [item["jobId"] for item in listed.json()], ["fu-soon", "fu-later"]
+        )
+
+        # Cannot list or cancel another user's chat
+        self.assertEqual(
+            (await self.client.get("/api/v1/chats/fu-other-chat/follow-ups")).status_code, 404
+        )
+        self.assertEqual(
+            (
+                await self.client.delete("/api/v1/chats/fu-other-chat/follow-ups/fu-other")
+            ).status_code,
+            404,
+        )
+
+        with patch("src.api.services.chats.publish_chat_updated") as published:
+            cancelled = await self.client.delete(
+                "/api/v1/chats/fu-chat/follow-ups/fu-soon"
+            )
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertEqual(cancelled.json(), {"ok": True})
+            published.assert_called_once_with(USER, "fu-chat")
+
+            # Idempotent second cancel returns 200 without publishing again
+            again = await self.client.delete("/api/v1/chats/fu-chat/follow-ups/fu-soon")
+            self.assertEqual(again.status_code, 200)
+            published.assert_called_once()
+
+        after = await self.client.get("/api/v1/chats/fu-chat/follow-ups")
+        self.assertEqual([item["jobId"] for item in after.json()], ["fu-later"])
+        # Cancelled row is gone so background worker treats it as a no-op
+        self.assertIsNone(await ScheduledJobRepository.get_pending("fu-soon"))
+        self.assertIsNotNone(await ScheduledJobRepository.get_pending("fu-other"))
