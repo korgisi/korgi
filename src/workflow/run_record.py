@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+from src.core.generated_files import GeneratedFileRef, merge_generated_files
 from src.core.quotes import QUOTE_PART_TYPE
 from src.domain.chat_run.models import (
     RUN_ABORTED,
@@ -62,6 +63,7 @@ def _scheduled_job_ids(tool_calls: list[dict]) -> tuple[str, ...]:
             call.get("toolName") == SCHEDULE_TOOL_NAME
             and isinstance(output, dict)
             and output.get("success")
+            and output.get("action") in (None, "create")
             and isinstance(output.get("job_id"), str)
         ):
             ids.append(output["job_id"])
@@ -317,6 +319,7 @@ def build_step_records(
     first_seq: int = 1,
     compacted_count: int = 0,
     step_identities: Mapping[int, tuple[str, str]] | None = None,
+    assistant_file_keys: Sequence[str] = (),
 ) -> tuple[MessageRecord, ...]:
     """One `message` row per `ModelMessage` of the agent turn. Ids and `seq`
     only depend on the position (or explicit `step_identities` for injected
@@ -329,6 +332,8 @@ def build_step_records(
         for msg_id, role in identities.values()
         if role == "assistant"
     )
+    file_keys_tuple = tuple(dict.fromkeys(assistant_file_keys))
+    attached_file_keys = False
     records: list[MessageRecord] = []
     for i, message in enumerate(messages):
         if i in identities:
@@ -346,12 +351,17 @@ def build_step_records(
                     msg_id = f"{assistant_message_id}:{i}:{suffix}"
                     suffix += 1
             used_ids.add(msg_id)
+        row_file_keys: tuple[str, ...] = ()
+        if role == "assistant" and not attached_file_keys and file_keys_tuple:
+            row_file_keys = file_keys_tuple
+            attached_file_keys = True
         records.append(
             MessageRecord(
                 id=msg_id,
                 role=role,
                 seq=first_seq + i,
                 content=dump_model_message(message),
+                file_keys=row_file_keys,
                 compacted=i < compacted_count,
             )
         )
@@ -384,6 +394,7 @@ def build_run_record(
     step_identities: Mapping[int, tuple[str, str]] | None = None,
     pending_requests: Sequence[RunRequestRecord] = (),
     data_parts: Sequence[dict[str, Any]] = (),
+    generated_files: Sequence[GeneratedFileRef | Mapping[str, Any]] = (),
 ) -> RunRecord:
     """`completed_steps` are the messages after the prompt that were already
     stored at step boundaries; `step_text_offset` is how much of `final_text`
@@ -421,13 +432,11 @@ def build_run_record(
                 partial_parts.append(TextPart(content=partial_text))
             replies.append(ModelResponse(parts=partial_parts))
 
+    files = merge_generated_files(generated_files, extract_generated_files(tool_calls))
     assistant_messages: tuple[MessageRecord, ...] = ()
     if replies and (
-        final_text or final_reasoning.strip() or tool_calls or completed_steps
+        final_text or final_reasoning.strip() or tool_calls or completed_steps or files
     ):
-        files = [
-            {"type": "file", **file} for file in extract_generated_files(tool_calls)
-        ]
         ui_data_parts = [part for part in data_parts if isinstance(part, dict)]
         last_response = max(
             (i for i, m in enumerate(replies) if isinstance(m, ModelResponse)),
@@ -439,11 +448,13 @@ def build_run_record(
                 message = with_ui_files(message, files)
                 message = with_ui_data_parts(message, ui_data_parts)
             decorated_replies.append(message)
+        assistant_file_keys = user_file_keys(files)
         assistant_messages = build_step_records(
             assistant_message_id=assistant_message_id,
             messages=decorated_replies,
             compacted_count=compacted_count,
             step_identities=step_identities,
+            assistant_file_keys=assistant_file_keys,
         )
 
     if status == RUN_FAILED:

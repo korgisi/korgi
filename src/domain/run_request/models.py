@@ -19,3 +19,4 @@ class RunRequestRecord:
     tool_call_id: str | None
     tool_name: str | None
     payload: dict[str, Any]
+    checkpoint: dict[str, Any] | None = None

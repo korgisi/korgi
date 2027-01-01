@@ -19,7 +19,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai import Agent, ApprovalRequired, DeferredToolRequests, RunContext
 
 from src.core.chat_model import (
     default_chat_model,
@@ -58,6 +58,12 @@ from src.workflow.agents import (
     _current_datetime_with_timezone_prompt,
     _mcp_directory_instructions,
     hide_incognito_tools,
+)
+from src.workflow.child_approvals import (
+    build_bubbled_permission_approval,
+    extract_resumed_child_state,
+    resolve_consult_trusted_servers,
+    resumed_checkpoint_bot_id,
 )
 from src.workflow.context import build_chat_instructions
 from src.workflow.loop import run_step_loop
@@ -132,23 +138,13 @@ async def _finalize_persist_failure(
 ) -> AskBotResult:
     await lifecycle.emit_status("failed", STOP_ERROR, answer=answer)
     lifecycle.report(
-        status="failed",
-        stop_reason=STOP_ERROR,
-        messages=messages,
-        questions=questions or (),
-        error=PERSIST_FINALIZE_ERROR,
-        answer=answer,
+        status="failed", stop_reason=STOP_ERROR, messages=messages,
+        questions=questions or (), error=PERSIST_FINALIZE_ERROR, answer=answer,
     )
     return AskBotResult(
-        success=False,
-        run_id=lifecycle.child_run_id,
-        bot_id=lifecycle.bot_id,
-        bot_name=lifecycle.bot_name or "",
-        status="failed",
-        stop_reason=STOP_ERROR,
-        answer=answer,
-        questions=questions,
-        error=PERSIST_FINALIZE_ERROR,
+        success=False, run_id=lifecycle.child_run_id, bot_id=lifecycle.bot_id,
+        bot_name=lifecycle.bot_name or "", status="failed", stop_reason=STOP_ERROR,
+        answer=answer, questions=questions, error=PERSIST_FINALIZE_ERROR,
         error_code="persist_finalize_failed",
     )
 
@@ -187,7 +183,16 @@ async def run_bot_consult(
             error="Provide a non-empty bot_name. Call list_bots to see available bots.",
         )
 
-    target_bot = await BotRepository.get_by_name(user_id, cleaned_name)
+    resumed_bot_id = (
+        resumed_checkpoint_bot_id(getattr(ctx, "tool_call_metadata", None))
+        if getattr(ctx, "tool_call_approved", False)
+        else None
+    )
+    target_bot = (
+        await BotRepository.get_owned(resumed_bot_id, user_id)
+        if resumed_bot_id
+        else await BotRepository.get_by_name(user_id, cleaned_name)
+    )
     if target_bot is None:
         return AskBotResult(
             success=False,
@@ -216,7 +221,16 @@ async def run_bot_consult(
         )
 
     parent_run_id = parent_deps.run_id
-    child_run_id = str(uuid.uuid4())
+    resumed_state = extract_resumed_child_state(
+        tool_call_approved=bool(getattr(ctx, "tool_call_approved", False)),
+        tool_call_metadata=getattr(ctx, "tool_call_metadata", None),
+        prompt=prompt,
+    )
+    child_run_id = (
+        resumed_state.child_run_id
+        if resumed_state is not None
+        else str(uuid.uuid4())
+    )
     abort_event = parent_deps.abort_event or asyncio.Event()
     limits = parent_deps.child_limits or default_child_run_limits()
     preferred_model = (target_bot.default_model_id or "").strip()
@@ -225,7 +239,11 @@ async def run_bot_consult(
         if preferred_model
         else (parent_deps.chat_model or default_chat_model())
     )
-    started_at = datetime.now(UTC).replace(tzinfo=None)
+    started_at = (
+        resumed_state.started_at
+        if resumed_state is not None
+        else datetime.now(UTC).replace(tzinfo=None)
+    )
 
     if abort_event.is_set():
         return AskBotResult(
@@ -261,7 +279,9 @@ async def run_bot_consult(
     )
 
     stream_queue = parent_deps.stream_event_queue or parent_deps.event_queue
-    usage: list[dict[str, Any]] = []
+    usage: list[dict[str, Any]] = (
+        list(resumed_state.usage) if resumed_state is not None else []
+    )
     tool_calls: dict[str, dict[str, Any]] = {}
     final_text: list[str] = []
     lifecycle = ChildRunLifecycle(
@@ -282,6 +302,7 @@ async def run_bot_consult(
         bot_avatar=target_bot.avatar,
         prompt=prompt,
         trigger=TRIGGER_BOT_CONSULT,
+        resuming_in_db=resumed_state is not None,
     )
 
     start_err = await lifecycle.start()
@@ -299,27 +320,12 @@ async def run_bot_consult(
 
     lifecycle.mark_active()
     try:
-        consult_trusted: set[str] = set(
-            getattr(target_bot, "approved_mcp_server_ids", None) or ()
+        consult_trusted = await resolve_consult_trusted_servers(
+            target_bot=target_bot,
+            parent_deps=parent_deps,
+            child_run_id=child_run_id,
+            get_chat=ChatRepository.get_chat,
         )
-        if (
-            parent_deps.persist_child_runs
-            and parent_deps.thread_id
-            and not parent_deps.incognito
-        ):
-            try:
-                chat_row = await ChatRepository.get_chat(parent_deps.thread_id)
-                if chat_row is not None:
-                    consult_trusted.update(
-                        getattr(chat_row, "approved_mcp_server_ids", None) or ()
-                    )
-            except Exception:
-                logger.warning(
-                    "Failed to load chat MCP trust for consult thread_id=%s child_run_id=%s",
-                    parent_deps.thread_id,
-                    child_run_id,
-                    exc_info=True,
-                )
         child_toolsets = filter_child_toolsets(parent_deps.toolsets, "all")
         child_mcp_registry = parent_deps.mcp_registry
         child_deps = WorkflowDeps(
@@ -333,7 +339,9 @@ async def run_bot_consult(
             tool_calls_collector=tool_calls,
             usage_collector=usage,
             timezone=parent_deps.timezone,
-            message_history=[],
+            message_history=(
+                list(resumed_state.message_history) if resumed_state is not None else []
+            ),
             new_messages=[],
             incognito=parent_deps.incognito,
             bot_id=target_bot.id,
@@ -348,6 +356,13 @@ async def run_bot_consult(
             child_limits=limits,
             persist_child_runs=parent_deps.persist_child_runs,
             is_child_run=True,
+            resuming=resumed_state is not None,
+            existing_steps=(
+                list(resumed_state.existing_steps) if resumed_state is not None else []
+            ),
+            deferred_tool_results=(
+                resumed_state.deferred_tool_results if resumed_state is not None else None
+            ),
             goal_id=parent_deps.goal_id,
             trigger=parent_deps.trigger,
             subagent_runner=parent_deps.subagent_runner,
@@ -356,7 +371,7 @@ async def run_bot_consult(
             bot_consult_runner=parent_deps.bot_consult_runner,
             toolsets=child_toolsets,
             mcp_registry=child_mcp_registry,
-            trusted_mcp_server_ids=frozenset(consult_trusted),
+            trusted_mcp_server_ids=consult_trusted,
             data_parts_collector=parent_deps.data_parts_collector,
         )
 
@@ -383,39 +398,26 @@ async def run_bot_consult(
             )
 
         if result.status == RUN_WAITING_INPUT:
+            bubbled_approval = build_bubbled_permission_approval(
+                parent_tool_call_id=getattr(ctx, "tool_call_id", None),
+                child_run_id=child_run_id,
+                prompt=prompt,
+                started_at=started_at,
+                usage=usage,
+                messages=result.messages,
+                pending_requests=result.pending_requests,
+                delegated_by="bot_consult",
+                bot_id=target_bot.id,
+                bot_name=target_bot.name,
+            )
+            if bubbled_approval is not None:
+                if not await lifecycle.pause():
+                    return await _finalize_persist_failure(
+                        lifecycle, messages=result.messages, answer=None
+                    )
+                await lifecycle.emit_status("needs_input")
+                raise bubbled_approval
             questions = extract_questions(result.pending_requests)
-            permission_tools = [
-                req.tool_name
-                for req in result.pending_requests
-                if getattr(req, "kind", None) == "permission" and req.tool_name
-            ]
-            if permission_tools and not questions:
-                perm_msg = (
-                    "Consulted bot paused because tool approval is required at "
-                    f"the top level for: {', '.join(permission_tools)}."
-                )
-                await lifecycle.finish(
-                    status=RUN_FAILED,
-                    stop_reason=STOP_ERROR,
-                    error=perm_msg,
-                )
-                await lifecycle.emit_status("failed", STOP_ERROR, error=perm_msg)
-                lifecycle.report(
-                    status="failed",
-                    stop_reason=STOP_ERROR,
-                    messages=result.messages,
-                    error=perm_msg,
-                )
-                return AskBotResult(
-                    success=False,
-                    run_id=child_run_id,
-                    bot_id=target_bot.id,
-                    bot_name=target_bot.name,
-                    status="failed",
-                    stop_reason=STOP_ERROR,
-                    error_code="permission_required",
-                    error=perm_msg,
-                )
             partial = collect_response_text(result.messages).strip() or None
             finalized = await lifecycle.finish(
                 status=RUN_COMPLETED,
@@ -489,6 +491,11 @@ async def run_bot_consult(
                 answer=answer_so_far or None,
             )
 
+        carried_qs = (
+            list(resumed_state.carried_questions)
+            if resumed_state is not None and resumed_state.carried_questions
+            else None
+        )
         if stop_reason == STOP_END_TURN:
             answer = (
                 result.output.strip() or collect_response_text(result.messages).strip()
@@ -498,6 +505,7 @@ async def run_bot_consult(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 messages=result.messages,
+                questions=carried_qs or (),
                 answer=answer,
             )
             return AskBotResult(
@@ -508,6 +516,7 @@ async def run_bot_consult(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 answer=answer,
+                questions=carried_qs,
             )
 
         partial = partial_answer_without_notice(result.messages)
@@ -551,6 +560,8 @@ async def run_bot_consult(
                 stop_reason=None,
                 error="Bot consultation was interrupted",
             )
+        raise
+    except ApprovalRequired:
         raise
     except Exception as exc:
         error_text = f"{type(exc).__name__}: {exc}"[:1000]

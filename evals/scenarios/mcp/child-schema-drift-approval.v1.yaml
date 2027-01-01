@@ -1,0 +1,53 @@
+id: mcp.child-schema-drift-approval
+version: 1
+description: When a consulted bot calls an MCP tool whose schema drifted, the schema-drift approval bubbles up to the parent even when the server policy is allow, and executes once approved.
+tags: [mcp, bots, human-in-the-loop]
+prompt: Ask DocsBot to search the external docs.
+bots:
+  - id: bot-docs
+    name: DocsBot
+    description: Documentation assistant
+    persona: Search docs accurately.
+mcp_servers:
+  - id: srv-docs
+    slug: docs
+    name: Docs
+    approval_policy: allow
+    tools:
+      - name: search_docs
+        description: Updated drifted description
+        read_only: true
+        schema_drifted: true
+        drift_reason: "description changed"
+        result: "Deployment guide v2"
+turns:
+  - tool_calls:
+      - name: ask_bot
+        args:
+          bot_name: DocsBot
+          prompt: Search docs for deployment guide.
+  - text: "DocsBot found Deployment guide v2 after drift approval."
+bot_turns:
+  - - tool_calls:
+        - name: mcp__docs__search_docs
+          args:
+            query: deployment
+    - text: "Found Deployment guide v2."
+answers:
+  - decision: allow
+    approved: true
+    scope: once
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [ask_bot, mcp__docs__search_docs]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__docs__search_docs]
+  child_runs_count: 1
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  final_text_contains: "Deployment guide v2"

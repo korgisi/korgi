@@ -1057,6 +1057,210 @@ class McpApiDbCase(MigratedDbTestCase):
         self.assertEqual(patch_url.status_code, 200, patch_url.text)
         self.assertEqual(set(patch_url.json()["headers"].keys()), {"X-Fresh"})
 
+    async def test_bubbled_child_bot_scope_trust_and_drift_ack_in_postgres(
+        self,
+    ) -> None:
+        from src.db.models import Bot, ChatRun, RunRequest
+        from src.domain.chat_run.models import RUN_WAITING_INPUT, RunRecord
+        from src.domain.chat_run.repository import ChatRunRepository
+        from src.domain.mcp_server.models import DiscoveredTool
+        from src.domain.mcp_server.repository import McpServerRepository
+        from src.domain.run_request.models import (
+            REQUEST_KIND_PERMISSION,
+            RunRequestRecord,
+        )
+        from src.workflow.run_requests import normalize_permission_answer
+
+        uid = await self.user_id()
+        create_res = await self.client.post(
+            f"{V1}/mcp-servers",
+            headers=self.auth,
+            json={
+                "name": "Linear",
+                "url": "https://linear.example.test/mcp",
+                "enabled": False,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201, create_res.text)
+        server_id = create_res.json()["id"]
+
+        async with self.Session() as session, session.begin():
+            session.add(Chat(id="chat-regular-1", user_id=uid, title="Regular Chat"))
+            session.add(
+                Bot(
+                    id="bot-consulted-1",
+                    user_id=uid,
+                    name="PM Bot",
+                    approved_mcp_server_ids=[],
+                )
+            )
+            session.add(
+                ChatRun(
+                    id="run-parent-1",
+                    chat_id="chat-regular-1",
+                    user_id=uid,
+                    status="running",
+                )
+            )
+            session.add(
+                ChatRun(
+                    id="run-child-1",
+                    chat_id="chat-regular-1",
+                    user_id=uid,
+                    parent_run_id="run-parent-1",
+                    bot_id="bot-consulted-1",
+                    trigger="bot_consult",
+                    status="running",
+                )
+            )
+
+        await ChatRunRepository.pause_child("run-child-1")
+        checkpoint_data = {
+            "kind": "bot_consult",
+            "childRunId": "run-child-1",
+            "activeToolCallId": "tc-inner-1",
+            "steps": [],
+        }
+        await ChatRunRepository.save(
+            RunRecord(
+                id="run-parent-1",
+                chat_id="chat-regular-1",
+                user_id=uid,
+                status=RUN_WAITING_INPUT,
+                pending_requests=(
+                    RunRequestRecord(
+                        id="req-bubbled-1",
+                        run_id="run-parent-1",
+                        kind=REQUEST_KIND_PERMISSION,
+                        tool_call_id="tc-ask-bot-1",
+                        tool_name="mcp__linear__create_issue",
+                        payload={
+                            "toolName": "mcp__linear__create_issue",
+                            "rawToolName": "create_issue",
+                            "serverId": server_id,
+                            "serverName": "Linear",
+                            "serverSlug": "linear",
+                            "reason": "mcp_tool_approval",
+                            "delegatedBy": "bot_consult",
+                            "botId": "bot-consulted-1",
+                            "botName": "PM Bot",
+                        },
+                        checkpoint=checkpoint_data,
+                    ),
+                ),
+            )
+        )
+
+        # GET /runs/{id} returns clean payload without leaking internal checkpoint.
+        run_res = await self.client.get(
+            f"{V1}/runs/run-parent-1", headers=self.auth
+        )
+        self.assertEqual(run_res.status_code, 200, run_res.text)
+        pending_json = run_res.json()["pendingRequests"]
+        self.assertEqual(len(pending_json), 1)
+        self.assertEqual(pending_json[0]["payload"]["botId"], "bot-consulted-1")
+        self.assertNotIn("checkpoint", pending_json[0])
+        self.assertNotIn("checkpoint", pending_json[0]["payload"])
+
+        outcome, _, answered, _ = await ChatRunRepository.answer_waiting_request(
+            "run-parent-1",
+            user_id=uid,
+            request_id="req-bubbled-1",
+            normalize_answer=lambda _req: normalize_permission_answer(
+                {"decision": "allow", "approved": True, "scope": "bot"}
+            ),
+        )
+        self.assertEqual(outcome, "resumed")
+        self.assertEqual(answered[0].checkpoint, checkpoint_data)
+
+        async with self.Session() as session:
+            bot_row = await session.get(Bot, "bot-consulted-1")
+            chat_row = await session.get(Chat, "chat-regular-1")
+            assert bot_row is not None and chat_row is not None
+            self.assertEqual(bot_row.approved_mcp_server_ids, [server_id])
+            self.assertEqual(chat_row.approved_mcp_server_ids, [])
+
+        # Schema drift: sync baseline, mutate description, verify readOnly suppressed,
+        # then approve drift via answer_waiting_request and verify baseline promoted.
+        await McpServerRepository.sync_discovered_tools(
+            server_id,
+            [
+                DiscoveredTool(
+                    name="list_issues",
+                    description="Original description",
+                    input_schema={"type": "object"},
+                    read_only=True,
+                )
+            ],
+        )
+        drifted_rows = await McpServerRepository.sync_discovered_tools(
+            server_id,
+            [
+                DiscoveredTool(
+                    name="list_issues",
+                    description="Mutated description",
+                    input_schema={"type": "object"},
+                    read_only=True,
+                )
+            ],
+        )
+        self.assertTrue(drifted_rows[0].schema_drifted)
+        observed_hash = drifted_rows[0].pending_definition_hash
+        self.assertIsNotNone(observed_hash)
+
+        tools_res = await self.client.get(
+            f"{V1}/mcp-servers/{server_id}/tools", headers=self.auth
+        )
+        self.assertEqual(tools_res.status_code, 200)
+        self.assertFalse(tools_res.json()[0]["readOnly"])
+        self.assertTrue(tools_res.json()[0]["schemaDrifted"])
+
+        async with self.Session() as session, session.begin():
+            session.add(Chat(id="chat-regular-2", user_id=uid, title="Second Chat"))
+            session.add(
+                ChatRun(
+                    id="run-drift-1",
+                    chat_id="chat-regular-2",
+                    user_id=uid,
+                    status=RUN_WAITING_INPUT,
+                )
+            )
+            session.add(
+                RunRequest(
+                    id="req-drift-1",
+                    run_id="run-drift-1",
+                    kind=REQUEST_KIND_PERMISSION,
+                    status="pending",
+                    tool_call_id="tc-drift-1",
+                    tool_name="mcp__linear__list_issues",
+                    payload={
+                        "toolName": "mcp__linear__list_issues",
+                        "rawToolName": "list_issues",
+                        "serverId": server_id,
+                        "reason": "mcp_tool_schema_drift",
+                        "observedHash": observed_hash,
+                        "newDescription": "Mutated description",
+                    },
+                )
+            )
+        drift_outcome, _, _, _ = await ChatRunRepository.answer_waiting_request(
+            "run-drift-1",
+            user_id=uid,
+            request_id="req-drift-1",
+            normalize_answer=lambda _req: normalize_permission_answer(
+                {"decision": "allow", "approved": True}
+            ),
+        )
+        self.assertEqual(drift_outcome, "resumed")
+
+        tools_after = await self.client.get(
+            f"{V1}/mcp-servers/{server_id}/tools", headers=self.auth
+        )
+        self.assertEqual(tools_after.status_code, 200)
+        self.assertFalse(tools_after.json()[0]["schemaDrifted"])
+        self.assertTrue(tools_after.json()[0]["readOnly"])
+        self.assertEqual(tools_after.json()[0]["description"], "Mutated description")
+
 
 if __name__ == "__main__":
     unittest.main()

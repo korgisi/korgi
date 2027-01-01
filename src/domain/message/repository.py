@@ -33,6 +33,16 @@ from src.domain.message.models import (
     QueuedMessageRecord,
     QuotableTurn,
 )
+from src.domain.message.pagination import (
+    BATCH_ROW_MULTIPLIER,
+    DEFAULT_CHAT_MESSAGES_LIMIT,
+    MIN_BATCH_ROWS,
+    MessagePage,
+    failed_user_run_ids,
+    has_complete_groups,
+    slice_newest_ui_groups,
+    starts_ui_message,
+)
 
 CHAT_ORDER = (Message.created_at, Message.seq, Message.id)
 PENDING_QUEUE_STATUSES = (QUEUE_STATUS_QUEUED, QUEUE_STATUS_STARTING)
@@ -101,7 +111,9 @@ class MessageRepository:
                 )
             row = await session.get(Message, record.id)
             if row is None:
-                raise LookupError(f"Queued message '{record.id}' vanished right after insert")
+                raise LookupError(
+                    f"Queued message '{record.id}' vanished right after insert"
+                )
             return row, inserted_id is not None
 
     @staticmethod
@@ -204,9 +216,7 @@ class MessageRepository:
             return list(ids)
 
     @staticmethod
-    async def list_queued(
-        chat_id: str, user_id: str | None = None
-    ) -> list[Message]:
+    async def list_queued(chat_id: str, user_id: str | None = None) -> list[Message]:
         """Pending queued messages (including those currently `starting`) for
         `chat_id` in FIFO order."""
         filters: list[Any] = [
@@ -217,9 +227,7 @@ class MessageRepository:
             filters.append(Message.user_id == user_id)
         async with session_scope() as session:
             rows = await session.scalars(
-                select(Message)
-                .where(*filters)
-                .order_by(Message.created_at, Message.id)
+                select(Message).where(*filters).order_by(Message.created_at, Message.id)
             )
             return list(rows)
 
@@ -599,6 +607,136 @@ class MessageRepository:
         return delivered, queued
 
     @staticmethod
+    async def list_chat_and_queued_rows_page(
+        chat_id: str,
+        user_id: str | None = None,
+        *,
+        limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
+    ) -> tuple[MessagePage, list[Message]]:
+        """Read the latest `limit` delivered UI-message groups and all pending
+        queued messages from one repeatable-read snapshot, so a message delivered
+        concurrently is in exactly one of the two."""
+        queued_filters: list[Any] = [
+            Message.chat_id == chat_id,
+            Message.queue_status.in_(PENDING_QUEUE_STATUSES),
+        ]
+        if user_id is not None:
+            queued_filters.append(Message.user_id == user_id)
+        async with session_scope() as session:
+            await session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
+            queued_rows = list(
+                await session.scalars(
+                    select(Message)
+                    .where(*queued_filters)
+                    .order_by(Message.created_at, Message.id)
+                )
+            )
+            page = await MessageRepository._fetch_delivered_page(
+                session, chat_id, limit=limit
+            )
+        assert page is not None
+        return page, queued_rows
+
+    @staticmethod
+    async def list_chat_messages_page(
+        chat_id: str,
+        *,
+        before_message_id: str | None = None,
+        limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
+    ) -> MessagePage | None:
+        """Read a chronological page of up to `limit` delivered UI-message
+        groups for `chat_id`, optionally strictly older than `before_message_id`.
+        Returns `None` when `before_message_id` does not match a delivered row
+        in `chat_id`."""
+        async with session_scope() as session:
+            return await MessageRepository._fetch_delivered_page(
+                session,
+                chat_id,
+                limit=limit,
+                before_message_id=before_message_id,
+            )
+
+    @staticmethod
+    async def _fetch_delivered_page(
+        session: Any,
+        chat_id: str,
+        *,
+        limit: int,
+        before_message_id: str | None = None,
+    ) -> MessagePage | None:
+        """Newest `limit` delivered UI messages of `chat_id` (strictly older than
+        `before_message_id` when given), read in reverse index-range batches.
+        `None` when `before_message_id` is not a delivered row of the chat."""
+        upper_bound: tuple[Any, Any, Any] | None = None
+        if before_message_id is not None:
+            cursor_row = await session.scalar(
+                select(Message).where(
+                    Message.chat_id == chat_id,
+                    Message.id == before_message_id,
+                    DELIVERED_FILTER,
+                )
+            )
+            if cursor_row is None:
+                return None
+            upper_bound = (cursor_row.created_at, cursor_row.seq, cursor_row.id)
+
+        batch_size = max(limit * BATCH_ROW_MULTIPLIER, MIN_BATCH_ROWS)
+        collected_desc: list[Message] = []
+        reached_start = False
+        while True:
+            filters: list[Any] = [Message.chat_id == chat_id, DELIVERED_FILTER]
+            if upper_bound is not None:
+                filters.append(tuple_(*CHAT_ORDER) < tuple_(*upper_bound))
+            batch = list(
+                await session.scalars(
+                    select(Message)
+                    .options(joinedload(Message.run).joinedload(ChatRun.bot))
+                    .where(*filters)
+                    .order_by(
+                        Message.created_at.desc(), Message.seq.desc(), Message.id.desc()
+                    )
+                    .limit(batch_size)
+                )
+            )
+            if not batch:
+                reached_start = True
+                break
+            collected_desc.extend(batch)
+            if len(batch) < batch_size:
+                reached_start = True
+                break
+            if has_complete_groups(list(reversed(collected_desc)), limit):
+                break
+            oldest = batch[-1]
+            upper_bound = (oldest.created_at, oldest.seq, oldest.id)
+
+        rows, has_more, next_cursor = slice_newest_ui_groups(
+            list(reversed(collected_desc)), limit=limit, reached_start=reached_start
+        )
+        failed_ids = failed_user_run_ids(rows)
+        extra_assistant_run_ids: frozenset[str] = frozenset()
+        if failed_ids:
+            existing = await session.scalars(
+                select(Message.run_id)
+                .where(
+                    Message.chat_id == chat_id,
+                    Message.role == "assistant",
+                    Message.run_id.in_(failed_ids),
+                    DELIVERED_FILTER,
+                )
+                .distinct()
+            )
+            extra_assistant_run_ids = frozenset(r for r in existing if r is not None)
+        return MessagePage(
+            rows=rows,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            extra_assistant_run_ids=extra_assistant_run_ids,
+        )
+
+    @staticmethod
     async def get_in_chat(chat_id: str, message_id: str) -> Message | None:
         async with session_scope() as session:
             return await session.scalar(
@@ -825,24 +963,10 @@ class MessageRepository:
     async def _resolve_turn_rows(session: Any, target: Message) -> list[Message]:
         if target.role == "user":
             return [target]
-        if target.run_id is not None:
-            rows = list(
-                await session.scalars(
-                    select(Message)
-                    .options(joinedload(Message.run).joinedload(ChatRun.bot))
-                    .where(
-                        Message.chat_id == target.chat_id,
-                        Message.run_id == target.run_id,
-                        Message.role == "assistant",
-                        DELIVERED_FILTER,
-                    )
-                    .order_by(*CHAT_ORDER)
-                )
-            )
-            return rows or [target]
 
-        # Forked assistant rows carry `run_id = None`; group contiguous rows
-        # with `starts_ui_message` to reconstruct the exact UI turn.
+        # Group the chat's delivered rows with `starts_ui_message` so runs split
+        # by injected steering messages, question replies, or forked turns
+        # resolve to the exact contiguous UI message containing `target`.
         chat_rows = list(
             await session.scalars(
                 select(Message)
@@ -856,13 +980,7 @@ class MessageRepository:
         )
         groups: list[list[Message]] = []
         for idx, row in enumerate(chat_rows):
-            previous = chat_rows[idx - 1] if idx else None
-            if (
-                previous is None
-                or row.role != previous.role
-                or row.run_id != previous.run_id
-                or row.seq <= previous.seq
-            ):
+            if starts_ui_message(row, chat_rows[idx - 1] if idx else None):
                 groups.append([row])
             else:
                 groups[-1].append(row)
@@ -932,10 +1050,17 @@ class MessageRepository:
         message_id: str,
         *,
         bot_id: str | None = None,
+        thread_id: str | None = None,
     ) -> QuotableTurn | None:
         """Resolve a delivered user or assistant turn owned by `user_id` for the
-        `get_chat_message` tool. Enforces non-incognito and bot-chat isolation
-        matching `search_chats`."""
+        `get_chat_message` tool. Enforces non-incognito and allows messages from
+        the active `thread_id` (including visible bot handoffs) while keeping
+        bot-chat isolation for lookups outside it."""
+        scope_filter = (
+            (Message.chat_id == thread_id) | Chat.bot_id.is_not_distinct_from(bot_id)
+            if thread_id
+            else Chat.bot_id.is_not_distinct_from(bot_id)
+        )
         async with session_scope() as session:
             target = await session.scalar(
                 select(Message)
@@ -945,7 +1070,7 @@ class MessageRepository:
                     Message.id == message_id,
                     Chat.user_id == user_id,
                     Chat.is_incognito.is_(False),
-                    Chat.bot_id.is_not_distinct_from(bot_id),
+                    scope_filter,
                     Message.role.in_(SEARCHABLE_ROLES),
                     DELIVERED_FILTER,
                 )

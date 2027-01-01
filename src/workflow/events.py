@@ -308,6 +308,25 @@ async def emit_routine_event(
     await emit_data(queue, "routine", data)
 
 
+async def emit_follow_up_event(
+    queue,
+    *,
+    action: str,
+    follow_up: dict[str, object],
+    run_id: str | None = None,
+) -> None:
+    """Stream a `data-follow-up` part when a one-shot follow-up is created or cancelled."""
+    job_id = str(follow_up.get("jobId") or "")
+    data: dict[str, object] = {
+        "id": f"follow-up:{job_id}",
+        "action": action,
+        "followUp": follow_up,
+    }
+    if run_id is not None:
+        data["runId"] = run_id
+    await emit_data(queue, "follow-up", data)
+
+
 def artifact_data_part(
     *,
     artifact_id: str,
@@ -378,6 +397,34 @@ async def emit_artifact(
     data = part["data"]
     assert isinstance(data, dict)
     await emit_data(queue, "artifact", data)
+
+
+async def emit_file(
+    queue,
+    *,
+    file_id: str,
+    status: str,
+    filename: str,
+    media_type: str,
+    key: str | None = None,
+    size_bytes: int | None = None,
+    error: str | None = None,
+) -> None:
+    """Stream a `data-file` part (`transferring` -> `done` / `error`) matching
+    the client attachment contract."""
+    data: dict[str, object] = {
+        "id": file_id,
+        "status": status,
+        "filename": filename,
+        "mediaType": media_type,
+    }
+    if key is not None:
+        data["key"] = key
+    if size_bytes is not None:
+        data["sizeBytes"] = size_bytes
+    if error is not None:
+        data["error"] = error
+    await emit_data(queue, "file", data)
 
 
 @contextlib.asynccontextmanager

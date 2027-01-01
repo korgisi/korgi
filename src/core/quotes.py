@@ -95,7 +95,13 @@ def extract_turn_text(role: str, contents: Sequence[Mapping[str, Any]]) -> str:
     assistant turn (`contents`), skipping thinking and tool-call internals."""
     if role == "user":
         texts: list[str] = []
+        has_quote_metadata = False
         for content in contents:
+            metadata = content.get("metadata")
+            if isinstance(metadata, Mapping) and isinstance(
+                metadata.get("quote"), Mapping
+            ) and metadata.get("quote"):
+                has_quote_metadata = True
             parts = content.get("parts")
             if not isinstance(parts, list):
                 continue
@@ -108,7 +114,8 @@ def extract_turn_text(role: str, contents: Sequence[Mapping[str, Any]]) -> str:
                 elif isinstance(value, list):
                     texts.extend(item for item in value if isinstance(item, str))
         raw = "\n".join(texts)
-        cleaned = _ATTACHMENT_MARKER_RE.sub("", strip_quote_block(raw)).strip()
+        unquoted = strip_quote_block(raw) if has_quote_metadata else raw
+        cleaned = _ATTACHMENT_MARKER_RE.sub("", unquoted).strip()
         if cleaned:
             return cleaned
         return _attachment_fallback_text(contents)

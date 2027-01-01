@@ -1,0 +1,64 @@
+id: mcp.child-parallel-approvals-sequential
+version: 1
+description: When a child run emits two parallel MCP write tool calls in one step, each pending request is surfaced sequentially and both decisions are delivered to the resumed child.
+tags: [mcp, subagents, critical, human-in-the-loop]
+prompt: Delegate creating a Linear issue and opening a GitHub PR in parallel.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created LIN-101"
+  - id: srv-github
+    slug: github
+    name: GitHub
+    tools:
+      - name: create_pr
+        description: Open a pull request
+        read_only: false
+        result: "Should not run"
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: File ticket and open PR
+          prompt: Create the issue and open the PR in parallel.
+          agent_type: general
+  - text: "Created LIN-101 and skipped the PR as requested."
+child_turns:
+  - - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Ship fix
+        - name: mcp__github__create_pr
+          args:
+            title: Ship fix PR
+    - text: "Created LIN-101; skipped opening the PR per user note."
+answers:
+  - decision: allow
+    approved: true
+    scope: once
+  - decision: deny
+    approved: false
+    note: "Hold off on opening the PR until tests finish"
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [task, mcp__linear__create_issue]
+  all_pending_request_tools: [mcp__linear__create_issue, mcp__github__create_pr]
+  child_runs_count: 1
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_tool_returns_contain:
+    - "Created LIN-101"
+    - "Hold off on opening the PR until tests finish"
+  child_tool_returns_exclude:
+    - "Should not run"
+  final_text_contains: LIN-101

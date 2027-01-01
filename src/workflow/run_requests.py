@@ -76,12 +76,17 @@ def extract_pending_requests(
             if isinstance(payload.get("toolName"), str) and payload["toolName"].strip()
             else call.tool_name
         )
+        raw_checkpoint = meta.get("checkpoint")
+        checkpoint = (
+            dict(raw_checkpoint) if isinstance(raw_checkpoint, Mapping) else None
+        )
         pending.append(
             PendingToolRequest(
                 kind=REQUEST_KIND_PERMISSION,
                 tool_call_id=call.tool_call_id,
                 tool_name=display_tool_name,
                 payload=payload,
+                checkpoint=checkpoint,
             )
         )
     return tuple(pending)
@@ -456,6 +461,25 @@ def normalize_permission_answer(raw_answer: Any) -> dict[str, Any]:
     return result
 
 
+def format_permission_denial_reason(
+    payload: Mapping[str, Any], answer: Mapping[str, Any]
+) -> str:
+    """Format a user permission denial into a model-facing `ToolDenied` message."""
+    tool_name = payload.get("toolName")
+    label = (
+        tool_name.strip()
+        if isinstance(tool_name, str) and tool_name.strip()
+        else "this tool"
+    )
+    note = answer.get("note")
+    if isinstance(note, str) and note.strip():
+        return f"The user denied permission to run {label}: {note.strip()}"
+    return (
+        f"The user denied permission to run {label}. "
+        "Do not retry it without asking."
+    )
+
+
 def build_deferred_tool_results(
     answered_requests: Sequence[Any],
     already_resolved_ids: set[str],
@@ -466,12 +490,14 @@ def build_deferred_tool_results(
     calls do not yet have a stored return row.
 
     When resuming an `interrupted` run (`include_approved_permissions=False`),
-    previously approved `permission` requests are excluded so crash recovery
-    never silently re-executes a side-effecting tool that may have already run
-    before the crash; `plan_resume` handles those cut-off calls safely instead.
+    previously approved `permission` requests and checkpointed child delegations
+    are excluded so crash recovery never silently re-executes a side-effecting
+    tool or child turn that may have already run before the crash; `plan_resume`
+    handles those cut-off calls safely instead.
     """
     calls: dict[str, Any] = {}
     approvals: dict[str, ToolApproved | ToolDenied] = {}
+    metadata: dict[str, dict[str, Any]] = {}
     for req in answered_requests:
         call_id = getattr(req, "tool_call_id", None)
         if not call_id or call_id in already_resolved_ids:
@@ -479,30 +505,44 @@ def build_deferred_tool_results(
         kind = getattr(req, "kind", None)
         payload = req.payload if isinstance(req.payload, dict) else {}
         answer = req.answer if isinstance(req.answer, dict) else {}
+        checkpoint = getattr(req, "checkpoint", None)
         if kind == REQUEST_KIND_QUESTION:
             calls[call_id] = format_question_tool_result(payload, answer)
         elif kind == REQUEST_KIND_PERMISSION:
             approved = bool(answer.get("approved")) or answer.get("decision") == "allow"
-            if approved:
+            if isinstance(checkpoint, Mapping):
+                if not include_approved_permissions:
+                    continue
+                approvals[call_id] = ToolApproved()
+                metadata[call_id] = {
+                    "child_checkpoint": dict(checkpoint),
+                    "child_answer": dict(answer),
+                    "child_payload": dict(payload),
+                }
+            elif approved:
                 if include_approved_permissions:
                     approvals[call_id] = ToolApproved()
+                    if (
+                        payload.get("reason") == "mcp_tool_schema_drift"
+                        and "observedHash" in payload
+                    ):
+                        metadata[call_id] = {
+                            "approved_observed_hash": payload.get("observedHash"),
+                        }
+                    else:
+                        metadata.pop(call_id, None)
+                else:
+                    metadata.pop(call_id, None)
             else:
-                tool_name = payload.get("toolName")
-                label = (
-                    tool_name.strip()
-                    if isinstance(tool_name, str) and tool_name.strip()
-                    else "this tool"
+                approvals[call_id] = ToolDenied(
+                    format_permission_denial_reason(payload, answer)
                 )
-                note = answer.get("note")
-                reason = (
-                    f"The user denied permission to run {label}: {note.strip()}"
-                    if isinstance(note, str) and note.strip()
-                    else f"The user denied permission to run {label}. Do not retry it without asking."
-                )
-                approvals[call_id] = ToolDenied(reason)
+                metadata.pop(call_id, None)
     if not calls and not approvals:
         return None
-    return DeferredToolResults(calls=calls, approvals=approvals)
+    return DeferredToolResults(
+        calls=calls, approvals=approvals, metadata=metadata
+    )
 
 
 def request_push_preview(request: Any) -> str | None:

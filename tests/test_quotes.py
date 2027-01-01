@@ -114,8 +114,24 @@ class TestQuoteHelpers(unittest.TestCase):
             "User follow-up\n[ATTACHMENT: uploads/a (text/plain) — use the retrieve_attachment tool to access this file]",
             nested_turn,
         )
-        user_rows = [dump_model_message(ModelRequest(parts=[UserPromptPart(content=nested_prompt)]))]
+        user_rows = [
+            dump_model_message(
+                ModelRequest(
+                    parts=[UserPromptPart(content=nested_prompt)],
+                    metadata={"quote": build_quote_metadata(nested_turn)},
+                )
+            )
+        ]
         self.assertEqual(extract_turn_text("user", user_rows), "User follow-up")
+
+    def test_preserves_literal_quoted_message_tag_without_quote_metadata(self) -> None:
+        literal = "<quoted_message>User-authored literal XML</quoted_message>"
+        req = dump_model_message(ModelRequest(parts=[UserPromptPart(content=literal)]))
+        self.assertEqual(extract_turn_text("user", [req]), literal)
+        self.assertEqual(
+            user_parts_from_content(req),
+            [{"type": "text", "text": literal}],
+        )
 
     def test_extract_turn_text_falls_back_to_attachment_filename(self) -> None:
         req = ModelRequest(
@@ -168,12 +184,20 @@ class TestQuoteHelpers(unittest.TestCase):
 
 
 class TestGetChatMessageTool(unittest.IsolatedAsyncioTestCase):
-    def _ctx(self, *, incognito: bool = False, user_id: str | None = "user-1", bot_id: str | None = None):
+    def _ctx(
+        self,
+        *,
+        incognito: bool = False,
+        user_id: str | None = "user-1",
+        bot_id: str | None = None,
+        thread_id: str = "chat-1",
+    ):
         return SimpleNamespace(
             deps=SimpleNamespace(
                 incognito=incognito,
                 resource_id=user_id,
                 bot_id=bot_id,
+                thread_id=thread_id,
             )
         )
 
@@ -186,7 +210,10 @@ class TestGetChatMessageTool(unittest.IsolatedAsyncioTestCase):
         ) as mock_lookup:
             result = await get_chat_message(self._ctx(bot_id="bot-a"), "msg-huge")
         mock_lookup.assert_awaited_once_with(
-            user_id="user-1", message_id="msg-huge", bot_id="bot-a"
+            user_id="user-1",
+            message_id="msg-huge",
+            bot_id="bot-a",
+            thread_id="chat-1",
         )
         self.assertIsInstance(result, GetChatMessageSuccess)
         assert isinstance(result, GetChatMessageSuccess)

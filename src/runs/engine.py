@@ -49,6 +49,7 @@ from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_COMPLETED,
     RUN_INTERRUPTED,
+    RUN_RUNNING,
     RUN_WAITING_INPUT,
     TRIGGER_GOAL,
     TRIGGER_SCHEDULED,
@@ -470,18 +471,27 @@ class RunEngine:
             return AnswerResult("run_not_waiting", status=status_detail)
         if outcome == "request_not_pending":
             return AnswerResult("request_not_pending", status=status_detail)
-        granted_bot_scope = any(
-            req.id == request_id
+        granted_bot_reqs = [
+            req
+            for req in answered
+            if req.id == request_id
             and req.kind == REQUEST_KIND_PERMISSION
             and isinstance(req.answer, dict)
             and req.answer.get("approved") is True
             and req.answer.get("scope") == "bot"
-            for req in answered
-        )
+        ]
+        payload_bot_id: str | None = None
+        for req in granted_bot_reqs:
+            if isinstance(req.payload, dict):
+                raw_bid = req.payload.get("botId")
+                if isinstance(raw_bid, str) and raw_bid.strip():
+                    payload_bot_id = raw_bid.strip()
+                    break
+        granted_bot_scope = bool(granted_bot_reqs)
 
         if outcome == "answered":
             if granted_bot_scope:
-                target_bot_id = chat_run.bot_id
+                target_bot_id = payload_bot_id or chat_run.bot_id
                 if target_bot_id is None:
                     chat_for_bot = await ChatRepository.get_chat(chat_run.chat_id)
                     if chat_for_bot is not None and chat_for_bot.user_id == user_id:
@@ -501,7 +511,7 @@ class RunEngine:
                 )
                 return AnswerResult("run_not_found")
             if granted_bot_scope:
-                target_bot_id = chat_run.bot_id or chat.bot_id
+                target_bot_id = payload_bot_id or chat_run.bot_id or chat.bot_id
                 if target_bot_id is not None:
                     publish_bot_updated(user_id, target_bot_id)
 
@@ -1634,8 +1644,18 @@ class RunEngine:
                     request_id=first.id,
                     body=request_push_preview(first),
                 )
-        # Scheduled runs push their stored notification instead; a client that
-        # is reading the stream sees the reply itself.
+        # Scheduled runs push their stored notification instead; when a
+        # scheduled follow-up paused in `waiting_input` and later resumed to a
+        # terminal status, settle its notification here idempotently.
+        if (
+            job.kind == "scheduled_job"
+            and status not in (RUN_RUNNING, RUN_WAITING_INPUT)
+        ):
+            from src.workflow.scheduled_run import settle_scheduled_run_with_retry
+
+            await settle_scheduled_run_with_retry(
+                run.id, incognito=outcome.incognito
+            )
         if (
             job.kind == "chat"
             and outcome.status == "completed"

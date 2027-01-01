@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -194,11 +195,26 @@ def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, An
             pending_step_texts.append("".join(step_text_pieces))
 
     flush_pending_texts()
+    file_parts: list[dict[str, Any]] = []
+    file_index_by_url: dict[str, int] = {}
     data_parts: list[dict[str, Any]] = []
     data_index_by_id: dict[str, int] = {}
     for content in contents:
         meta = _metadata(content)
-        parts.extend(meta.get("files") or [])
+        for file_part in meta.get("files") or []:
+            if not isinstance(file_part, dict):
+                continue
+            file_url = file_part.get("url")
+            if (
+                isinstance(file_url, str)
+                and file_url
+                and file_url in file_index_by_url
+            ):
+                file_parts[file_index_by_url[file_url]] = file_part
+            else:
+                if isinstance(file_url, str) and file_url:
+                    file_index_by_url[file_url] = len(file_parts)
+                file_parts.append(file_part)
         for part in meta.get("dataParts") or []:
             if not isinstance(part, dict):
                 continue
@@ -209,6 +225,7 @@ def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, An
                 if isinstance(part_id, str) and part_id:
                     data_index_by_id[part_id] = len(data_parts)
                 data_parts.append(part)
+    parts.extend(file_parts)
     parts.extend(data_parts)
     return parts
 
@@ -225,6 +242,8 @@ def _assistant_metadata(
 def to_chat_messages(
     rows: Sequence[Message],
     bookmarks: Mapping[str, datetime] | None = None,
+    *,
+    existing_assistant_run_ids: AbstractSet[str] | None = None,
 ) -> list[UiChatMessage]:
     """Fold `rows` (chat order: created_at, seq, id) into UI messages. A
     message takes the id of its first row; an assistant message gets its run's
@@ -242,6 +261,8 @@ def to_chat_messages(
         for group in groups
         if group[0].role == "assistant" and group[0].run_id is not None
     }
+    if existing_assistant_run_ids:
+        assistant_run_ids.update(existing_assistant_run_ids)
 
     messages: list[UiChatMessage] = []
     for group in groups:

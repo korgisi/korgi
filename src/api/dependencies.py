@@ -95,7 +95,11 @@ def get_runs_service(request: Request) -> RunsService:
 
 
 def get_goals_service(request: Request) -> GoalsService:
-    return GoalsService(get_run_engine(request), get_settings(request))
+    return GoalsService(
+        get_run_engine(request),
+        get_settings(request),
+        get_run_rate_limiter(request),
+    )
 
 
 def get_user_settings_service(request: Request) -> UserSettingsService:

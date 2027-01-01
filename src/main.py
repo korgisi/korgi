@@ -20,6 +20,7 @@ from src.core.chat_model import (
     configure_openrouter_provider_sort,
     configure_reasoning_effort,
 )
+from src.core.generated_files import configure_max_generated_file_bytes
 from src.core.logging import configure_logging, resolve_log_file
 from src.core.openrouter import (
     OpenRouterClient,
@@ -98,6 +99,7 @@ def main() -> None:
     configure_child_run_limits(settings.child_run_limits)
     configure_goal_limits(settings.goal_limits)
     configure_compaction_limits(settings.compaction_limits)
+    configure_max_generated_file_bytes(settings.max_generated_file_bytes)
     configure_secrets(settings.secret_key.get_secret_value())
     configure_push_relay(
         settings.push_relay_url,

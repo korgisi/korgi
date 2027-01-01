@@ -75,6 +75,7 @@ async def get_chat_message(
         user_id=user_id,
         message_id=cleaned_id,
         bot_id=ctx.deps.bot_id,
+        thread_id=ctx.deps.thread_id,
     )
     if turn is None:
         return GetChatMessageError(

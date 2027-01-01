@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import RunContext
 
 from src.core.quotes import strip_quote_block
+from src.core.untrusted import frame_untrusted_text
 from src.deps import RunDeps
 from src.domain.message.repository import MessageRepository
 from src.workflow.history import ATTACHMENT_MARKER
@@ -134,7 +135,11 @@ async def search_chats(
                     ChatSearchSnippetResult(
                         message_id=snippet.message_id,
                         role=snippet.role,
-                        snippet=_clean_snippet(snippet.snippet),
+                        snippet=frame_untrusted_text(
+                            _clean_snippet(snippet.snippet),
+                            source="chat_search",
+                            label=f"{hit.chat_id}/{snippet.message_id}",
+                        ),
                         created_at=_format_utc(snippet.created_at),
                     )
                     for snippet in hit.matches
