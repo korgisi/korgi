@@ -428,9 +428,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                             raw_name,
                             exc_info=True,
                         )
-            elif not self.allow_approval_requests or bool(
-                getattr(getattr(ctx, "deps", None), "is_child_run", False)
-            ):
+            elif not self.allow_approval_requests:
                 return {
                     "error": True,
                     "schema_drifted": True,
@@ -439,10 +437,8 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "drift_reason": drift_reason,
                     "message": (
                         f"MCP tool {name!r} has an unapproved schema change "
-                        f"({drift_reason}) and cannot be called from a delegated "
-                        "sub-agent run without user approval. Report this to the "
-                        "parent agent so it can ask the user or call the tool "
-                        "directly at the top level."
+                        f"({drift_reason}) and cannot be called without interactive "
+                        "user approval."
                     ),
                 }
             else:
@@ -455,17 +451,22 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     drift_reason,
                 )
                 baseline = self.approved_baselines.get(raw_name)
+                metadata = tool_def.metadata if tool_def is not None else None
                 payload = build_mcp_drift_payload(
                     tool_name=name,
+                    raw_tool_name=raw_name,
                     tool_call_id=getattr(ctx, "tool_call_id", None),
                     args=tool_args,
                     drift_reason=drift_reason,
                     server_slug=self.slug,
+                    server_id=self.server_id,
+                    server_name=self.server_name,
                     observed_hash=live_hash,
                     new_description=live_desc,
                     previous_description=(
                         baseline.description if baseline is not None else None
                     ),
+                    metadata=metadata,
                 )
                 raise ApprovalRequired(metadata={"payload": payload})
         else:
@@ -483,9 +484,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 metadata=metadata,
             )
             if needs_approval and not getattr(ctx, "tool_call_approved", False):
-                if not self.allow_approval_requests or bool(
-                    getattr(deps, "is_child_run", False)
-                ):
+                if not self.allow_approval_requests:
                     return {
                         "error": True,
                         "approval_required": True,
@@ -493,9 +492,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                         "tool": name,
                         "message": (
                             f"MCP tool {name!r} requires interactive user approval "
-                            "and cannot be called from a delegated child run. "
-                            "Report this to the parent agent so it can ask the user "
-                            "or call the tool directly at the top level."
+                            "and cannot be called in this context."
                         ),
                     }
                 raise ApprovalRequired(

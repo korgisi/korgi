@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
-from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -15,18 +15,17 @@ from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
+from src.api.schemas.runs import SendMessageRequest
+from src.api.services import goals as goals_service_mod
 from src.api.services import runs as runs_service_mod
+from src.api.services.runs import RunsService
 from src.core.realtime import UserEventHub
-from src.core.run_rate_limit import (
-    RunRateLimiter,
-    clear_deleted_daily_spend,
-    deleted_daily_spend,
-    record_deleted_daily_spend,
-)
+from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.runs import engine as engine_mod
 from src.runs.admission import Admitted
 from src.runs.engine import RunEngine
+from src.runs.models import RunJob
 
 USER = CurrentUser("u1")
 
@@ -67,7 +66,6 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
         *,
         rate_limit: int = 30,
         max_concurrent: int = 5,
-        daily_spend_limit: Decimal = Decimal("25.00"),
         hold_event: asyncio.Event | None = None,
     ):
         def source(**kwargs):
@@ -93,7 +91,6 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
             database_url="postgres://db/app",
             run_rate_limit_per_minute=rate_limit,
             max_concurrent_runs=max_concurrent,
-            daily_spend_limit_usd=daily_spend_limit,
             **S3_SETTINGS,
             **ADMIN_SETTINGS,
             **OPENROUTER_SETTINGS,
@@ -108,7 +105,9 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[require_user] = lambda: USER
         return app, engine
 
-    async def test_per_minute_rate_limit_returns_429_with_retry_after(self) -> None:
+    async def test_per_minute_rate_limit_returns_429_with_retry_after_and_details(
+        self,
+    ) -> None:
         app, engine = self._build_app(rate_limit=2)
         with (
             patch.object(
@@ -126,11 +125,6 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
                 engine_mod.ChatRunRepository,
                 "get_waiting_for_chat",
                 AsyncMock(return_value=None),
-            ),
-            patch.object(
-                runs_service_mod.ChatRunRepository,
-                "daily_spend_usd",
-                AsyncMock(return_value=Decimal("0")),
             ),
             patch.object(
                 runs_service_mod.MessageRepository,
@@ -151,58 +145,23 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 429)
-        self.assertEqual(r3.json()["error"]["code"], "rate_limited")
+        err = r3.json()["error"]
+        self.assertEqual(err["code"], "rate_limited")
+        self.assertEqual(err["details"]["reason"], "rate_limit")
+        self.assertGreaterEqual(err["details"]["retryAfterSeconds"], 1)
         self.assertGreaterEqual(int(r3.headers["retry-after"]), 1)
 
-    async def test_daily_spend_limit_returns_429(self) -> None:
-        app, engine = self._build_app(daily_spend_limit=Decimal("10.00"))
-        with (
-            patch.object(
-                runs_service_mod.MessageRepository,
-                "get_by_id",
-                AsyncMock(return_value=None),
-            ),
-            patch.object(
-                runs_service_mod.ChatRunRepository,
-                "daily_spend_usd",
-                AsyncMock(return_value=Decimal("10.00")),
-            ),
-        ):
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://test"
-            ) as client:
-                response = await client.post(
-                    "/api/v1/chats/c1/messages", json=_send_body("m1")
-                )
-            await engine.shutdown()
-
-        self.assertEqual(response.status_code, 429)
-        self.assertEqual(response.json()["error"]["code"], "rate_limited")
-        self.assertIn("Daily spend limit", response.json()["error"]["message"])
-
-    async def test_completed_duplicate_returns_empty_stream_even_when_limits_exhausted(
+    async def test_completed_duplicate_returns_empty_stream_even_when_rate_limited(
         self,
     ) -> None:
-        from types import SimpleNamespace
-
-        app, engine = self._build_app(
-            rate_limit=1, daily_spend_limit=Decimal("0.01")
-        )
+        app, engine = self._build_app(rate_limit=1)
         # Exhaust rate limiter up front.
         app.state.run_rate_limiter.check_and_record(USER.id)
         completed_row = SimpleNamespace(id="m-done", queue_status=None)
-        with (
-            patch.object(
-                runs_service_mod.MessageRepository,
-                "get_by_id",
-                AsyncMock(return_value=completed_row),
-            ),
-            patch.object(
-                runs_service_mod.ChatRunRepository,
-                "daily_spend_usd",
-                AsyncMock(return_value=Decimal("99.00")),
-            ),
+        with patch.object(
+            runs_service_mod.MessageRepository,
+            "get_by_id",
+            AsyncMock(return_value=completed_row),
         ):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
@@ -216,26 +175,12 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("data: [DONE]", response.text)
 
-    def test_deleted_daily_spend_ledger_tracks_and_prunes_by_day(self) -> None:
-        from datetime import date
-
-        clear_deleted_daily_spend()
-        self.addCleanup(clear_deleted_daily_spend)
-        d1 = date(2026, 12, 30)
-        d2 = date(2026, 12, 31)
-        record_deleted_daily_spend("u1", d1, Decimal("4.50"))
-        self.assertEqual(deleted_daily_spend("u1", d1), Decimal("4.50"))
-        record_deleted_daily_spend("u1", d2, Decimal("2.25"))
-        self.assertEqual(deleted_daily_spend("u1", d1), Decimal("0"))
-        self.assertEqual(deleted_daily_spend("u1", d2), Decimal("2.25"))
-
-    async def test_concurrency_cap_blocks_extra_chat_but_allows_reconnect(self) -> None:
-        from src.api.schemas.runs import SendMessageRequest
-        from src.api.services.runs import RunsService
-        from src.runs.models import RunJob
-
+    async def test_concurrency_cap_blocks_extra_chat_and_goal_but_allows_reconnect(
+        self,
+    ) -> None:
         gate = asyncio.Event()
         app, engine = self._build_app(max_concurrent=1, hold_event=gate)
+        fake_chat = SimpleNamespace(id="c3", user_id=USER.id, bot_id=None)
         with (
             patch.object(
                 engine_mod,
@@ -254,14 +199,14 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=None),
             ),
             patch.object(
-                runs_service_mod.ChatRunRepository,
-                "daily_spend_usd",
-                AsyncMock(return_value=Decimal("0")),
-            ),
-            patch.object(
                 runs_service_mod.MessageRepository,
                 "get_by_id",
                 AsyncMock(return_value=None),
+            ),
+            patch.object(
+                goals_service_mod.GoalsService,
+                "_ensure_chat",
+                AsyncMock(return_value=fake_chat),
             ),
             patch.object(engine_mod, "push_reply_ready", AsyncMock()),
         ):
@@ -284,8 +229,21 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
                 blocked = await client.post(
                     "/api/v1/chats/c2/messages", json=_send_body("m2")
                 )
+                # Direct goal creation on another chat also enforces the cap.
+                blocked_goal = await client.post(
+                    "/api/v1/chats/c3/goals", json={"objective": "Do work"}
+                )
+
             self.assertEqual(blocked.status_code, 429)
             self.assertEqual(blocked.json()["error"]["code"], "rate_limited")
+            self.assertEqual(
+                blocked.json()["error"]["details"], {"reason": "concurrency_limit"}
+            )
+            self.assertEqual(blocked_goal.status_code, 429)
+            self.assertEqual(
+                blocked_goal.json()["error"]["details"],
+                {"reason": "concurrency_limit"},
+            )
 
             # Reconnecting to the same active run id still succeeds even at the cap.
             service = RunsService(

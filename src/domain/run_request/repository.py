@@ -51,6 +51,7 @@ class RunRequestRepository:
                     tool_call_id=req.tool_call_id,
                     tool_name=req.tool_name,
                     payload=req.payload,
+                    checkpoint=req.checkpoint,
                 )
                 session.add(row)
                 if req.tool_call_id is not None:

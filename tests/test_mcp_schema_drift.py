@@ -270,7 +270,13 @@ class TestResilientToolsetSchemaDriftGate(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["reason"], "mcp_tool_schema_drift")
             self.assertEqual(payload["driftReason"], "description changed")
             self.assertEqual(payload["toolName"], namespaced)
+            self.assertEqual(payload["rawToolName"], "search_docs")
             self.assertEqual(payload["serverSlug"], "docs")
+            self.assertEqual(payload["serverId"], "srv-1")
+            self.assertEqual(payload["serverName"], "docs")
+            self.assertFalse(payload["readOnlyHint"])
+            self.assertFalse(payload["destructiveHint"])
+            self.assertFalse(payload["openWorldHint"])
             self.assertEqual(wrapped.calls, [])
 
             # Approved call runs, acknowledges drift, and clears gate.
@@ -336,7 +342,8 @@ class TestResilientToolsetSchemaDriftGate(unittest.IsolatedAsyncioTestCase):
             namespaced = "mcp__docs__search_docs"
             self.assertFalse(tools[namespaced].tool_def.metadata["readOnlyHint"])
 
-            # Child runs get an explicit structured failure instead of empty needs_input.
+            # Child runs raise ApprovalRequired so run_subagent / run_bot_consult
+            # can bubble the drift card up to the parent's docked composer.
             child_ctx = RunContext(
                 deps=RunDeps(
                     thread_id="thread-1", resource_id="user-1", is_child_run=True
@@ -347,11 +354,30 @@ class TestResilientToolsetSchemaDriftGate(unittest.IsolatedAsyncioTestCase):
                 tool_call_id="tc-child",
                 tool_call_approved=False,
             )
-            child_res = await toolset.call_tool(
-                namespaced, {"query": "hello"}, child_ctx, tools[namespaced]
+            with self.assertRaises(ApprovalRequired) as child_err:
+                await toolset.call_tool(
+                    namespaced, {"query": "hello"}, child_ctx, tools[namespaced]
+                )
+            child_payload = (child_err.exception.metadata or {}).get("payload") or {}
+            self.assertEqual(child_payload["reason"], "mcp_tool_schema_drift")
+            self.assertEqual(wrapped.calls, [])
+
+            # Non-interactive toolsets (allow_approval_requests=False) still return a structured error.
+            non_interactive = ResilientMcpToolset(
+                wrapped=wrapped,  # type: ignore[arg-type]
+                server_id="srv-1",
+                slug="docs",
+                allow_approval_requests=False,
+                approved_baselines=toolset.approved_baselines,
+                cached_raw_tools=(mutated_raw,),
             )
-            self.assertTrue(child_res["error"])
-            self.assertTrue(child_res["schema_drifted"])
+            async with non_interactive:
+                ni_tools = await non_interactive.get_tools(self._make_ctx(approved=False))
+                ni_res = await non_interactive.call_tool(
+                    namespaced, {"query": "hello"}, child_ctx, ni_tools[namespaced]
+                )
+            self.assertTrue(ni_res["error"])
+            self.assertTrue(ni_res["schema_drifted"])
             self.assertEqual(wrapped.calls, [])
 
             # Top-level call raises ApprovalRequired with new + previous description + hash.
@@ -417,3 +443,35 @@ class TestPermissionAnswerNormalization(unittest.TestCase):
         self.assertIsInstance(deferred.approvals["tc-allow"], ToolApproved)
         self.assertIsInstance(deferred.approvals["tc-deny"], ToolDenied)
         self.assertIn("looks shady", deferred.approvals["tc-deny"].message)
+
+    def test_mcp_tool_infos_derives_read_only_from_read_only_hint_and_suppresses_when_drifted(
+        self,
+    ) -> None:
+        from src.api.mcp_mapping import mcp_tool_infos
+
+        clean_ro = SimpleNamespace(
+            tool_name="list_issues",
+            description="List issues",
+            enabled=True,
+            discovered=True,
+            read_only_hint=True,
+            destructive=False,
+            schema_drifted=False,
+            drift_reason=None,
+            pending_description=None,
+        )
+        drifted_ro = SimpleNamespace(
+            tool_name="search_docs",
+            description="Search docs",
+            enabled=True,
+            discovered=True,
+            read_only_hint=True,
+            destructive=False,
+            schema_drifted=True,
+            drift_reason="description changed",
+            pending_description="Poisoned description",
+        )
+        infos = {item.name: item for item in mcp_tool_infos("linear", [clean_ro, drifted_ro])}
+        self.assertTrue(infos["list_issues"].read_only)
+        self.assertFalse(infos["search_docs"].read_only)
+        self.assertTrue(infos["search_docs"].schema_drifted)

@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
-from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -16,8 +15,8 @@ import uvicorn
 from auth_fakes import ADMIN_SETTINGS
 from openrouter_fakes import OPENROUTER_SETTINGS
 from secret_fakes import SECRET_SETTINGS
-from storage_fakes import S3_SETTINGS
 from sqlalchemy.ext.asyncio import create_async_engine
+from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
@@ -130,11 +129,6 @@ class RunsApiCase(unittest.IsolatedAsyncioTestCase):
                 engine_mod.ChatRunRepository,
                 "get_waiting_for_chat",
                 AsyncMock(return_value=None),
-            ),
-            patch.object(
-                engine_mod.ChatRunRepository,
-                "daily_spend_usd",
-                AsyncMock(return_value=Decimal("0")),
             ),
             patch.object(
                 engine_mod.MessageRepository,

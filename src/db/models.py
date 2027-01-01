@@ -450,6 +450,8 @@ class RunRequest(TimestampsMixin, Base):
     tool_name: Mapped[str | None] = mapped_column(Text)
     # Questions and choices, or the tool arguments to approve.
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    # Optional serialized child-run checkpoint for bubbled sub-agent / bot approvals.
+    checkpoint: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     answer: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     answered_at: Mapped[datetime | None] = mapped_column(DateTime())
 
@@ -876,14 +878,11 @@ class McpToolConfig(TimestampsMixin, Base):
     # `description`, `inputSchema`, `readOnlyHint`). Null on legacy rows until
     # first discovery baselines them.
     definition_hash: Mapped[str | None] = mapped_column(Text)
-    # Last approved `readOnlyHint` annotation for drift comparison.
+    # Last approved `readOnlyHint` annotation for baseline comparison and UI display.
     read_only_hint: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
-    # Latest observed `readOnlyHint` / `destructiveHint` annotations for UI display.
-    read_only: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default=text("false")
-    )
+    # Latest observed `destructiveHint` annotation for UI display.
     destructive: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )

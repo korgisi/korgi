@@ -17,6 +17,7 @@ from src.api.schemas.goals import (
 from src.api.services.settings import UserSettingsService
 from src.background.queueing import defer_goal_segment, try_defer_goal_segment
 from src.core.realtime import publish_chat_updated, publish_goal_updated
+from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.db.models import Goal
 from src.domain.bot.repository import BotRepository
@@ -48,10 +49,16 @@ INCOGNITO_NOT_SUPPORTED = "Goal mode is not supported in incognito chats"
 
 
 class GoalsService:
-    def __init__(self, engine: RunEngine, settings: Settings) -> None:
+    def __init__(
+        self,
+        engine: RunEngine,
+        settings: Settings,
+        rate_limiter: RunRateLimiter | None = None,
+    ) -> None:
         self._engine = engine
         self._settings = settings
         self._settings_service = UserSettingsService(settings)
+        self._rate_limiter = rate_limiter
 
     async def create(
         self,
@@ -74,11 +81,38 @@ class GoalsService:
             bot_id=body.bot_id,
             is_incognito=False,
         )
+        max_concurrent = (
+            self._settings.max_concurrent_runs
+            if self._settings.max_concurrent_runs > 0
+            else None
+        )
         with self._engine.enter_chat_mutation(chat.id) as allowed:
             if not allowed:
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
                     "This conversation is currently resetting or being deleted; please try again",
+                )
+            if self._rate_limiter is not None:
+                retry_after = self._rate_limiter.check_and_record(user_id)
+                if retry_after > 0:
+                    raise ApiError(
+                        ApiErrorCode.RATE_LIMITED,
+                        "Too many messages sent; please wait before trying again",
+                        details={
+                            "reason": "rate_limit",
+                            "retryAfterSeconds": retry_after,
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+            if (
+                max_concurrent is not None
+                and self._engine.active_for_chat(chat.id) is None
+                and len(list(self._engine.active_runs())) >= max_concurrent
+            ):
+                raise ApiError(
+                    ApiErrorCode.RATE_LIMITED,
+                    "Too many concurrent runs in progress; wait for an active run to finish",
+                    details={"reason": "concurrency_limit"},
                 )
             caps = await self._settings_service.resolve_goal_caps(user_id)
             goal_id = str(uuid4())
@@ -97,9 +131,6 @@ class GoalsService:
                     "This chat already has an active goal",
                 ) from exc
 
-            publish_goal_updated(user_id, serialize_goal(goal))
-            publish_chat_updated(user_id, chat.id)
-
             run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
             user_parts = [{"type": "text", "text": goal.objective}]
             started = await self._engine.start(
@@ -116,8 +147,18 @@ class GoalsService:
                     timezone=timezone,
                     is_incognito=False,
                     limits=compute_segment_limits(goal),
+                    max_concurrent_runs=max_concurrent,
                 )
             )
+            if started.kind == "concurrency_limit":
+                await GoalRepository.delete_unstarted(goal.id, user_id)
+                raise ApiError(
+                    ApiErrorCode.RATE_LIMITED,
+                    "Too many concurrent runs in progress; wait for an active run to finish",
+                    details={"reason": "concurrency_limit"},
+                )
+            publish_goal_updated(user_id, serialize_goal(goal))
+            publish_chat_updated(user_id, chat.id)
             if started.kind in ("busy", "duplicate"):
                 await try_defer_goal_segment(goal.id)
         return goal_to_detail(goal)

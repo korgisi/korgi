@@ -35,26 +35,30 @@ class NotificationRepository:
         kind: str,
         title: str,
         body: str | None,
-    ) -> Notification:
-        """Insert the notification and drop the pending `scheduled_job` row,
-        in one transaction."""
+    ) -> Notification | None:
+        """Idempotently insert the notification and drop the pending
+        `scheduled_job` row, in one transaction."""
         async with session_scope() as session:
-            row = Notification(
-                id=str(uuid4()),
-                user_id=user_id,
-                chat_id=chat_id,
-                job_id=job_id,
-                kind=kind,
-                title=title,
-                body=body,
+            row_id = await session.scalar(
+                insert(Notification)
+                .values(
+                    id=str(uuid4()),
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    job_id=job_id,
+                    kind=kind,
+                    title=title,
+                    body=body,
+                )
+                .on_conflict_do_nothing(index_elements=[Notification.job_id])
+                .returning(Notification.id)
             )
-            session.add(row)
             await session.execute(
                 delete(ScheduledJob).where(ScheduledJob.job_id == job_id)
             )
-            await session.flush()
-            await session.refresh(row)
-            return row
+            if row_id is None:
+                return None
+            return await session.get(Notification, row_id)
 
     @staticmethod
     async def create_for_goal(

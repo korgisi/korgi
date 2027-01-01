@@ -1,0 +1,53 @@
+id: mcp.child-approval-deny-preserves-child
+version: 1
+description: Denying a bubbled child MCP approval delivers the denial and user note directly to the child run so it preserves prior research steps and finishes cleanly.
+tags: [mcp, subagents, human-in-the-loop]
+prompt: Ask a subagent to check issues and create a ticket if allowed.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: list_issues
+        description: List Linear issues
+        read_only: true
+        result: "Backlog has 3 bugs"
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Should not run"
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: Check backlog and file ticket
+          prompt: List issues and create a summary ticket.
+          agent_type: general
+  - text: "The subagent reported 3 bugs in the backlog without creating a ticket."
+child_turns:
+  - - tool_calls:
+        - name: mcp__linear__list_issues
+          args: {}
+    - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Summary ticket
+    - text: "Backlog has 3 bugs; skipped ticket creation per user denial."
+answers:
+  - decision: deny
+    approved: false
+    note: "Summarize only, do not create tickets yet"
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [task, mcp__linear__list_issues]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__linear__create_issue]
+  child_runs_count: 1
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  final_text_contains: "3 bugs"

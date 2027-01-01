@@ -16,6 +16,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_ai import RunContext
 
+from src.core.untrusted import frame_untrusted_text
 from src.deps import RunDeps
 from src.domain.artifact import (
     ARTIFACT_LANGUAGE_MAX_LENGTH,
@@ -370,6 +371,9 @@ async def artifact_read(
 
     Use this before patching an artifact you haven't seen in full in the current
     turn, or when reviewing/iterating on an artifact created by another bot.
+    `content` is wrapped in `<untrusted_data ...>` boundary tags; pass only the
+    inner artifact lines (never the outer `<untrusted_data>` tags) in
+    `artifact_update` `edits`.
     """
     user_id = (ctx.deps.resource_id or "").strip()
     if not user_id:
@@ -410,5 +414,9 @@ async def artifact_read(
         summary=record.summary,
         bot_id=record.bot_id,
         bot_name=record.bot_name,
-        content=record.content,
+        content=frame_untrusted_text(
+            record.content,
+            source="artifact",
+            label=f"{record.artifact_id}@v{record.version}",
+        ),
     )

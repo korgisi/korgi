@@ -80,7 +80,7 @@ class RunsService:
         is returned; if a pending question is open it answers and resumes that
         run; a message id that already ran gets an empty stream."""
         message = body.message
-        # Idempotent reconnect to the same active run bypasses rate/spend/concurrency caps.
+        # Idempotent reconnect to the same active run bypasses rate/concurrency caps.
         active_same = self._engine.active_for_chat(chat_id, message.id)
         if active_same is not None:
             if active_same.user_id != user_id:
@@ -92,7 +92,7 @@ class RunsService:
             )
 
         # Idempotent retry of a completed message returns an empty stream
-        # without consuming rate-limit budget or tripping spend/concurrency caps.
+        # without consuming rate-limit budget or tripping concurrency caps.
         existing_msg = await MessageRepository.get_by_id(message.id)
         if existing_msg is not None and existing_msg.queue_status not in (
             QUEUE_STATUS_QUEUED,
@@ -106,19 +106,11 @@ class RunsService:
                 raise ApiError(
                     ApiErrorCode.RATE_LIMITED,
                     "Too many messages sent; please wait before trying again",
+                    details={
+                        "reason": "rate_limit",
+                        "retryAfterSeconds": retry_after,
+                    },
                     headers={"Retry-After": str(retry_after)},
-                )
-
-        if (
-            self._settings is not None
-            and self._settings.daily_spend_limit_usd > 0
-        ):
-            spent_today = await ChatRunRepository.daily_spend_usd(user_id)
-            if spent_today >= self._settings.daily_spend_limit_usd:
-                raise ApiError(
-                    ApiErrorCode.RATE_LIMITED,
-                    f"Daily spend limit of ${self._settings.daily_spend_limit_usd:.2f} reached; "
-                    "try again tomorrow or raise DAILY_SPEND_LIMIT_USD",
                 )
 
         max_concurrent = (
@@ -147,6 +139,7 @@ class RunsService:
                 raise ApiError(
                     ApiErrorCode.RATE_LIMITED,
                     "Too many concurrent runs in progress; wait for an active run to finish",
+                    details={"reason": "concurrency_limit"},
                 )
             if await ChatRunRepository.get_waiting_for_chat(chat_id, user_id) is not None:
                 raise ApiError(
@@ -210,6 +203,7 @@ class RunsService:
             raise ApiError(
                 ApiErrorCode.RATE_LIMITED,
                 "Too many concurrent runs in progress; wait for an active run to finish",
+                details={"reason": "concurrency_limit"},
             )
         if result.kind == "busy" and result.run is None:
             if goal_id is not None:

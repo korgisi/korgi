@@ -13,20 +13,25 @@ tries again later (`ThreadBusy`).
 from __future__ import annotations
 
 import logging
-from typing import Any
+from datetime import UTC
+from typing import TYPE_CHECKING, Any
 
 from src.core.realtime import publish_chat_updated, publish_notification_created
 from src.db.models import Notification
 from src.domain.chat.repository import ChatRepository
+from src.domain.chat_run.models import RUN_RUNNING, RUN_WAITING_INPUT
+from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.message.repository import MessageRepository
 from src.domain.notification.repository import NotificationRepository
 from src.domain.scheduled_job.repository import ScheduledJobRepository
 from src.domain.user.repository import UserRepository
 from src.jobs.payloads import ChatTriggerJob
-from src.runs.engine import RunEngine
 from src.runs.models import RunJob, ThreadBusy, UserMessage
 from src.workflow.context import build_scheduled_trigger_prompt
 from src.workflow.push_notifications import notification_body, push_notification
+
+if TYPE_CHECKING:
+    from src.runs.engine import RunEngine
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +102,8 @@ async def _notify(
         title=job.title,
         body=body,
     )
+    if row is None:
+        return
     publish_notification_created(job.userId, serialize_notification(row))
     # The app hides incognito chats' notifications, so they get no push either.
     if not incognito:
@@ -104,16 +111,23 @@ async def _notify(
 
 
 async def run_scheduled_job(job: ChatTriggerJob, engine: RunEngine) -> dict[str, Any]:
-    """Run the follow-up once. Returns `{"status": ...}`: `completed` or
-    `duplicate`."""
+    """Run the follow-up once. Returns `{"status": ...}`: `completed`,
+    `failed`, `waiting_input`, or `duplicate`."""
     run_id = trigger_message_id(job.jobId)
     reply_id = assistant_message_id(job.jobId)
 
-    if await NotificationRepository.exists_for_job(
-        job.jobId
-    ) or await MessageRepository.message_exists(reply_id):
+    if await NotificationRepository.exists_for_job(job.jobId):
         await ScheduledJobRepository.delete_by_job_id(job.jobId)
         return {"status": "duplicate"}
+
+    if await MessageRepository.message_exists(reply_id):
+        chat = await ChatRepository.get_chat(job.chatId)
+        return await _settle(
+            job,
+            run_id=run_id,
+            reply_id=reply_id,
+            incognito=bool(chat.is_incognito) if chat is not None else False,
+        )
 
     chat = await ChatRepository.get_chat(job.chatId)
     if chat is None or chat.user_id != job.userId:
@@ -151,14 +165,61 @@ async def run_scheduled_job(job: ChatTriggerJob, engine: RunEngine) -> dict[str,
             raise ScheduledRunFailed(f"Agent run rejected: {outcome.reason}")
     # A run that already ran (e.g. the server stopped before the notification
     # was written) is settled from what it stored; it is never run again.
-    return await _settle(job, reply_id, incognito=bool(chat.is_incognito))
+    return await _settle(
+        job,
+        run_id=run_id,
+        reply_id=reply_id,
+        incognito=bool(chat.is_incognito),
+    )
+
+
+async def settle_scheduled_run(run_id: str, *, incognito: bool) -> bool:
+    """Settle a finished `scheduled-trigger:<jobId>` run (for example after the
+    user answers a paused schema-drift approval and the resumed run completes).
+    Returns True when a pending follow-up was settled into a notification."""
+    prefix = f"{TRIGGER_PREFIX}:"
+    if not run_id.startswith(prefix):
+        return False
+    job_id = run_id[len(prefix) :]
+    if not job_id:
+        return False
+    pending = await ScheduledJobRepository.get_pending(job_id)
+    if pending is None:
+        return False
+    job = ChatTriggerJob(
+        jobId=pending.job_id,
+        chatId=pending.chat_id,
+        userId=pending.user_id,
+        title=pending.title,
+        instruction=pending.instruction,
+        scheduledFor=pending.scheduled_for.astimezone(UTC).isoformat(),
+        timezone=pending.timezone,
+    )
+    result = await _settle(
+        job,
+        run_id=run_id,
+        reply_id=assistant_message_id(job_id),
+        incognito=incognito,
+    )
+    return result.get("status") in ("completed", "failed")
 
 
 async def _settle(
-    job: ChatTriggerJob, reply_id: str, *, incognito: bool
+    job: ChatTriggerJob,
+    *,
+    run_id: str,
+    reply_id: str,
+    incognito: bool,
 ) -> dict[str, Any]:
-    """Notify about the finished run: its reply, or that it did not complete."""
+    """Notify about the finished run: its reply, or that it did not complete.
+    When the run is still `running` or paused in `waiting_input` (for example on
+    an MCP schema-drift approval), leave `scheduled_job` intact until it settles."""
     run_status, contents = await MessageRepository.get_run_reply(reply_id)
+    if run_status is None:
+        run_status = await ChatRunRepository.get_status(run_id)
+    if run_status in (RUN_RUNNING, RUN_WAITING_INPUT):
+        publish_chat_updated(job.userId, job.chatId)
+        return {"status": run_status}
     completed = run_status == "completed" and bool(contents)
     await _notify(
         job,

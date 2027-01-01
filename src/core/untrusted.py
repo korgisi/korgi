@@ -1,9 +1,10 @@
 """Untrusted-data delimiter framing, escaping, and length capping.
 
 External and stored data (MCP tool outputs, MCP server instructions and tool
-descriptions, HTTP response bodies, attachment text, and stored user memories)
-is wrapped in `<untrusted_data ...>...</untrusted_data>` tags so the model can
-distinguish passive data from system/user instructions.
+descriptions, HTTP response bodies, attachment text, stored user memories,
+recalled chat-search snippets, and read artifact source) is wrapped in
+`<untrusted_data ...>...</untrusted_data>` tags so the model can distinguish
+passive data from system/user instructions.
 
 Any literal `<untrusted_data` or `</untrusted_data` sequence inside the payload
 is escaped before wrapping so untrusted content cannot forge a closing tag.

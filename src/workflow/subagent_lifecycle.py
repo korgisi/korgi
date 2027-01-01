@@ -173,6 +173,7 @@ class ChildRunLifecycle:
         bot_avatar: str | None = None,
         prompt: str | None = None,
         trigger: str = TRIGGER_SUBAGENT,
+        resuming_in_db: bool = False,
     ) -> None:
         self.child_run_id = child_run_id
         self.parent_run_id = parent_run_id
@@ -191,13 +192,27 @@ class ChildRunLifecycle:
         self.bot_avatar = bot_avatar
         self.prompt = prompt
         self.trigger = trigger
+        self.resuming_in_db = resuming_in_db
         self.started_in_db = False
         self.recovery_scheduled = False
 
     async def start(self) -> Exception | None:
-        """Persist the initial `running` child row when DB persistence is enabled."""
+        """Persist the initial `running` child row (or resume an existing
+        `waiting_input` child row) when DB persistence is enabled."""
         if not self.should_persist:
             return None
+        if self.resuming_in_db:
+            try:
+                await ChatRunRepository.resume_child(self.child_run_id)
+                self.started_in_db = True
+                return None
+            except Exception as exc:
+                logger.exception(
+                    "Failed to resume child run child_run_id=%s parent_run_id=%s",
+                    self.child_run_id,
+                    self.parent_run_id,
+                )
+                return exc
         try:
             await ChatRunRepository.start(
                 RunStart(
@@ -244,6 +259,26 @@ class ChildRunLifecycle:
                 "Failed to persist incremental usage for child_run_id=%s",
                 self.child_run_id,
             )
+
+    async def pause(self) -> bool:
+        """Transition a persisted child run to `waiting_input` while its
+        bubbled MCP approval waits on the parent run."""
+        if not self.started_in_db:
+            return True
+        try:
+            await ChatRunRepository.pause_child(
+                self.child_run_id,
+                usage=list(self.usage),
+                provider_cost_usd=run_cost_usd(self.usage),
+            )
+            return True
+        except Exception:
+            logger.warning(
+                "Failed to mark child run waiting_input child_run_id=%s",
+                self.child_run_id,
+                exc_info=True,
+            )
+            return False
 
     async def finish(
         self,

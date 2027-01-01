@@ -581,6 +581,7 @@ async def workflow_sse_source(
                 tool_call_id=req.tool_call_id,
                 tool_name=req.tool_name,
                 payload=req.payload,
+                checkpoint=getattr(req, "checkpoint", None),
             )
             for req in requests
         ]

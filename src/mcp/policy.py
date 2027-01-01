@@ -116,15 +116,25 @@ def build_mcp_drift_payload(
     observed_hash: str | None,
     new_description: str | None,
     previous_description: str | None,
+    raw_tool_name: str = "",
+    server_id: str = "",
+    server_name: str = "",
+    metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the structured `run_request.payload` for an `mcp_tool_schema_drift` pause."""
     payload: dict[str, Any] = {
         "toolName": tool_name,
+        "rawToolName": raw_tool_name or tool_name,
         "toolCallId": tool_call_id,
-        "args": args,
+        "args": dict(args),
         "reason": "mcp_tool_schema_drift",
         "driftReason": drift_reason,
         "serverSlug": server_slug,
+        "serverId": server_id,
+        "serverName": server_name or server_slug,
+        "readOnlyHint": False,
+        "destructiveHint": destructive_from_metadata(metadata),
+        "openWorldHint": open_world_from_metadata(metadata),
     }
     if observed_hash is not None:
         payload["observedHash"] = observed_hash

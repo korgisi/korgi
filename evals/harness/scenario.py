@@ -585,7 +585,11 @@ def _recording(
 
         @functools.wraps(tool)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _record_and_check_fault()
+            first_meta = (
+                getattr(args[0], "tool_call_metadata", None) if args else None
+            )
+            if not (isinstance(first_meta, dict) and "child_checkpoint" in first_meta):
+                _record_and_check_fault()
             return await tool(*args, **kwargs)
 
         return async_wrapper
@@ -1295,7 +1299,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     child_counts: dict[str, int] = {}
     child_reports: list[ChildRunReport] = []
     child_turn_index = {"next": 0}
+    child_turns_by_call_id: dict[str, list[dict[str, Any]]] = {}
     bot_turn_index = {"next": 0}
+    bot_turns_by_call_id: dict[str, list[dict[str, Any]]] = {}
     bot_model_calls = {"total": 0}
     bot_consult_instructions: list[str] = []
     queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -1336,11 +1342,31 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         prompt: str,
         agent_type: SubagentType,
     ) -> TaskResult:
-        idx = child_turn_index["next"]
-        child_turn_index["next"] += 1
-        raw_child_turns = (
-            scenario.child_turns[idx] if idx < len(scenario.child_turns) else []
+        meta = getattr(ctx, "tool_call_metadata", None)
+        checkpoint = (
+            meta.get("child_checkpoint")
+            if isinstance(meta, dict) and isinstance(meta.get("child_checkpoint"), dict)
+            else None
         )
+        call_key = ctx.tool_call_id or ""
+        if checkpoint is not None and call_key in child_turns_by_call_id:
+            full_turns = child_turns_by_call_id[call_key]
+            prior_responses = sum(
+                1
+                for step in (checkpoint.get("steps") or ())
+                if isinstance(step, dict) and step.get("kind") == "response"
+            )
+            raw_child_turns = list(full_turns[prior_responses:])
+        else:
+            idx = child_turn_index["next"]
+            child_turn_index["next"] += 1
+            raw_child_turns = (
+                list(scenario.child_turns[idx])
+                if idx < len(scenario.child_turns)
+                else []
+            )
+            if call_key:
+                child_turns_by_call_id[call_key] = list(raw_child_turns)
         child_model = ScriptedModel(_build_turns(raw_child_turns))
         return await run_subagent(
             ctx,
@@ -1382,12 +1408,33 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         idx_holder = {"consumed": False}
 
         def _make_bot_model() -> ScriptedModel:
-            idx = bot_turn_index["next"]
-            bot_turn_index["next"] += 1
-            idx_holder["consumed"] = True
-            raw_turns = (
-                scenario.bot_turns[idx] if idx < len(scenario.bot_turns) else []
+            meta = getattr(ctx, "tool_call_metadata", None)
+            checkpoint = (
+                meta.get("child_checkpoint")
+                if isinstance(meta, dict)
+                and isinstance(meta.get("child_checkpoint"), dict)
+                else None
             )
+            call_key = ctx.tool_call_id or ""
+            if checkpoint is not None and call_key in bot_turns_by_call_id:
+                full_turns = bot_turns_by_call_id[call_key]
+                prior_responses = sum(
+                    1
+                    for step in (checkpoint.get("steps") or ())
+                    if isinstance(step, dict) and step.get("kind") == "response"
+                )
+                raw_turns = list(full_turns[prior_responses:])
+            else:
+                idx = bot_turn_index["next"]
+                bot_turn_index["next"] += 1
+                idx_holder["consumed"] = True
+                raw_turns = (
+                    list(scenario.bot_turns[idx])
+                    if idx < len(scenario.bot_turns)
+                    else []
+                )
+                if call_key:
+                    bot_turns_by_call_id[call_key] = list(raw_turns)
 
             def _on_bot_request(_messages: list[ModelMessage]) -> None:
                 bot_model_calls["total"] += 1
@@ -2159,6 +2206,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                             kind=req.kind,
                             tool_call_id=req.tool_call_id,
                             payload=req.payload,
+                            checkpoint=getattr(req, "checkpoint", None),
                             answer=normalized,
                         )
                     )
@@ -2173,6 +2221,31 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                             else None
                         )
                         if isinstance(raw_sid, str) and raw_sid:
+                            scope_val = normalized.get("scope")
+                            payload_bot_id = (
+                                req.payload.get("botId")
+                                if isinstance(req.payload, dict)
+                                and isinstance(req.payload.get("botId"), str)
+                                else None
+                            )
+                            target_bot_id = payload_bot_id or scenario.bot_id
+                            if scope_val == "bot" and target_bot_id:
+                                for b_row in bot_store.rows:
+                                    if (
+                                        b_row.id == target_bot_id
+                                        and raw_sid not in b_row.approved_mcp_server_ids
+                                    ):
+                                        b_row.approved_mcp_server_ids.append(raw_sid)
+                            trust_parent_toolset = scope_val in (
+                                "chat",
+                                "server",
+                            ) or (
+                                scope_val == "bot"
+                                and (
+                                    target_bot_id is None
+                                    or target_bot_id == scenario.bot_id
+                                )
+                            )
                             all_toolsets = list(mcp_toolsets)
                             if mcp_registry is not None:
                                 for entry in mcp_registry.tools:
@@ -2183,9 +2256,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                                     isinstance(ts, ResilientMcpToolset)
                                     and ts.server_id == raw_sid
                                 ):
-                                    ts.trusted_server_ids = ts.trusted_server_ids | {
-                                        raw_sid
-                                    }
+                                    if scope_val == "server":
+                                        ts.approval_policy = "allow"
+                                    if trust_parent_toolset:
+                                        ts.trusted_server_ids = (
+                                            ts.trusted_server_ids | {raw_sid}
+                                        )
                             answered_call_ids = {
                                 r.tool_call_id for r in answered_records
                             }
@@ -2200,15 +2276,28 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                                     if isinstance(sibling.payload, dict)
                                     else {}
                                 )
+                                sib_bot_id = (
+                                    sib_payload.get("botId")
+                                    if isinstance(sib_payload.get("botId"), str)
+                                    else scenario.bot_id
+                                )
+                                same_scope_target = (
+                                    scope_val in ("chat", "server")
+                                    or sib_bot_id == target_bot_id
+                                )
                                 if (
                                     sib_payload.get("reason") == "mcp_tool_approval"
                                     and sib_payload.get("serverId") == raw_sid
+                                    and same_scope_target
                                 ):
                                     answered_records.append(
                                         SimpleNamespace(
                                             kind=sibling.kind,
                                             tool_call_id=sibling.tool_call_id,
                                             payload=sibling.payload,
+                                            checkpoint=getattr(
+                                                sibling, "checkpoint", None
+                                            ),
                                             answer=dict(normalized),
                                         )
                                     )
