@@ -9,6 +9,7 @@ class PushConfig(ApiModel):
 class ServerFeatures(ApiModel):
     push: bool
     mcp: bool
+    mcp_approval: bool = True
 
 
 class ServerInfo(ApiModel):

@@ -12,6 +12,7 @@ McpTransport = Literal["streamable_http"]
 McpAuthType = Literal["none", "headers", "oauth"]
 McpAuthState = Literal["none", "authenticated", "needs_auth"]
 McpServerStatus = Literal["connected", "failed", "needs_auth", "disabled"]
+McpApprovalPolicy = Literal["auto", "allow", "ask"]
 
 MAX_SERVER_NAME_LEN = 100
 MAX_MAPPING_ENTRIES = 50
@@ -29,6 +30,11 @@ class McpToolInfo(ApiModel):
     namespaced_name: str
     description: str | None = None
     enabled: bool = True
+    read_only: bool = False
+    destructive: bool = False
+    schema_drifted: bool = False
+    drift_reason: str | None = None
+    pending_description: str | None = None
 
 
 class McpServerResponse(ApiModel):
@@ -44,10 +50,12 @@ class McpServerResponse(ApiModel):
     enabled: bool
     auth_type: McpAuthType
     auth_state: McpAuthState
+    approval_policy: McpApprovalPolicy = "auto"
     status: McpServerStatus
     error: str | None = None
     tool_count: int = 0
     enabled_tool_count: int = 0
+    drifted_tool_count: int = 0
     created_at: UtcDateTime
     updated_at: UtcDateTime
 
@@ -59,6 +67,7 @@ class CreateMcpServerRequest(ApiModel):
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
     auth_type: McpAuthType | None = None
+    approval_policy: McpApprovalPolicy = "auto"
 
     @field_validator("url")
     @classmethod
@@ -92,6 +101,7 @@ class UpdateMcpServerRequest(ApiModel):
     )
     enabled: bool | None = None
     auth_type: McpAuthType | None = None
+    approval_policy: McpApprovalPolicy | None = None
 
     @field_validator("url")
     @classmethod

@@ -29,6 +29,7 @@ class ServerInfoService:
             features=ServerFeatures(
                 push=push_config is not None,
                 mcp=True,
+                mcp_approval=True,
             ),
             push=push_config,
         )

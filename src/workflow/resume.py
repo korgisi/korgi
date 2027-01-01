@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
 
 from src.domain.artifact.models import ArtifactMutationRecord
 from src.mcp.discovery import unwrap_mcp_call
+from src.mcp.policy import is_safe_read_only_metadata
 from src.tools.idempotency import tool_idempotency_key
 from src.workflow.events import (
     artifact_data_part,
@@ -55,12 +56,8 @@ def is_mcp_tool(tool_name: str, metadata: Mapping[str, Any] | None = None) -> bo
 def is_read_only_tool(
     tool_name: str, metadata: Mapping[str, Any] | None = None
 ) -> bool:
-    """Whether tool metadata explicitly marks the tool as read-only."""
-    if not metadata:
-        return False
-    return bool(
-        metadata.get("readOnlyHint") is True or metadata.get("read_only") is True
-    )
+    """Whether tool metadata explicitly marks the tool as read-only and non-destructive."""
+    return is_safe_read_only_metadata(metadata)
 
 
 def tool_calls_from_messages(

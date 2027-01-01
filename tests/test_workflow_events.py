@@ -315,5 +315,116 @@ class TestStreamToolEvents(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(collector, {})
 
 
+class TestUiUntrustedUnwrap(unittest.TestCase):
+    def test_jsonable_tool_output_and_turn_tool_calls_unwrap_for_ui(self) -> None:
+        from pydantic_ai.messages import ToolReturn
+
+        from src.core.ui_messages import turn_tool_calls
+        from src.core.untrusted import (
+            frame_untrusted_text,
+            frame_untrusted_value,
+            unwrap_untrusted_for_ui,
+        )
+
+        mcp_search = frame_untrusted_value(
+            {"results": [{"url": "https://swift.org", "title": "Swift"}]},
+            source="mcp_tool",
+            label="mcp__tavily__search",
+        )
+        mcp_err = frame_untrusted_value(
+            {"success": False, "error": "rate limit"},
+            source="mcp_tool",
+            label="mcp__ci__status",
+        )
+        assert isinstance(mcp_err, ToolReturn)
+        http_payload = {
+            "ok": True,
+            "status": 200,
+            "body": frame_untrusted_text(
+                '{"status": "ok"}', source="http_fetch", label="https://api.github.com"
+            ),
+        }
+        attachment_payload = {
+            "success": True,
+            "content": frame_untrusted_text(
+                "Invoice total $42", source="attachment", label="uploads/inv.txt"
+            ),
+        }
+
+        self.assertEqual(
+            jsonable_tool_output(
+                ToolReturnPart(
+                    tool_name="mcp__tavily__search",
+                    content=mcp_search,
+                    tool_call_id="tc-1",
+                )
+            ),
+            {"results": [{"url": "https://swift.org", "title": "Swift"}]},
+        )
+        self.assertEqual(
+            jsonable_tool_output(
+                ToolReturnPart(
+                    tool_name="mcp__ci__status",
+                    content=mcp_err.return_value,
+                    tool_call_id="tc-2",
+                    metadata=mcp_err.metadata,
+                )
+            ),
+            {"success": False, "error": "rate limit"},
+        )
+        self.assertEqual(
+            jsonable_tool_output(
+                ToolReturnPart(
+                    tool_name="generic_http_fetch",
+                    content=http_payload,
+                    tool_call_id="tc-3",
+                )
+            ),
+            {"ok": True, "status": 200, "body": '{"status": "ok"}'},
+        )
+        self.assertEqual(
+            jsonable_tool_output(
+                ToolReturnPart(
+                    tool_name="retrieve_attachment",
+                    content=attachment_payload,
+                    tool_call_id="tc-4",
+                )
+            ),
+            {"success": True, "content": "Invoice total $42"},
+        )
+
+        calls = turn_tool_calls(
+            [
+                {
+                    "kind": "response",
+                    "parts": [
+                        {
+                            "part_kind": "tool-call",
+                            "tool_call_id": "tc-1",
+                            "tool_name": "mcp__tavily__search",
+                            "args": {"query": "swift"},
+                        }
+                    ],
+                },
+                {
+                    "kind": "request",
+                    "parts": [
+                        {
+                            "part_kind": "tool-return",
+                            "tool_call_id": "tc-1",
+                            "tool_name": "mcp__tavily__search",
+                            "content": mcp_search,
+                        }
+                    ],
+                },
+            ]
+        )
+        self.assertEqual(
+            calls[0]["output"],
+            {"results": [{"url": "https://swift.org", "title": "Swift"}]},
+        )
+        self.assertEqual(unwrap_untrusted_for_ui("plain text"), "plain text")
+
+
 if __name__ == "__main__":
     unittest.main()

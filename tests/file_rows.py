@@ -11,8 +11,12 @@ from unittest.mock import AsyncMock, patch
 from src.domain.file.repository import FileRepository
 
 
-async def _has_key(s3_key: str) -> bool:
-    return bool(s3_key) and "/unregistered/" not in s3_key
+async def _has_key(s3_key: str, *, chat_id: str | None = None) -> bool:
+    if not s3_key or "/unregistered/" in s3_key:
+        return False
+    if chat_id is not None:
+        return f"/{chat_id}/" in s3_key
+    return True
 
 
 def prefix_file_rows():

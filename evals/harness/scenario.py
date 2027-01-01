@@ -56,6 +56,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import importlib
 import inspect
 import json
 import traceback
@@ -69,6 +70,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import yaml
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.messages import (
@@ -105,6 +107,10 @@ from src.domain.chat_run.models import (
 from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
 from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
 from src.domain.user_memory.models import AddMemoryResult
+from src.domain.run_request.models import (
+    REQUEST_KIND_PERMISSION,
+    REQUEST_KIND_QUESTION,
+)
 from src.mcp.discovery import (
     MCP_EAGER_TOOL_THRESHOLD,
     LazyMcpRegistry,
@@ -117,11 +123,14 @@ from src.tools.artifact import artifact_create, artifact_read, artifact_update
 from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
+from src.tools.generic_http_fetch import generic_http_fetch
 from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.question import question
+from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.routines import routine
+from src.tools.schedule_follow_up import schedule_follow_up
 from src.tools.search_chats import search_chats
 from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
@@ -136,6 +145,7 @@ from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
 from src.workflow.context import build_chat_instructions, build_scheduled_trigger_prompt
 from src.workflow.events import emit_artifact, record_data_part
 from src.workflow.faults import NO_FAULTS
+from src.workflow.goal_progress import segment_made_progress
 from src.workflow.goal_verifier import GoalVerification
 from src.workflow.history import prepare_chat_history
 from src.workflow.loop import run_step_loop
@@ -146,7 +156,9 @@ from src.workflow.resume import (
     tool_calls_from_messages,
 )
 from src.workflow.run_requests import (
+    build_deferred_tool_results,
     format_question_tool_result,
+    normalize_permission_answer,
     normalize_question_answer,
 )
 from src.workflow.state import WorkflowDeps
@@ -213,6 +225,8 @@ class Scenario:
     goal_verifier_results: list[dict[str, Any]] = field(default_factory=list)
     initial_routines: list[dict[str, Any]] = field(default_factory=list)
     routine_limit: int | None = None
+    follow_up_limit: int | None = None
+    http_max_response_bytes: int | None = None
     client_capabilities: list[str] = field(default_factory=list)
     scheduled_trigger: dict[str, Any] | None = None
     context_length: int | None = None
@@ -221,6 +235,12 @@ class Scenario:
     tool_output_max_chars: int | None = None
     compaction_summary: str | None = None
     fail_at_checkpoint: str | None = None
+    http_responses: dict[str, Any] = field(default_factory=dict)
+    attachments: dict[str, str] = field(default_factory=dict)
+    attachment_verbatim_limit: int | None = None
+    attachment_extraction_output: str | None = None
+    retrieval_model: str | None = None
+    retrieval_outputs: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -264,6 +284,7 @@ class ScenarioRun:
     child_questions_count: int = 0
     memories: list[str] = field(default_factory=list)
     instructions_seen: list[str] = field(default_factory=list)
+    tool_descriptions_seen: dict[str, list[str]] = field(default_factory=dict)
     last_user_prompts_seen: list[str] = field(default_factory=list)
     request_part_sequence: list[list[str]] = field(default_factory=list)
     final_todos: list[dict[str, Any]] = field(default_factory=list)
@@ -278,7 +299,9 @@ class ScenarioRun:
     goal_verified: bool = False
     goal_completion_summary: str | None = None
     goal_verifier_calls: int = 0
+    segment_made_progress: bool = False
     compaction_events: list[dict[str, Any]] = field(default_factory=list)
+    retrieval_models_used: list[str] = field(default_factory=list)
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -348,6 +371,16 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                     if raw.get("routine_limit") is not None
                     else None
                 ),
+                follow_up_limit=(
+                    int(raw["follow_up_limit"])
+                    if raw.get("follow_up_limit") is not None
+                    else None
+                ),
+                http_max_response_bytes=(
+                    int(raw["http_max_response_bytes"])
+                    if raw.get("http_max_response_bytes") is not None
+                    else None
+                ),
                 scheduled_trigger=(
                     dict(raw["scheduled_trigger"])
                     if raw.get("scheduled_trigger") is not None
@@ -413,6 +446,28 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                     if raw.get("fail_at_checkpoint") is not None
                     else None
                 ),
+                http_responses=dict(raw.get("http_responses", {})),
+                attachments={
+                    str(k): str(v) for k, v in raw.get("attachments", {}).items()
+                },
+                attachment_verbatim_limit=(
+                    int(raw["attachment_verbatim_limit"])
+                    if raw.get("attachment_verbatim_limit") is not None
+                    else None
+                ),
+                attachment_extraction_output=(
+                    str(raw["attachment_extraction_output"])
+                    if raw.get("attachment_extraction_output") is not None
+                    else None
+                ),
+                retrieval_model=(
+                    str(raw["retrieval_model"])
+                    if raw.get("retrieval_model") is not None
+                    else None
+                ),
+                retrieval_outputs=[
+                    str(item) for item in raw.get("retrieval_outputs", [])
+                ],
             )
         )
     ids = [scenario.id for scenario in scenarios]
@@ -885,6 +940,7 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
     executed: list[str]
     faults: list[dict[str, Any]]
     counts: dict[str, int]
+    instructions: str | None = None
 
     @property
     def id(self) -> str | None:
@@ -908,7 +964,11 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
                 description=str(spec.get("description", "")),
                 parameters_json_schema=_scenario_tool_schema(spec),
                 metadata={
-                    "annotations": {"readOnlyHint": bool(spec.get("read_only", False))}
+                    "annotations": {
+                        "readOnlyHint": bool(spec.get("read_only", False)),
+                        "destructiveHint": bool(spec.get("destructive", False)),
+                        "openWorldHint": bool(spec.get("open_world", False)),
+                    }
                 },
             )
             result[full_name] = ToolsetTool(
@@ -942,6 +1002,10 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
         raise RuntimeError(f"Unknown MCP tool {name}")
 
 
+    async def get_instructions(self, ctx: RunContext[Any]) -> Any:
+        return self.instructions
+
+
 def _build_mcp_context(
     scenario: Scenario,
     executed: list[str],
@@ -958,6 +1022,13 @@ def _build_mcp_context(
         server_name = str(raw.get("name") or slug)
         disabled = frozenset(str(name) for name in raw.get("disabled_tools", []))
         tools_spec = [dict(item) for item in raw.get("tools", [])]
+        drifted_tools = {
+            str(spec["name"]): str(
+                spec.get("drift_reason") or "description changed"
+            )
+            for spec in tools_spec
+            if spec.get("schema_drifted")
+        }
         wrapped = _ScenarioMcpToolset(
             slug=slug,
             tools_spec=tools_spec,
@@ -965,12 +1036,18 @@ def _build_mcp_context(
             executed=executed,
             faults=scenario.tool_faults,
             counts=counts,
+            instructions=(
+                str(raw["instructions"]) if raw.get("instructions") is not None else None
+            ),
         )
         toolset = ResilientMcpToolset(
             wrapped=wrapped,
             server_id=server_id,
+            server_name=server_name,
             slug=slug,
             disabled_tools=disabled,
+            approval_policy=str(raw.get("approval_policy") or "auto"),
+            drifted_tools=dict(drifted_tools),
             tool_metadata=tool_metadata,
         )
         toolsets.append(toolset)
@@ -981,8 +1058,19 @@ def _build_mcp_context(
             if t_name in disabled:
                 continue
             full_name = namespaced_tool_name(slug, t_name)
-            read_only = bool(spec.get("read_only", False))
-            tool_metadata[full_name] = {"mcp": True, "readOnlyHint": read_only}
+            read_only = (
+                False
+                if t_name in drifted_tools
+                else bool(spec.get("read_only", False))
+            )
+            destructive = bool(spec.get("destructive", False))
+            open_world = bool(spec.get("open_world", False))
+            tool_metadata[full_name] = {
+                "mcp": True,
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "openWorldHint": open_world,
+            }
             schema = _scenario_tool_schema(spec)
             active_names.append(t_name)
             lazy_entries.append(
@@ -995,6 +1083,8 @@ def _build_mcp_context(
                     description=str(spec.get("description") or t_name),
                     input_schema=dict(schema),
                     read_only=read_only,
+                    destructive=destructive,
+                    open_world=open_world,
                     toolset=toolset,
                 )
             )
@@ -1070,7 +1160,7 @@ def _deps(
         else None
     )
     goal_active = scenario.goal_objective is not None
-    effective_prompt, _ = _effective_prompt_and_trigger(scenario)
+    effective_prompt, effective_trigger = _effective_prompt_and_trigger(scenario)
     return WorkflowDeps(
         event_queue=queue,
         abort_event=asyncio.Event(),
@@ -1087,6 +1177,7 @@ def _deps(
         incognito=scenario.incognito,
         bot_id=scenario.bot_id,
         bot_name=scenario.bot_name,
+        retrieval_model=scenario.retrieval_model,
         persist_steps=persist_steps,
         limits=_limits(scenario.limits),
         child_limits=child_limits,
@@ -1102,6 +1193,7 @@ def _deps(
         toolsets=list(toolsets or ()),
         mcp_registry=mcp_registry,
         goal_id="scenario-goal" if goal_active else None,
+        trigger=effective_trigger,
         goal_objective=scenario.goal_objective,
         goal_active=goal_active,
         goal_verifier=goal_verifier,
@@ -1424,6 +1516,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
             _recording(goal_complete, executed, scenario.tool_faults, counts),
             _recording(routine, executed, scenario.tool_faults, counts),
+            _recording(schedule_follow_up, executed, scenario.tool_faults, counts),
+            _recording(generic_http_fetch, executed, scenario.tool_faults, counts),
+            _recording(retrieve_attachment, executed, scenario.tool_faults, counts),
             _recording(mcp_search_tools, executed, scenario.tool_faults, counts),
             _recording(mcp_call_tool, executed, scenario.tool_faults, counts),
         ],
@@ -1440,6 +1535,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     seen_tool_return_entries: list[dict[str, str]] = []
     seen_tool_return_ids: set[str] = set()
     seen_instructions: list[str] = []
+    seen_tool_descriptions: dict[str, list[str]] = {}
     seen_last_user_prompts: list[str] = []
     current: dict[str, WorkflowDeps] = {}
     snapshot: dict[str, list[ModelMessage]] = {"stored": []}
@@ -1511,10 +1607,17 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             if scenario.abort_after_calls == calls["total"]:
                 current["deps"].abort_event.set()
 
+        def on_tool_defs(tool_defs: list[Any]) -> None:
+            for td in tool_defs:
+                seen_tool_descriptions.setdefault(str(td.name), []).append(
+                    str(td.description or "")
+                )
+
         return ScriptedModel(
             model_turns,
             on_request=on_request,
             on_instructions=seen_instructions.append,
+            on_tool_defs=on_tool_defs,
         )
 
     raw_history = _build_history(scenario.history)
@@ -1551,6 +1654,107 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
 
         stack.enter_context(
             patch("src.tools.routines.RoutineRepository", routine_store)
+        )
+        if scenario.follow_up_limit is not None:
+            from src.domain.scheduled_job.models import ScheduledJobLimitError
+
+            _follow_up_ids: set[str] = set()
+            _follow_up_cap = scenario.follow_up_limit
+
+            class _ScenarioFollowUpRepo:
+                @staticmethod
+                async def create(**kwargs: Any) -> bool:
+                    jid = str(kwargs["job_id"])
+                    if jid in _follow_up_ids:
+                        return False
+                    if len(_follow_up_ids) >= _follow_up_cap:
+                        raise ScheduledJobLimitError(
+                            f"Maximum of {_follow_up_cap} pending follow-ups per chat reached."
+                        )
+                    _follow_up_ids.add(jid)
+                    return True
+
+                @staticmethod
+                async def delete_by_job_id(job_id: str) -> None:
+                    _follow_up_ids.discard(job_id)
+
+            async def _noop_defer_follow_up(*_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            stack.enter_context(
+                patch(
+                    "src.tools.schedule_follow_up.ScheduledJobRepository",
+                    _ScenarioFollowUpRepo,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "src.tools.schedule_follow_up.defer_follow_up",
+                    _noop_defer_follow_up,
+                )
+            )
+        http_mod = importlib.import_module("src.tools.generic_http_fetch")
+        http_allowlist_mod = importlib.import_module("src.tools.http_allowlist")
+        if scenario.http_max_response_bytes is not None:
+            stack.enter_context(
+                patch.object(
+                    http_mod, "MAX_RESPONSE_BYTES", scenario.http_max_response_bytes
+                )
+            )
+        attachment_mod = importlib.import_module("src.tools.retrieve_attachment")
+        scenario_http = dict(scenario.http_responses)
+        if scenario_http:
+            from urllib.parse import urlparse
+
+            allowed = frozenset(
+                host
+                for url in scenario_http
+                if (host := urlparse(url).hostname) is not None
+            )
+            stack.enter_context(
+                patch.object(http_allowlist_mod, "ALLOWED_HOSTS", allowed)
+            )
+            stack.enter_context(patch.object(http_mod, "ALLOWED_HOSTS", allowed))
+
+        def _scenario_http_handler(request: httpx.Request) -> httpx.Response:
+            spec = scenario_http.get(str(request.url))
+            if spec is None:
+                return httpx.Response(
+                    404,
+                    headers={"content-type": "text/plain"},
+                    text="not found",
+                    request=request,
+                )
+            if isinstance(spec, dict):
+                status = int(spec.get("status", 200))
+                content_type = str(spec.get("content_type", "text/plain"))
+                body = spec.get("body", "")
+                if isinstance(body, (dict, list)):
+                    return httpx.Response(
+                        status,
+                        headers={"content-type": "application/json"},
+                        json=body,
+                        request=request,
+                    )
+                return httpx.Response(
+                    status,
+                    headers={"content-type": content_type},
+                    text=str(body),
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain"},
+                text=str(spec),
+                request=request,
+            )
+
+        stack.enter_context(
+            patch.object(
+                http_mod,
+                "AllowlistTransport",
+                return_value=httpx.MockTransport(_scenario_http_handler),
+            )
         )
         bot_names_by_id = {
             str(b["id"]): str(b["name"])
@@ -1623,6 +1827,86 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 side_effect=_scenario_compaction_agent,
             )
         )
+        retrieval_models_used: list[str] = []
+        retrieval_out_idx = {"next": 0}
+
+        class _ScenarioAttachmentStorage:
+            async def get(self, key: str, *, max_bytes: int | None = None) -> bytes:
+                if key not in scenario.attachments:
+                    raise FileNotFoundError(key)
+                data = scenario.attachments[key].encode("utf-8")
+                if max_bytes is not None and len(data) > max_bytes:
+                    raise ValueError("object too large")
+                return data
+
+            async def sign(self, key: str, **_kwargs: Any) -> str:
+                if key not in scenario.attachments:
+                    raise FileNotFoundError(key)
+                return f"https://s3.scenario.local/{key}"
+
+        async def _scenario_key_readable(
+            key: str, *, chat_id: str | None = None
+        ) -> bool:
+            _ = chat_id
+            return key in scenario.attachments
+
+        async def _noop_reasoning_settings(
+            *_args: Any, **_kwargs: Any
+        ) -> None:
+            return None
+
+        def _scenario_retrieval_agent(
+            model_name: str | None = None,
+        ) -> Agent[None, str]:
+            from src.core.chat_model import retrieval_model as _default_rm
+
+            resolved = model_name or _default_rm()
+            retrieval_models_used.append(resolved)
+            idx = retrieval_out_idx["next"]
+            retrieval_out_idx["next"] += 1
+            if idx < len(scenario.retrieval_outputs):
+                text_out = scenario.retrieval_outputs[idx]
+            elif scenario.attachment_extraction_output is not None:
+                text_out = scenario.attachment_extraction_output
+            else:
+                text_out = "Extracted attachment summary."
+            return Agent(
+                ScriptedModel([ScriptedTurn(text=text_out)]),
+                name="retrieve_attachment",
+            )
+
+        stack.enter_context(
+            patch(
+                "src.tools.retrieve_attachment.get_storage",
+                return_value=_ScenarioAttachmentStorage(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.retrieve_attachment.key_is_readable",
+                side_effect=_scenario_key_readable,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.retrieve_attachment.resolve_reasoning_model_settings",
+                side_effect=_noop_reasoning_settings,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.retrieve_attachment._get_retrieval_agent",
+                side_effect=_scenario_retrieval_agent,
+            )
+        )
+        if scenario.attachment_verbatim_limit is not None:
+            stack.enter_context(
+                patch.object(
+                    attachment_mod,
+                    "_VERBATIM_TEXT_CHARS",
+                    scenario.attachment_verbatim_limit,
+                )
+            )
         async def _reconcile_cutoff_artifacts(
             messages_to_check: Sequence[ModelMessage],
             *,
@@ -1793,12 +2077,53 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 run.pending_request_tools = [
                     req.tool_name for req in result.pending_requests
                 ]
-                answer_calls: dict[str, str] = {}
+                answered_records: list[Any] = []
                 invalid_error: str | None = None
-                for req, raw_answer in zip(
-                    result.pending_requests, scenario.answers, strict=False
+                remaining_answers = list(scenario.answers)
+                if (
+                    len(remaining_answers) == 1
+                    and isinstance(remaining_answers[0], dict)
+                    and remaining_answers[0].get("via") == "message"
+                    and all(
+                        req.kind == REQUEST_KIND_PERMISSION
+                        for req in result.pending_requests
+                    )
                 ):
-                    if isinstance(raw_answer, dict) and raw_answer.get("via") == "message":
+                    msg_text = str(remaining_answers[0].get("text") or "").strip()
+                    remaining_answers = []
+                    if not msg_text:
+                        invalid_error = "Answer text must be a non-empty string"
+                    else:
+                        call_names: dict[str, str] = {}
+                        for msg in stored:
+                            if isinstance(msg, ModelResponse):
+                                for part in msg.parts:
+                                    if isinstance(part, ToolCallPart) and part.tool_call_id:
+                                        call_names[part.tool_call_id] = part.tool_name
+                        denial_parts = [
+                            ToolReturnPart(
+                                tool_name=call_names.get(req.tool_call_id, req.tool_name),
+                                content=(
+                                    f"The user denied permission to run {req.tool_name}: "
+                                    "User sent a new message instead"
+                                ),
+                                tool_call_id=req.tool_call_id,
+                            )
+                            for req in result.pending_requests
+                        ]
+                        stored.append(ModelRequest(parts=denial_parts))
+                        stored.append(
+                            ModelRequest(parts=[UserPromptPart(content=msg_text)])
+                        )
+                        snapshot["stored"] = list(stored)
+                for req, raw_answer in zip(
+                    result.pending_requests, remaining_answers, strict=False
+                ):
+                    if (
+                        req.kind == REQUEST_KIND_QUESTION
+                        and isinstance(raw_answer, dict)
+                        and raw_answer.get("via") == "message"
+                    ):
                         msg_text = str(raw_answer.get("text") or "").strip()
                         if not msg_text:
                             invalid_error = "Answer text must be a non-empty string"
@@ -1820,13 +2145,73 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                         snapshot["stored"] = list(stored)
                         continue
                     try:
-                        normalized = normalize_question_answer(req.payload, raw_answer)
+                        if req.kind == REQUEST_KIND_PERMISSION:
+                            normalized = normalize_permission_answer(raw_answer)
+                        else:
+                            normalized = normalize_question_answer(
+                                req.payload, raw_answer
+                            )
                     except ValueError as exc:
                         invalid_error = str(exc)
                         break
-                    answer_calls[req.tool_call_id] = format_question_tool_result(
-                        req.payload, normalized
+                    answered_records.append(
+                        SimpleNamespace(
+                            kind=req.kind,
+                            tool_call_id=req.tool_call_id,
+                            payload=req.payload,
+                            answer=normalized,
+                        )
                     )
+                    if (
+                        req.kind == REQUEST_KIND_PERMISSION
+                        and normalized.get("approved") is True
+                        and normalized.get("scope") in ("chat", "bot", "server")
+                    ):
+                        raw_sid = (
+                            req.payload.get("serverId")
+                            if isinstance(req.payload, dict)
+                            else None
+                        )
+                        if isinstance(raw_sid, str) and raw_sid:
+                            all_toolsets = list(mcp_toolsets)
+                            if mcp_registry is not None:
+                                for entry in mcp_registry.tools:
+                                    if entry.toolset is not None:
+                                        all_toolsets.append(entry.toolset)
+                            for ts in all_toolsets:
+                                if (
+                                    isinstance(ts, ResilientMcpToolset)
+                                    and ts.server_id == raw_sid
+                                ):
+                                    ts.trusted_server_ids = ts.trusted_server_ids | {
+                                        raw_sid
+                                    }
+                            answered_call_ids = {
+                                r.tool_call_id for r in answered_records
+                            }
+                            for sibling in result.pending_requests:
+                                if (
+                                    sibling.tool_call_id in answered_call_ids
+                                    or sibling.kind != REQUEST_KIND_PERMISSION
+                                ):
+                                    continue
+                                sib_payload = (
+                                    sibling.payload
+                                    if isinstance(sibling.payload, dict)
+                                    else {}
+                                )
+                                if (
+                                    sib_payload.get("reason") == "mcp_tool_approval"
+                                    and sib_payload.get("serverId") == raw_sid
+                                ):
+                                    answered_records.append(
+                                        SimpleNamespace(
+                                            kind=sibling.kind,
+                                            tool_call_id=sibling.tool_call_id,
+                                            payload=sibling.payload,
+                                            answer=dict(normalized),
+                                        )
+                                    )
                 if invalid_error is not None:
                     run.answer_outcome = "invalid_answer"
                     run.answer_error = invalid_error
@@ -1835,9 +2220,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     responses = sum(
                         isinstance(message, ModelResponse) for message in stored
                     )
-                    # Answering a question has not consumed any continuation turns, so
-                    # preserve configured faults on the remaining turns verbatim.
+                    # Answering a pending request has not consumed any continuation
+                    # turns, so preserve configured faults on remaining turns verbatim.
                     resumed_turns = list(turns[responses:])
+                    deferred_results = build_deferred_tool_results(
+                        answered_records, set()
+                    )
                     deps = _deps(
                         scenario,
                         run,
@@ -1851,7 +2239,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                         existing=stored[1:],
                         resuming=True,
                         context_instructions=context_instructions,
-                        deferred_tool_results=DeferredToolResults(calls=answer_calls),
+                        deferred_tool_results=deferred_results,
                         toolsets=mcp_toolsets, mcp_registry=mcp_registry,
                         subagent_runner=scenario_subagent_runner,
                         bot_consult_runner=scenario_bot_consult_runner,
@@ -1955,6 +2343,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         row.content for row in memory_store.rows if row.bot_id == scenario.bot_id
     ]
     run.instructions_seen = list(seen_instructions)
+    run.tool_descriptions_seen = {
+        name: list(descs) for name, descs in seen_tool_descriptions.items()
+    }
     run.last_user_prompts_seen = list(seen_last_user_prompts)
 
     run.model_calls = calls["total"]
@@ -1984,6 +2375,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.goal_verified = bool(current["deps"].goal_verified)
         run.goal_completion_summary = current["deps"].goal_completion_summary
         run.data_parts = list(current["deps"].data_parts_collector)
+    if result is not None:
+        run.segment_made_progress = segment_made_progress(result.messages)
     run.child_tools_executed = child_executed
     child_retries: list[str] = []
     for report in child_reports:
@@ -2014,6 +2407,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.artifact_events = artifact_events
     run.bot_call_events = bot_call_events
     run.compaction_events = compaction_events
+    run.retrieval_models_used = list(retrieval_models_used)
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
@@ -2148,6 +2542,38 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
                         failures.append(
                             f"instructions_exclude (request {req_idx}): did not expect {needle!r} in {instructions!r}"
                         )
+    if "tool_descriptions_contain" in expect:
+        for spec in expect["tool_descriptions_contain"]:
+            tool_name = str(spec["tool"])
+            descs = run.tool_descriptions_seen.get(tool_name)
+            if not descs:
+                failures.append(
+                    f"tool_descriptions_contain: tool {tool_name!r} was not exposed to the model"
+                )
+                continue
+            for req_idx, desc in enumerate(descs, start=1):
+                for needle in spec.get("contains", []):
+                    if str(needle) not in desc:
+                        failures.append(
+                            f"tool_descriptions_contain ({tool_name}, observation {req_idx}): "
+                            f"expected {needle!r} in {desc!r}"
+                        )
+    if "tool_descriptions_exclude" in expect:
+        for spec in expect["tool_descriptions_exclude"]:
+            tool_name = str(spec["tool"])
+            descs = run.tool_descriptions_seen.get(tool_name)
+            if not descs:
+                failures.append(
+                    f"tool_descriptions_exclude: tool {tool_name!r} was not exposed to the model"
+                )
+                continue
+            for req_idx, desc in enumerate(descs, start=1):
+                for needle in spec.get("excludes", []):
+                    if str(needle) in desc:
+                        failures.append(
+                            f"tool_descriptions_exclude ({tool_name}, observation {req_idx}): "
+                            f"did not expect {needle!r} in {desc!r}"
+                        )
     if "last_user_prompt_contains" in expect:
         if not run.last_user_prompts_seen:
             failures.append("last_user_prompt_contains: no model requests were observed")
@@ -2237,6 +2663,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
             [ev.get("status") for ev in run.bot_call_events],
         )
     compare("bot_consult_models", run.bot_consult_models)
+    compare("retrieval_models_used", run.retrieval_models_used)
     if "bot_consult_instructions_contain" in expect:
         combined_bot_instr = "\n".join(run.bot_consult_instructions)
         for needle in expect["bot_consult_instructions_contain"]:
@@ -2258,6 +2685,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         )
     compare("goal_verified", run.goal_verified)
     compare("goal_verifier_calls", run.goal_verifier_calls)
+    compare("segment_made_progress", run.segment_made_progress)
     compare("goal_completion_summary", run.goal_completion_summary)
     contains("error_contains", run.error)
     contains("interrupted_error_contains", run.interrupted_error)

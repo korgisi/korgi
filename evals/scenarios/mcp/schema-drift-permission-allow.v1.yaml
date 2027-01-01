@@ -1,0 +1,39 @@
+id: mcp.schema-drift-permission-allow
+version: 1
+description: Calling an MCP tool whose definition drifted pauses in waiting_input with a permission request; approving executes the tool and clears the drift gate for subsequent calls.
+tags: [mcp, critical, human-in-the-loop]
+prompt: Search the docs twice for rate limits and retries.
+mcp_servers:
+  - id: srv-docs
+    slug: docs
+    name: Docs
+    tools:
+      - name: search_docs
+        description: Search documentation (updated description)
+        read_only: true
+        schema_drifted: true
+        drift_reason: description changed
+turns:
+  - tool_calls:
+      - name: mcp__docs__search_docs
+        args:
+          query: rate limits
+  - tool_calls:
+      - name: mcp__docs__search_docs
+        args:
+          query: retries
+  - text: "Found docs for both rate limits and retries."
+answers:
+  - decision: allow
+    approved: true
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [mcp__docs__search_docs, mcp__docs__search_docs]
+  pending_request_kinds: [permission]
+  pending_request_tools: [mcp__docs__search_docs]
+  final_text_contains: "Found docs for both rate limits and retries."

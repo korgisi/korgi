@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from src.core.untrusted import unwrap_untrusted_for_ui
 from src.db.models import Bookmark, ChatRun, Message
 from src.mcp.discovery import unwrap_mcp_call
 from src.workflow.history import starts_ui_message, user_parts_from_content
@@ -136,7 +137,7 @@ def turn_tool_calls(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
                 call["output"] = (
                     {"retry": True, "content": part.get("content")}
                     if kind == "retry-prompt"
-                    else part.get("content")
+                    else unwrap_untrusted_for_ui(part.get("content"))
                 )
     return calls
 
