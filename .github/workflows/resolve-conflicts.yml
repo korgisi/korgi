@@ -43,6 +43,10 @@ jobs:
               sleep 10
             done
             [ "$state" = "CONFLICTING" ] || continue
+            if gh pr view "$pr" --json labels --jq '.labels[].name' | grep -qx needs-human-decision; then
+              echo "PR #$pr waits for a human decision"
+              continue
+            fi
 
             head_sha=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
             marker="<!-- copilot-conflict-resolution head=${head_sha} base=${BASE_SHA} -->"
@@ -56,6 +60,7 @@ jobs:
           Follow AGENTS.md and ARCHITECTURE.md. Keep the intent of both sides.
           - Never edit or squash an Alembic migration that already exists on main. If two migrations share a parent, add a new merge revision, then run \`uv run alembic upgrade head && uv run alembic check\`.
           - Do not reference ticket keys in code or comments.
+          - If resolving needs a human decision (both sides change the same behaviour incompatibly, intent is unclear, a migration or API contract choice, or tests fail after a reasonable resolution), do NOT guess and do NOT push a partial resolution. Post a comment that contains the exact text \`<!-- copilot-needs-human -->\` and explains (1) which files and hunks conflict, (2) why it could not be resolved automatically, and (3) the concrete options a human must choose between, with your recommendation.
           - Run the test suite (\`PYTHONPATH=. uv run python -m unittest discover -s tests -p \"test_*.py\" -v\`) and the Semgrep rules before finishing.
 
           ${marker}"
