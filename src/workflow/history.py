@@ -31,6 +31,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+from src.core.quotes import make_quote_ui_part, strip_quote_block
+
 # The prompt carries a text marker per attachment so the model knows to call
 # `retrieve_attachment`; the UI shows the file part instead.
 ATTACHMENT_MARKER = re.compile(r"^\[ATTACHMENT: [^\n]*\]$", re.MULTILINE)
@@ -90,12 +92,17 @@ def prompt_text_from_content(content: Mapping[str, Any] | None) -> str:
 
 
 def user_parts_from_content(content: Mapping[str, Any] | None) -> list[dict[str, Any]]:
-    """UI parts (`text` and `file`) extracted from a stored user `ModelRequest`."""
-    text = ATTACHMENT_MARKER.sub("", prompt_text_from_content(content)).strip()
+    """UI parts (`text`, `file`, and `data-quote`) extracted from a stored user
+    `ModelRequest`."""
+    raw_text = strip_quote_block(prompt_text_from_content(content))
+    text = ATTACHMENT_MARKER.sub("", raw_text).strip()
     parts: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
     metadata = content.get("metadata") if isinstance(content, Mapping) else None
     if isinstance(metadata, Mapping):
         parts.extend(metadata.get("files") or [])
+        quote = metadata.get("quote")
+        if isinstance(quote, Mapping) and quote:
+            parts.append(make_quote_ui_part(quote))
     return parts
 
 

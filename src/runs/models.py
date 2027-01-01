@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from src.core.run_limits import RunLimits
+from src.domain.message.models import QuotableTurn
 from src.runs.broadcaster import RunBroadcaster
 
 RunKind = Literal["chat", "scheduled_job", "goal"]
@@ -25,6 +27,33 @@ AnswerKind = Literal[
     "invalid_answer",
     "busy",
 ]
+
+
+class QuoteContext(BaseModel):
+    """Server-validated quoted turn carried on a `RunJob` for prompt injection."""
+
+    chat_id: str
+    message_id: str
+    role: Literal["user", "assistant"]
+    full_text: str
+    compacted: bool
+    created_at: datetime
+    bot_id: str | None = None
+    bot_name: str | None = None
+    chat_is_incognito: bool = False
+
+    def to_turn(self) -> QuotableTurn:
+        return QuotableTurn(
+            chat_id=self.chat_id,
+            message_id=self.message_id,
+            role=self.role,
+            full_text=self.full_text,
+            compacted=self.compacted,
+            created_at=self.created_at,
+            bot_id=self.bot_id,
+            bot_name=self.bot_name,
+            chat_is_incognito=self.chat_is_incognito,
+        )
 
 
 class UserMessage(BaseModel):
@@ -73,6 +102,7 @@ class RunJob(BaseModel):
     # (attachments were already claimed and processed when it was queued).
     from_queue: bool = False
     prompt: str | None = None
+    quote: QuoteContext | None = None
     client_capabilities: tuple[str, ...] = ()
 
 
