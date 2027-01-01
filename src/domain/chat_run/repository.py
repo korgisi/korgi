@@ -935,6 +935,22 @@ class ChatRunRepository:
             return "resumed", chat_run, answered, RUN_RUNNING
 
     @staticmethod
+    async def abort_unstarted(run_id: str) -> bool:
+        """Abort a `running` run that was stopped before acquiring a slot."""
+        async with session_scope() as session:
+            updated = await session.scalar(
+                update(ChatRun)
+                .where(ChatRun.id == run_id, ChatRun.status == RUN_RUNNING)
+                .values(
+                    status=RUN_ABORTED,
+                    stop_reason=STOP_USER_ABORT,
+                    completed_at=datetime.now(UTC).replace(tzinfo=None),
+                )
+                .returning(ChatRun.id)
+            )
+            return updated is not None
+
+    @staticmethod
     async def mark_interrupted(run_id: str, error: str) -> bool:
         """Restore a `running` run back to `interrupted` without touching any
         stored steps or answered requests, so `/resume` can retry it."""

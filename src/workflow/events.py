@@ -51,6 +51,19 @@ async def emit_data(
     await queue.put(_data_payload(name, data))
 
 
+def run_status_chunk(
+    *,
+    run_id: str,
+    status: str,
+    stop_reason: str | None = None,
+) -> str:
+    """Build a `data-run-status` AI-SDK payload string."""
+    data: dict[str, object] = {"runId": run_id, "status": status}
+    if stop_reason is not None:
+        data["stopReason"] = stop_reason
+    return _data_payload("run-status", data)
+
+
 async def emit_run_status(
     queue,  # noqa: ANN001 — asyncio.Queue
     *,
@@ -59,10 +72,9 @@ async def emit_run_status(
     stop_reason: str | None = None,
 ) -> None:
     """Stream a `data-run-status` part when the run's state or stop reason changes."""
-    data: dict[str, object] = {"runId": run_id, "status": status}
-    if stop_reason is not None:
-        data["stopReason"] = stop_reason
-    await emit_data(queue, "run-status", data)
+    await queue.put(
+        run_status_chunk(run_id=run_id, status=status, stop_reason=stop_reason)
+    )
 
 
 async def emit_subagent_status(

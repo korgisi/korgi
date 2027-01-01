@@ -191,6 +191,7 @@ async def workflow_sse_source(
     toolsets: Sequence[Any] | None = None,
     faults: FaultInjector = NO_FAULTS,
     client_capabilities: Sequence[str] = (),
+    run_already_started: bool = False,
 ) -> AsyncIterator[str]:
     """Run (or resume) the workflow for `thread_id` and yield each AI-SDK SSE
     payload string.
@@ -276,7 +277,7 @@ async def workflow_sse_source(
     if not incognito:
         if resume and run_compacted:
             history_rows = await MessageRepository.list_history_rows(thread_id)
-        elif resume:
+        elif resume or run_already_started:
             history_rows = await MessageRepository.list_history_rows(
                 thread_id,
                 before_message_id=before_message_id,
@@ -404,28 +405,29 @@ async def workflow_sse_source(
             role=user_message_role,
             is_incognito=incognito,
         )
-        try:
-            await ChatRunRepository.start(
-                RunStart(
-                    id=run_id,
-                    chat_id=thread_id,
-                    user_id=user_id,
-                    bot_id=bot_id,
-                    goal_id=goal_id,
-                    model=chat_model,
-                    started_at=started_at,
-                    trigger=trigger,
-                    user_message=user_message,
+        if not run_already_started:
+            try:
+                await ChatRunRepository.start(
+                    RunStart(
+                        id=run_id,
+                        chat_id=thread_id,
+                        user_id=user_id,
+                        bot_id=bot_id,
+                        goal_id=goal_id,
+                        model=chat_model,
+                        started_at=started_at,
+                        trigger=trigger,
+                        user_message=user_message,
+                    )
                 )
-            )
-        except Exception as e:
-            # Without a `running` row nothing can be stored, so the run never
-            # starts; the caller gets an explicit error chunk.
-            logger.exception("Failed to start chat run for stream_id=%s", stream_id)
-            record_span_error(e)
-            yield json.dumps({"type": "error", "errorText": RUN_START_FAILED_TEXT})
-            yield "[DONE]"
-            return
+            except Exception as e:
+                # Without a `running` row nothing can be stored, so the run never
+                # starts; the caller gets an explicit error chunk.
+                logger.exception("Failed to start chat run for stream_id=%s", stream_id)
+                record_span_error(e)
+                yield json.dumps({"type": "error", "errorText": RUN_START_FAILED_TEXT})
+                yield "[DONE]"
+                return
     if on_run_started is not None:
         on_run_started()
 
@@ -441,7 +443,9 @@ async def workflow_sse_source(
     # `CancelledError` when the consumer disconnects mid-stream. This flag
     # fires ONLY when the workflow itself raised an unhandled exception.
     workflow_error: str | None = None
-    last_emitted_status: tuple[str, str | None] | None = None
+    last_emitted_status: tuple[str, str | None] | None = (
+        (RUN_RUNNING, None) if run_already_started else None
+    )
 
     persisted = False
     persisted_status: str | None = None

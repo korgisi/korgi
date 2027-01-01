@@ -100,7 +100,18 @@ class RunsService:
         ):
             return RunStream(finished_frames())
 
-        if self._rate_limiter is not None:
+        active_other = self._engine.active_for_chat(chat_id)
+        if active_other is not None:
+            if active_other.user_id != user_id:
+                raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
+            is_existing_run_interaction = not body.goal
+        elif not body.goal:
+            waiting_run = await ChatRunRepository.get_waiting_for_chat(chat_id, user_id)
+            is_existing_run_interaction = waiting_run is not None
+        else:
+            is_existing_run_interaction = False
+
+        if self._rate_limiter is not None and not is_existing_run_interaction:
             retry_after = self._rate_limiter.check_and_record(user_id)
             if retry_after > 0:
                 raise ApiError(
@@ -121,32 +132,15 @@ class RunsService:
                     "try again tomorrow or raise DAILY_SPEND_LIMIT_USD",
                 )
 
-        max_concurrent = (
-            self._settings.max_concurrent_runs
-            if self._settings is not None and self._settings.max_concurrent_runs > 0
-            else None
-        )
-
         goal_id: str | None = None
         goal_limits = None
         if body.goal:
             if await MessageRepository.message_exists(message.id):
                 return RunStream(finished_frames())
-            active_other = self._engine.active_for_chat(chat_id)
             if active_other is not None:
-                if active_other.user_id != user_id:
-                    raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
                     "Another run is already active in this chat; wait for it to finish before starting a goal",
-                )
-            if (
-                max_concurrent is not None
-                and len(list(self._engine.active_runs())) >= max_concurrent
-            ):
-                raise ApiError(
-                    ApiErrorCode.RATE_LIMITED,
-                    "Too many concurrent runs in progress; wait for an active run to finish",
                 )
             if await ChatRunRepository.get_waiting_for_chat(chat_id, user_id) is not None:
                 raise ApiError(
@@ -188,7 +182,6 @@ class RunsService:
                     client_capabilities=parse_client_capabilities(
                         capabilities_header
                     ),
-                    max_concurrent_runs=max_concurrent,
                 )
             )
         except AttachmentNotAllowed as exc:
@@ -204,13 +197,6 @@ class RunsService:
                 ApiErrorCode.UPSTREAM_ERROR, ATTACHMENT_FAILED_TEXT
             ) from exc
 
-        if result.kind == "concurrency_limit":
-            if goal_id is not None:
-                await GoalRepository.delete_unstarted(goal_id, user_id)
-            raise ApiError(
-                ApiErrorCode.RATE_LIMITED,
-                "Too many concurrent runs in progress; wait for an active run to finish",
-            )
         if result.kind == "busy" and result.run is None:
             if goal_id is not None:
                 await GoalRepository.delete_unstarted(goal_id, user_id)

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src.core.config import DB_POOL_MAX_SIZE, DATABASE_URL
+from src.core.config import DB_POOL_MAX_OVERFLOW, DB_POOL_MAX_SIZE, DATABASE_URL
 
 # libpq query params asyncpg does not accept as connect kwargs. SSL settings
 # are translated into an `ssl` connect arg by `ssl_connect_args`.
@@ -48,6 +48,7 @@ def ssl_connect_args(url: str) -> dict:
 def create_engine(url: str | None = None, **kwargs) -> AsyncEngine:
     url = url or DATABASE_URL
     kwargs.setdefault("pool_size", DB_POOL_MAX_SIZE)
+    kwargs.setdefault("max_overflow", DB_POOL_MAX_OVERFLOW)
     kwargs.setdefault("pool_pre_ping", True)
     kwargs.setdefault("connect_args", ssl_connect_args(url))
     return create_async_engine(to_async_url(url), **kwargs)
