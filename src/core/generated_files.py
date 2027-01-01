@@ -337,13 +337,15 @@ async def persist_generated_file(
         body = await _read_bounded_bytes(data, max_bytes=limit)
         size_bytes = len(body)
 
-        # Row first: if the S3 put fails, the unattached/orphaned row is reaped
-        # by `file-cleanup`, whereas an object without a row would leak.
-        await FileRepository.create(
+        # Insert an unattached row first (`chat_id=None`, `message_id=None`):
+        # if the S3 upload or post-upload attach fails, `file-cleanup` reaps
+        # the unattached row and any partially stored object, while never
+        # leaving a dangling chat-attached row or an unreferenced bucket object.
+        file_row_id = await FileRepository.create(
             s3_key=s3_key,
             user_id=user_id,
-            chat_id=chat_id,
-            message_id=message_id,
+            chat_id=None,
+            message_id=None,
             filename=resolved_filename,
             media_type=resolved_media_type,
             size_bytes=size_bytes,
@@ -354,6 +356,12 @@ async def persist_generated_file(
             content_type=resolved_media_type,
             content_disposition=inline_disposition(resolved_filename),
         )
+        if chat_id is not None or message_id is not None:
+            await FileRepository.attach(
+                file_row_id,
+                chat_id=chat_id,
+                message_id=message_id,
+            )
     except Exception as exc:
         if event_queue is not None:
             from src.workflow.events import emit_file

@@ -65,53 +65,35 @@ class TestGeneratedFileNamingAndMime(unittest.TestCase):
         self.assertEqual(sanitize_generated_filename("...hidden.csv"), "hidden.csv")
 
     def test_sanitize_filename_uses_media_type_extension_for_empty_name(self):
-        self.assertEqual(
-            sanitize_generated_filename(None, media_type="image/png"), "file.png"
-        )
-        self.assertEqual(
-            sanitize_generated_filename("   ", media_type=DOCX_MIME), "file.docx"
-        )
-        self.assertEqual(
-            sanitize_generated_filename("../..", media_type="application/zip"),
-            "file.zip",
-        )
-        self.assertEqual(
-            sanitize_generated_filename("", media_type="application/octet-stream"),
-            "file",
-        )
+        cases = [
+            (None, "image/png", "file.png"),
+            ("   ", DOCX_MIME, "file.docx"),
+            ("../..", "application/zip", "file.zip"),
+            ("", "application/octet-stream", "file"),
+        ]
+        for raw, media_type, expected in cases:
+            self.assertEqual(
+                sanitize_generated_filename(raw, media_type=media_type), expected
+            )
 
     def test_sanitize_filename_truncates_preserving_extension(self):
-        long_name = "a" * 250 + ".xlsx"
-        sanitized = sanitize_generated_filename(long_name)
+        sanitized = sanitize_generated_filename("a" * 250 + ".xlsx")
         self.assertLessEqual(len(sanitized), 200)
         self.assertTrue(sanitized.endswith(".xlsx"))
 
     def test_normalize_media_type_strips_params_and_resolves_arbitrary_types(self):
-        self.assertEqual(
-            normalize_generated_media_type(
-                "text/csv; charset=utf-8", filename="data.csv"
-            ),
-            "text/csv",
-        )
-        self.assertEqual(
-            normalize_generated_media_type(None, filename="summary.docx"), DOCX_MIME
-        )
-        self.assertEqual(
-            normalize_generated_media_type(
-                "application/octet-stream", filename="budget.xlsx"
-            ),
-            XLSX_MIME,
-        )
-        self.assertEqual(
-            normalize_generated_media_type("", filename="deck.pptx"), PPTX_MIME
-        )
-        self.assertEqual(
-            normalize_generated_media_type(None, filename="bundle.zip"),
-            "application/zip",
-        )
-        self.assertEqual(
-            normalize_generated_media_type(None, filename="doc.pdf"), "application/pdf"
-        )
+        cases = [
+            ("text/csv; charset=utf-8", "data.csv", "text/csv"),
+            (None, "summary.docx", DOCX_MIME),
+            ("application/octet-stream", "budget.xlsx", XLSX_MIME),
+            ("", "deck.pptx", PPTX_MIME),
+            (None, "bundle.zip", "application/zip"),
+            (None, "doc.pdf", "application/pdf"),
+        ]
+        for media_type, filename, expected in cases:
+            self.assertEqual(
+                normalize_generated_media_type(media_type, filename=filename), expected
+            )
 
 
 class TestEmitFile(unittest.IsolatedAsyncioTestCase):
@@ -198,11 +180,17 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
     async def test_persists_row_before_s3_upload_and_emits_lifecycle_events(self):
         call_order: list[str] = []
         created_rows: list[dict] = []
+        attached_rows: list[tuple] = []
         stored_objects: list[dict] = []
 
         async def fake_create(**kwargs):
             call_order.append("db_create")
             created_rows.append(kwargs)
+            return "row-uuid-1"
+
+        async def fake_attach(file_id, *, chat_id=None, message_id=None):
+            call_order.append("db_attach")
+            attached_rows.append((file_id, chat_id, message_id))
 
         async def fake_put(key, body, *, content_type, content_disposition=None):
             call_order.append("s3_put")
@@ -224,6 +212,10 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
                 "src.core.generated_files.FileRepository.create",
                 side_effect=fake_create,
             ),
+            patch(
+                "src.core.generated_files.FileRepository.attach",
+                side_effect=fake_attach,
+            ),
             patch("src.core.generated_files.get_storage", return_value=storage),
         ):
             ref = await persist_generated_file(
@@ -238,7 +230,7 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
                 collector=collector,
             )
 
-        self.assertEqual(call_order, ["db_create", "s3_put"])
+        self.assertEqual(call_order, ["db_create", "s3_put", "db_attach"])
         self.assertTrue(ref.s3_key.startswith("generated/"))
         self.assertEqual(ref.filename, "Q4 Report.pdf")
         self.assertEqual(ref.media_type, "application/pdf")
@@ -248,9 +240,10 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(created_rows), 1)
         self.assertEqual(created_rows[0]["s3_key"], ref.s3_key)
         self.assertEqual(created_rows[0]["user_id"], "u1")
-        self.assertEqual(created_rows[0]["chat_id"], "c1")
-        self.assertEqual(created_rows[0]["message_id"], "m1")
+        self.assertIsNone(created_rows[0]["chat_id"])
+        self.assertIsNone(created_rows[0]["message_id"])
         self.assertEqual(created_rows[0]["size_bytes"], 15)
+        self.assertEqual(attached_rows, [("row-uuid-1", "c1", "m1")])
 
         self.assertEqual(len(stored_objects), 1)
         self.assertEqual(stored_objects[0]["content_type"], "application/pdf")
@@ -273,13 +266,18 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
             yield b"1,2\n"
 
         put_mock = AsyncMock()
-        create_mock = AsyncMock()
+        create_mock = AsyncMock(return_value="row-uuid-2")
+        attach_mock = AsyncMock()
         storage = SimpleNamespace(put=put_mock)
 
         with (
             patch(
                 "src.core.generated_files.FileRepository.create",
                 new=create_mock,
+            ),
+            patch(
+                "src.core.generated_files.FileRepository.attach",
+                new=attach_mock,
             ),
             patch("src.core.generated_files.get_storage", return_value=storage),
         ):
@@ -295,6 +293,9 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ref.media_type, "text/csv")
         self.assertEqual(ref.size_bytes, 14)
         put_mock.assert_awaited_once()
+        attach_mock.assert_awaited_once_with(
+            "row-uuid-2", chat_id="c1", message_id=None
+        )
         self.assertEqual(put_mock.await_args.args[1], b"col1,col2\n1,2\n")
 
     async def test_enforces_size_cap_and_emits_error_without_writing(self):
@@ -345,14 +346,16 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["id"], second["id"])
         self.assertIn("exceeds maximum size", second["data"]["error"])
 
-    async def test_storage_failure_emits_error_and_does_not_record_ref(self):
-        create_mock = AsyncMock()
+    async def test_storage_failure_emits_error_and_leaves_row_unattached(self):
+        create_mock = AsyncMock(return_value="row-uuid-3")
+        attach_mock = AsyncMock()
         put_mock = AsyncMock(side_effect=RuntimeError("s3 unavailable"))
         queue: asyncio.Queue[str | None] = asyncio.Queue()
         collector: list[GeneratedFileRef] = []
 
         with (
             patch("src.core.generated_files.FileRepository.create", new=create_mock),
+            patch("src.core.generated_files.FileRepository.attach", new=attach_mock),
             patch(
                 "src.core.generated_files.get_storage",
                 return_value=SimpleNamespace(put=put_mock),
@@ -370,6 +373,8 @@ class TestPersistGeneratedFile(unittest.IsolatedAsyncioTestCase):
             )
 
         create_mock.assert_awaited_once()
+        self.assertIsNone(create_mock.await_args.kwargs["chat_id"])
+        attach_mock.assert_not_awaited()
         self.assertEqual(collector, [])
         first = json.loads(queue.get_nowait())
         second = json.loads(queue.get_nowait())

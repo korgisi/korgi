@@ -278,3 +278,43 @@ class TestGeneratedFilesDb(SharedDbTestCase):
         )
         self.assertFalse(await key_is_readable(incog_ref.s3_key))
         self.assertFalse(await key_is_readable(orphan_ref.s3_key))
+
+    async def test_failed_s3_upload_stays_unattached_for_orphan_cleanup(self):
+        storage = _FakeStorage()
+
+        async def failing_put(*_args, **_kwargs):
+            raise RuntimeError("s3 put failed")
+
+        storage.put = failing_put  # type: ignore[method-assign]
+        with (
+            patch("src.core.generated_files.get_storage", return_value=storage),
+            self.assertRaisesRegex(RuntimeError, "s3 put failed"),
+        ):
+            await persist_generated_file(
+                data=b"partial-bytes",
+                filename="failed.pdf",
+                media_type="application/pdf",
+                user_id="u1",
+                chat_id="c1",
+            )
+
+        old = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=48)
+        async with self.Session() as session:
+            row = await session.scalar(
+                select(File).where(File.filename == "failed.pdf")
+            )
+            self.assertIsNotNone(row)
+            self.assertIsNone(row.chat_id)
+            self.assertIsNone(row.message_id)
+            row.created_at = old
+            await session.commit()
+            failed_key = row.s3_key
+
+        cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=24)
+        deleted_rows, deleted_objects = await FileRepository.delete_orphaned(
+            cutoff=cutoff, limit=100, delete_objects=storage.delete
+        )
+        self.assertEqual(deleted_rows, 1)
+        self.assertEqual(deleted_objects, 1)
+        self.assertEqual(storage.deleted, [failed_key])
+        self.assertFalse(await key_is_readable(failed_key))
