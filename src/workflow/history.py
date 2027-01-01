@@ -31,6 +31,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+from src.domain.message.pagination import starts_ui_message  # noqa: F401
+
 # The prompt carries a text marker per attachment so the model knows to call
 # `retrieve_attachment`; the UI shows the file part instead.
 ATTACHMENT_MARKER = re.compile(r"^\[ATTACHMENT: [^\n]*\]$", re.MULTILINE)
@@ -390,19 +392,3 @@ def prepare_chat_history(
     if resume and run_compacted:
         return order_tool_returns_before_user_prompts(messages)
     return repair_orphaned_tool_calls(messages)
-
-
-def starts_ui_message(row: Any, previous: Any | None) -> bool:
-    """
-    Whether `row` opens a new UI message: the role changes, the run changes,
-    or `seq` restarts (a new run whose rows carry no `run_id`, e.g. a fork).
-    The rows of one agent turn — model responses and tool returns — always
-    stay in the same UI message.
-    """
-    if previous is None:
-        return True
-    return (
-        row.role != previous.role
-        or row.run_id != previous.run_id
-        or row.seq <= previous.seq
-    )

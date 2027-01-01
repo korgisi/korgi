@@ -1,7 +1,19 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import cast, column, delete, exists, func, literal, literal_column, select, true, tuple_, update
+from sqlalchemy import (
+    cast,
+    column,
+    delete,
+    exists,
+    func,
+    literal,
+    literal_column,
+    select,
+    true,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB, REGCONFIG, insert
 from sqlalchemy.orm import joinedload
 
@@ -18,6 +30,11 @@ from src.domain.message.models import (
     ChatSearchSnippet,
     EnqueueHandoffResult,
     QueuedMessageRecord,
+)
+from src.domain.message.pagination import (
+    DEFAULT_CHAT_MESSAGES_LIMIT,
+    MessagePage,
+    fetch_delivered_message_page,
 )
 
 CHAT_ORDER = (Message.created_at, Message.seq, Message.id)
@@ -87,7 +104,9 @@ class MessageRepository:
                 )
             row = await session.get(Message, record.id)
             if row is None:
-                raise LookupError(f"Queued message '{record.id}' vanished right after insert")
+                raise LookupError(
+                    f"Queued message '{record.id}' vanished right after insert"
+                )
             return row, inserted_id is not None
 
     @staticmethod
@@ -190,9 +209,7 @@ class MessageRepository:
             return list(ids)
 
     @staticmethod
-    async def list_queued(
-        chat_id: str, user_id: str | None = None
-    ) -> list[Message]:
+    async def list_queued(chat_id: str, user_id: str | None = None) -> list[Message]:
         """Pending queued messages (including those currently `starting`) for
         `chat_id` in FIFO order."""
         filters: list[Any] = [
@@ -203,9 +220,7 @@ class MessageRepository:
             filters.append(Message.user_id == user_id)
         async with session_scope() as session:
             rows = await session.scalars(
-                select(Message)
-                .where(*filters)
-                .order_by(Message.created_at, Message.id)
+                select(Message).where(*filters).order_by(Message.created_at, Message.id)
             )
             return list(rows)
 
@@ -583,6 +598,52 @@ class MessageRepository:
                 delivered.append(row)
         queued.sort(key=lambda row: (row.created_at, row.id))
         return delivered, queued
+
+    @staticmethod
+    async def list_chat_and_queued_rows_page(
+        chat_id: str,
+        user_id: str | None = None,
+        *,
+        limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
+    ) -> tuple[MessagePage, list[Message]]:
+        """Read the latest `limit` delivered UI-message groups and all pending
+        queued messages from a single database snapshot."""
+        queued_filters: list[Any] = [
+            Message.chat_id == chat_id,
+            Message.queue_status.in_(PENDING_QUEUE_STATUSES),
+        ]
+        if user_id is not None:
+            queued_filters.append(Message.user_id == user_id)
+        async with session_scope() as session:
+            queued_rows = list(
+                await session.scalars(
+                    select(Message)
+                    .where(*queued_filters)
+                    .order_by(Message.created_at, Message.id)
+                )
+            )
+            page = await fetch_delivered_message_page(session, chat_id, limit=limit)
+        assert page is not None
+        return page, queued_rows
+
+    @staticmethod
+    async def list_chat_messages_page(
+        chat_id: str,
+        *,
+        before_message_id: str | None = None,
+        limit: int = DEFAULT_CHAT_MESSAGES_LIMIT,
+    ) -> MessagePage | None:
+        """Read a chronological page of up to `limit` delivered UI-message
+        groups for `chat_id`, optionally strictly older than `before_message_id`.
+        Returns `None` when `before_message_id` does not match a delivered row
+        in `chat_id`."""
+        async with session_scope() as session:
+            return await fetch_delivered_message_page(
+                session,
+                chat_id,
+                limit=limit,
+                before_message_id=before_message_id,
+            )
 
     @staticmethod
     async def get_in_chat(chat_id: str, message_id: str) -> Message | None:
