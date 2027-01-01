@@ -1,13 +1,16 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from src.api.dependencies import CurrentUser, get_chats_service, require_user
 from src.api.schemas.base import OkResponse
 from src.api.schemas.chats import (
+    DEFAULT_CHAT_MESSAGES_LIMIT,
+    MAX_CHAT_MESSAGES_LIMIT,
     BranchChatRequest,
     ChatDetail,
     ChatList,
+    ChatMessagesPage,
     ChatSummary,
     PinChatResponse,
     RenameChatRequest,
@@ -23,7 +26,10 @@ router = APIRouter(tags=["chats"])
 UNAUTHORIZED = {401: {"model": ErrorResponse, "description": "`unauthorized`"}}
 NOT_FOUND = {
     **UNAUTHORIZED,
-    404: {"model": ErrorResponse, "description": "`not_found`: no such chat of the user's"},
+    404: {
+        "model": ErrorResponse,
+        "description": "`not_found`: no such chat of the user's",
+    },
 }
 
 CurrentUserDep = Annotated[CurrentUser, Depends(require_user)]
@@ -31,7 +37,10 @@ ChatsServiceDep = Annotated[ChatsService, Depends(get_chats_service)]
 
 
 @router.get(
-    "/chats", operation_id="listChats", summary="The user's regular chats", responses=UNAUTHORIZED
+    "/chats",
+    operation_id="listChats",
+    summary="The user's regular chats",
+    responses=UNAUTHORIZED,
 )
 async def list_chats(
     user: CurrentUserDep,
@@ -45,13 +54,60 @@ async def list_chats(
 @router.get(
     "/chats/{chat_id}",
     operation_id="getChat",
-    summary="A chat with its messages",
+    summary="A chat with its latest messages",
     responses=NOT_FOUND,
 )
 async def get_chat(
-    chat_id: str, user: CurrentUserDep, service: ChatsServiceDep
+    chat_id: str,
+    user: CurrentUserDep,
+    service: ChatsServiceDep,
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=MAX_CHAT_MESSAGES_LIMIT,
+            description="Maximum number of latest UI messages to return.",
+        ),
+    ] = DEFAULT_CHAT_MESSAGES_LIMIT,
 ) -> ChatDetail:
-    return await service.get(chat_id, user.id)
+    return await service.get(chat_id, user.id, limit=limit)
+
+
+@router.get(
+    "/chats/{chat_id}/messages",
+    operation_id="listChatMessages",
+    summary="Paginated messages of a chat",
+    responses={
+        **NOT_FOUND,
+        400: {
+            "model": ErrorResponse,
+            "description": "`bad_request`: invalid `before` cursor",
+        },
+    },
+)
+async def list_chat_messages(
+    chat_id: str,
+    user: CurrentUserDep,
+    service: ChatsServiceDep,
+    before: Annotated[
+        str | None,
+        Query(
+            min_length=1,
+            description="Cursor (`nextCursor` from a previous response) to fetch messages strictly older than this message.",
+        ),
+    ] = None,
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=MAX_CHAT_MESSAGES_LIMIT,
+            description="Maximum number of UI messages to return.",
+        ),
+    ] = DEFAULT_CHAT_MESSAGES_LIMIT,
+) -> ChatMessagesPage:
+    """Returns up to `limit` delivered UI messages in chronological order
+    (oldest to newest). Pass `nextCursor` as `before` to page backward."""
+    return await service.list_messages(chat_id, user.id, before=before, limit=limit)
 
 
 @router.patch(
@@ -75,7 +131,10 @@ async def rename_chat(
     summary="Delete a chat",
     responses={
         **UNAUTHORIZED,
-        409: {"model": ErrorResponse, "description": "`conflict`: the chat has an active run"},
+        409: {
+            "model": ErrorResponse,
+            "description": "`conflict`: the chat has an active run",
+        },
     },
 )
 async def delete_chat(

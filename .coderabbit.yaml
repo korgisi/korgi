@@ -9,7 +9,7 @@
 language: en-US
 
 reviews:
-  profile: assertive
+  profile: chill
   request_changes_workflow: true
   high_level_summary: true
   poem: false
@@ -21,7 +21,7 @@ reviews:
   collapse_walkthrough: true
 
   auto_review:
-    enabled: false
+    enabled: true
     drafts: false
     auto_incremental_review: false
 
