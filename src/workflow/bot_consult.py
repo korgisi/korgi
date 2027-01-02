@@ -373,6 +373,7 @@ async def run_bot_consult(
             mcp_registry=child_mcp_registry,
             trusted_mcp_server_ids=consult_trusted,
             data_parts_collector=parent_deps.data_parts_collector,
+            generated_files_collector=parent_deps.generated_files_collector,
         )
 
         resolve_agent = agent_factory or bot_consult_agent

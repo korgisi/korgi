@@ -560,7 +560,7 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                 ),
             }
         result = await persist_mcp_binary_outputs(
-            result, tool_name=name, ctx=ctx
+            result, tool_name=name, ctx=ctx, secrets=self._current_secrets()
         )
         return finalize_mcp_tool_result(
             result,

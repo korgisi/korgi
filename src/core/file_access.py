@@ -43,3 +43,11 @@ async def key_is_readable(s3_key: str, *, chat_id: str | None = None) -> bool:
     return is_safe_key(s3_key) and await FileRepository.has_key(
         s3_key, chat_id=chat_id
     )
+
+
+async def readable_file_metadata(
+    s3_key: str, *, chat_id: str | None = None
+) -> tuple[str | None, str | None] | None:
+    if not is_safe_key(s3_key):
+        return None
+    return await FileRepository.get_metadata(s3_key, chat_id=chat_id)

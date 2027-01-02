@@ -14,6 +14,7 @@ from starlette.datastructures import Headers
 from src.api.errors import ApiError
 from src.api.services.files import FilesService
 from src.core.docx import DocxExtractionError, extract_docx_text
+from src.core.download_filename import storage_disposition
 from src.core.mime import DOCX_MIME
 from src.core.uploads import ACCEPTED_FILE_TYPES
 from src.deps import RunDeps
@@ -24,8 +25,10 @@ def _build_docx_bytes(
     *,
     body_xml: str,
     header_xml: str | None = None,
+    extra_headers: dict[str, str] | None = None,
     footer_xml: str | None = None,
     footnotes_xml: str | None = None,
+    endnotes_xml: str | None = None,
     include_document: bool = True,
 ) -> bytes:
     buf = io.BytesIO()
@@ -33,10 +36,14 @@ def _build_docx_bytes(
         zf.writestr("[Content_Types].xml", "<Types/>")
         if header_xml is not None:
             zf.writestr("word/header1.xml", header_xml)
+        for name, content in (extra_headers or {}).items():
+            zf.writestr(name, content)
         if include_document:
             zf.writestr("word/document.xml", body_xml)
         if footnotes_xml is not None:
             zf.writestr("word/footnotes.xml", footnotes_xml)
+        if endnotes_xml is not None:
+            zf.writestr("word/endnotes.xml", endnotes_xml)
         if footer_xml is not None:
             zf.writestr("word/footer1.xml", footer_xml)
     return buf.getvalue()
@@ -72,9 +79,11 @@ class TestUploadsParity(unittest.IsolatedAsyncioTestCase):
         for mime in (
             DOCX_MIME,
             "text/markdown",
+            "text/x-markdown",
             "text/csv",
             "text/tab-separated-values",
             "text/html",
+            "application/csv",
             "application/json",
             "application/xml",
             "application/yaml",
@@ -240,3 +249,94 @@ class TestDocxExtractionAndRetrieval(unittest.IsolatedAsyncioTestCase):
             )
         self.assertFalse(res.success)
         self.assertIn("Invalid DOCX", res.error or "")
+
+    async def test_retrieve_attachment_resolves_opaque_uuid_key_from_file_metadata(
+        self,
+    ) -> None:
+        docx_bytes = _build_docx_bytes(
+            body_xml=_doc_xml("<w:p><w:r><w:t>Opaque key doc</w:t></w:r></w:p>")
+        )
+        storage = MagicMock()
+        storage.get = AsyncMock(return_value=docx_bytes)
+        storage.sign = AsyncMock(side_effect=AssertionError("must not presign docx"))
+        agent = MagicMock()
+        agent.run = AsyncMock(side_effect=AssertionError("must not call retrieval agent"))
+
+        with (
+            patch(
+                "src.tools.retrieve_attachment.key_is_readable",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.tools.retrieve_attachment.readable_file_metadata",
+                new=AsyncMock(return_value=("memo.docx", DOCX_MIME)),
+            ),
+            patch("src.tools.retrieve_attachment.get_storage", return_value=storage),
+            patch(
+                "src.tools.retrieve_attachment._get_retrieval_agent",
+                return_value=agent,
+            ),
+        ):
+            res = await retrieve_attachment(
+                _ctx(),
+                "uploads/00000000-0000-4000-8000-000000000001",
+                "extract all text",
+            )
+
+        self.assertTrue(res.success)
+        self.assertEqual(res.mime_type, DOCX_MIME)
+        self.assertIn("Opaque key doc", res.content or "")
+
+    def test_docx_endnotes_numeric_header_order_and_mc_fallback_skipped(self) -> None:
+        mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+        raw = _build_docx_bytes(
+            extra_headers={
+                "word/header10.xml": f'<w:hdr xmlns:w="{_W}"><w:p><w:r><w:t>H10</w:t></w:r></w:p></w:hdr>',
+                "word/header2.xml": f'<w:hdr xmlns:w="{_W}"><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:hdr>',
+            },
+            body_xml=(
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<w:document xmlns:w="{_W}" xmlns:mc="{mc}"><w:body>'
+                "<mc:AlternateContent>"
+                "<mc:Choice><w:p><w:r><w:t>Choice Text</w:t></w:r></w:p></mc:Choice>"
+                "<mc:Fallback><w:p><w:r><w:t>Duplicate Fallback</w:t></w:r></w:p></mc:Fallback>"
+                "</mc:AlternateContent>"
+                "</w:body></w:document>"
+            ),
+            endnotes_xml=f'<w:endnotes xmlns:w="{_W}"><w:endnote><w:p><w:r><w:t>Endnote 1</w:t></w:r></w:p></w:endnote></w:endnotes>',
+        )
+        text = extract_docx_text(raw)
+        self.assertEqual(text, "H2\n\nH10\n\nChoice Text\n\nEndnote 1")
+        self.assertNotIn("Duplicate Fallback", text)
+
+    def test_docx_rejects_dtd_and_deep_nesting_without_recursion_error(self) -> None:
+        dtd_doc = _build_docx_bytes(
+            body_xml='<!DOCTYPE w:document [<!ENTITY a "x">]><w:document/>'
+        )
+        with self.assertRaisesRegex(DocxExtractionError, "DTD"):
+            extract_docx_text(dtd_doc)
+
+        depth = 400
+        nested = ("<w:r>" * depth) + "<w:t>deep</w:t>" + ("</w:r>" * depth)
+        deep_doc = _build_docx_bytes(body_xml=_doc_xml(nested))
+        with self.assertRaisesRegex(DocxExtractionError, "depth"):
+            extract_docx_text(deep_doc)
+
+    def test_storage_disposition_forces_attachment_for_active_markup(self) -> None:
+        for mime in (
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "text/xml",
+            "application/xml",
+        ):
+            with self.subTest(mime=mime):
+                self.assertTrue(
+                    storage_disposition("file.ext", mime).startswith("attachment;")
+                )
+        for mime in ("image/png", "application/pdf", "text/csv", DOCX_MIME):
+            with self.subTest(mime=mime):
+                self.assertTrue(
+                    storage_disposition("file.ext", mime).startswith("inline;")
+                )

@@ -19,10 +19,19 @@ async def _has_key(s3_key: str, *, chat_id: str | None = None) -> bool:
     return True
 
 
+async def _get_metadata(
+    s3_key: str, *, chat_id: str | None = None
+) -> tuple[str | None, str | None] | None:
+    if not await _has_key(s3_key, chat_id=chat_id):
+        return None
+    return (s3_key.rsplit("/", 1)[-1], None)
+
+
 def prefix_file_rows():
     """Start the patches; returns the `FileRepository.create` mock and a `stop()`."""
     patches = [
         patch.object(FileRepository, "has_key", side_effect=_has_key),
+        patch.object(FileRepository, "get_metadata", side_effect=_get_metadata),
         patch.object(FileRepository, "create", new_callable=AsyncMock),
     ]
     started = [p.start() for p in patches]
@@ -31,4 +40,4 @@ def prefix_file_rows():
         for p in patches:
             p.stop()
 
-    return started[1], stop
+    return started[2], stop

@@ -12,7 +12,7 @@ through `persist_generated_file`:
    object upload can be reaped by `file-cleanup` rather than leaking an
    untracked object in the bucket.
 4. Upload the bytes to S3 via `get_storage().put(...)` with `content_type` and
-   `inline_disposition(filename)`.
+   `storage_disposition(filename, media_type)`.
 5. Record the `GeneratedFileRef` on the run collector (if provided) and emit
    `data-file` (`status: "done"`), or emit `status: "error"` before re-raising
    on failure.
@@ -28,7 +28,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from src.core.download_filename import inline_disposition
+from src.core.download_filename import storage_disposition
 from src.core.mime import (
     DOCX_MIME,
     OCTET_STREAM,
@@ -414,7 +414,9 @@ async def persist_generated_file(
             s3_key,
             body,
             content_type=resolved_media_type,
-            content_disposition=inline_disposition(resolved_filename),
+            content_disposition=storage_disposition(
+                resolved_filename, resolved_media_type
+            ),
         )
         if chat_id is not None or message_id is not None:
             await FileRepository.attach(

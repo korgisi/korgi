@@ -24,7 +24,7 @@ from src.core.chat_model import (
     retrieval_model,
 )
 from src.core.docx import DocxExtractionError, extract_docx_text
-from src.core.file_access import key_is_readable
+from src.core.file_access import key_is_readable, readable_file_metadata
 from src.core.mime import (
     DOCX_MIME,
     OCTET_STREAM,
@@ -48,19 +48,13 @@ _LOG_PREFIX = "[retrieve_attachment]"
 # `instruction` and extracted content are user data — preview at DEBUG only.
 _PREVIEW_CHARS = 300
 
-# Hard cap on how much of a "text" file we will pull into memory. Well
-# under the 20 MB upload limit: anything larger is a data dump, not a
-# document, and would blow up the context of whatever reads it next.
+# Cap bytes read for text files (well under the 20 MB upload limit).
 _TEXT_MAX_BYTES = 5 * 1024 * 1024
 
-# Text at or under this length is returned verbatim, with no model call.
-# Round-tripping a small text file through an LLM costs money and latency
-# and — worse — silently paraphrases content the caller asked to read.
+# Return text at or under this length verbatim without a model call.
 _VERBATIM_TEXT_CHARS = 50_000
 
-# Longer text still skips the URL fetch, but is condensed by the retrieval
-# agent. Truncated first so a single huge attachment can't dominate the
-# sub-agent's context either.
+# Condense longer text inline with the retrieval agent (truncated first).
 _MODEL_TEXT_CHARS = 400_000
 
 _RETRIEVAL_SYSTEM_PROMPT = (
@@ -376,6 +370,15 @@ async def retrieve_attachment(
             effective_mime,
             detail=f"thread_id={thread_id} no file row for key",
         )
+    if effective_mime == OCTET_STREAM:
+        try:
+            meta = await readable_file_metadata(s3_path, chat_id=thread_id if incognito else None)
+        except Exception:
+            meta = None
+        if meta is not None:
+            stored_name, stored_mime = meta
+            clean_mime = (stored_mime or "").split(";")[0].strip().lower()
+            effective_mime = resolve_mime_type(stored_name or s3_path, clean_mime or OCTET_STREAM)
 
     # Text and DOCX files never go near a presigned URL; read locally above.
     if is_text_mime(effective_mime):

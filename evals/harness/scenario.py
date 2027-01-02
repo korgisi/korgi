@@ -243,9 +243,10 @@ class Scenario:
     compaction_summary: str | None = None
     fail_at_checkpoint: str | None = None
     http_responses: dict[str, Any] = field(default_factory=dict)
-    attachments: dict[str, str] = field(default_factory=dict)
+    attachments: dict[str, Any] = field(default_factory=dict)
     attachment_verbatim_limit: int | None = None
     attachment_extraction_output: str | None = None
+    max_generated_file_bytes: int | None = None
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
 
@@ -463,8 +464,14 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 ),
                 http_responses=dict(raw.get("http_responses", {})),
                 attachments={
-                    str(k): str(v) for k, v in raw.get("attachments", {}).items()
+                    str(k): (dict(v) if isinstance(v, dict) else str(v))
+                    for k, v in raw.get("attachments", {}).items()
                 },
+                max_generated_file_bytes=(
+                    int(raw["max_generated_file_bytes"])
+                    if raw.get("max_generated_file_bytes") is not None
+                    else None
+                ),
                 attachment_verbatim_limit=(
                     int(raw["attachment_verbatim_limit"])
                     if raw.get("attachment_verbatim_limit") is not None
@@ -2044,7 +2051,31 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             async def get(self, key: str, *, max_bytes: int | None = None) -> bytes:
                 if key not in scenario.attachments:
                     raise FileNotFoundError(key)
-                data = scenario.attachments[key].encode("utf-8")
+                spec = scenario.attachments[key]
+                if isinstance(spec, dict):
+                    if "base64" in spec:
+                        import base64 as _b64
+
+                        data = _b64.b64decode(str(spec["base64"]))
+                    elif "docx_paragraphs" in spec:
+                        import io as _io
+                        import zipfile as _zipfile
+                        from xml.sax.saxutils import escape as _xml_escape
+
+                        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        paras = "".join(
+                            f"<w:p><w:r><w:t>{_xml_escape(str(p))}</w:t></w:r></w:p>"
+                            for p in spec["docx_paragraphs"]
+                        )
+                        body_xml = f'<w:document xmlns:w="{w_ns}"><w:body>{paras}</w:body></w:document>'
+                        buf = _io.BytesIO()
+                        with _zipfile.ZipFile(buf, "w") as zf:
+                            zf.writestr("word/document.xml", body_xml)
+                        data = buf.getvalue()
+                    else:
+                        data = str(spec.get("text", "")).encode("utf-8")
+                else:
+                    data = spec.encode("utf-8")
                 if max_bytes is not None and len(data) > max_bytes:
                     raise ValueError("object too large")
                 return data
@@ -2059,6 +2090,17 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         ) -> bool:
             _ = chat_id
             return key in scenario.attachments
+
+        async def _scenario_file_metadata(
+            key: str, *, chat_id: str | None = None
+        ) -> tuple[str | None, str | None] | None:
+            _ = chat_id
+            spec = scenario.attachments.get(key)
+            if spec is None:
+                return None
+            if isinstance(spec, dict):
+                return (spec.get("filename"), spec.get("media_type"))
+            return (key.rsplit("/", 1)[-1], None)
 
         async def _noop_reasoning_settings(
             *_args: Any, **_kwargs: Any
@@ -2112,6 +2154,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             async def attach(cls, *_args: Any, **_kwargs: Any) -> None:
                 return None
 
+        if scenario.max_generated_file_bytes is not None:
+            stack.enter_context(
+                patch(
+                    "src.core.generated_files.get_max_generated_file_bytes",
+                    return_value=scenario.max_generated_file_bytes,
+                )
+            )
         stack.enter_context(
             patch(
                 "src.core.generated_files.get_storage",
@@ -2134,6 +2183,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             patch(
                 "src.tools.retrieve_attachment.key_is_readable",
                 side_effect=_scenario_key_readable,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.retrieve_attachment.readable_file_metadata",
+                side_effect=_scenario_file_metadata,
             )
         )
         stack.enter_context(

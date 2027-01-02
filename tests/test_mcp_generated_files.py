@@ -262,21 +262,21 @@ class TestMcpBinaryOutputInterception(unittest.IsolatedAsyncioTestCase):
                 tools = await ts.get_tools(ctx)
                 out = await ts.call_tool("mcp__srv__bundle", {}, ctx, tools["mcp__srv__bundle"])
 
-        self.assertEqual(len(collector), 4)
+        self.assertEqual(len(collector), 3)
         self.assertEqual(
             [(r.filename, r.media_type) for r in collector],
             [
                 ("bundle.png", "image/png"),
                 ("bundle.mp3", "audio/mpeg"),
                 ("quarterly report.pdf", "application/pdf"),
-                ("export.csv", "text/csv"),
             ],
         )
         self.assertIsInstance(out, str)
+        self.assertIn("name,value", out)
         self.assertNotIn(base64.b64encode(raw_png).decode("ascii"), out)
         self.assertNotIn(base64.b64encode(raw_audio).decode("ascii"), out)
         self.assertNotIn(base64.b64encode(raw_pdf).decode("ascii"), out)
-        self.assertEqual(len(_drain_file_events(queue)), 8)
+        self.assertEqual(len(_drain_file_events(queue)), 6)
 
     async def test_tool_return_with_binary_content_and_run_record_attachment(
         self,
@@ -437,3 +437,75 @@ class TestMcpBinaryOutputInterception(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("AAAA", str(out.return_value))
         self.assertEqual([e["status"] for e in _drain_file_events(queue)], ["transferring", "error"])
         self.assertIsNotNone(GeneratedFileTooLargeError)
+
+    async def test_dict_nested_binary_and_secret_scrubbed_warning_logs(self) -> None:
+        raw_png = b"\x89PNG\r\ndict"
+        storage = _FakeStorage()
+        ctx, queue, collector = _make_ctx()
+        ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(
+                {"chart": BinaryImage(data=raw_png, media_type="image/png"), "note": "ok"},
+                tool_name="mcp__img__wrapped",
+            ),
+            server_id="srv-1",
+            slug="img",
+        )
+        with (
+            patch(
+                "src.core.generated_files.FileRepository.create",
+                new=AsyncMock(return_value="row-dict"),
+            ),
+            patch(
+                "src.core.generated_files.FileRepository.attach",
+                new=AsyncMock(),
+            ),
+            patch("src.core.generated_files.get_storage", return_value=storage),
+        ):
+            async with ts:
+                tools = await ts.get_tools(ctx)
+                out = await ts.call_tool("mcp__img__wrapped", {}, ctx, tools["mcp__img__wrapped"])
+
+        self.assertEqual(len(collector), 1)
+        self.assertIn(collector[0].s3_key, str(out))
+        self.assertEqual(len(_drain_file_events(queue)), 2)
+
+        secret = "super-secret-api-token"
+        err_ts = ResilientMcpToolset(
+            wrapped=_PayloadToolset(
+                BinaryContent(data=b"abc", media_type="application/pdf"),
+                tool_name="mcp__docs__fail_secret",
+            ),
+            server_id="srv-1",
+            slug="docs",
+            secrets=(secret,),
+        )
+        with (
+            patch(
+                "src.core.generated_files.FileRepository.create",
+                new=AsyncMock(side_effect=RuntimeError(f"boom with {secret}")),
+            ),
+            self.assertLogs("src.mcp.media", level="WARNING") as captured,
+        ):
+            async with err_ts:
+                tools = await err_ts.get_tools(ctx)
+                out_err = await err_ts.call_tool(
+                    "mcp__docs__fail_secret", {}, ctx, tools["mcp__docs__fail_secret"]
+                )
+        self.assertNotIn(secret, "\n".join(captured.output))
+        self.assertNotIn(secret, str(out_err))
+
+    async def test_child_runs_forward_generated_files_collector(self) -> None:
+        from pathlib import Path
+
+        bot_src = Path("src/workflow/bot_consult.py").read_text(encoding="utf-8")
+        sub_src = Path("src/workflow/subagents.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "generated_files_collector=parent_deps.generated_files_collector", bot_src
+        )
+        self.assertIn(
+            "generated_files_collector=parent_deps.generated_files_collector", sub_src
+        )
+        self.assertIn(
+            "stream_event_queue=parent_deps.stream_event_queue or parent_deps.event_queue",
+            sub_src,
+        )

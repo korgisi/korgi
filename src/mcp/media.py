@@ -14,6 +14,7 @@ import base64
 import binascii
 import logging
 import posixpath
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -25,6 +26,7 @@ from src.core.generated_files import (
     sanitize_generated_filename,
 )
 from src.core.mime import OCTET_STREAM
+from src.mcp.helpers import format_mcp_error, scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -136,22 +138,8 @@ def _extract_mcp_payload(
                     str(exc) or type(exc).__name__,
                 )
             return True, raw_bytes, filename, media_type, len(raw_bytes), None
-        if hasattr(resource, "text"):
-            media_type = raw_mime or "text/plain"
-            filename = sanitize_generated_filename(
-                uri_name or stem, media_type=media_type
-            )
-            if not uri_name and filename == stem:
-                guessed = sanitize_generated_filename(None, media_type=media_type)
-                if guessed.startswith("file."):
-                    filename = sanitize_generated_filename(
-                        f"{stem}{guessed[4:]}", media_type=media_type
-                    )
-            text_val = getattr(resource, "text", "")
-            raw_bytes = (
-                text_val if isinstance(text_val, str) else str(text_val)
-            ).encode("utf-8")
-            return True, raw_bytes, filename, media_type, len(raw_bytes), None
+        # Leave TextResourceContents untouched so inline text stays readable.
+        return False, None, None, OCTET_STREAM, None, None
 
     return False, None, None, OCTET_STREAM, None, None
 
@@ -163,6 +151,7 @@ async def _persist_item(
     stem: str,
     deps: Any,
     mcp_types: tuple[type[Any], type[Any], type[Any]] | None,
+    secrets: tuple[str, ...],
 ) -> tuple[Any, bool]:
     if isinstance(item, ToolReturn):
         new_value, val_changed = await _persist_item(
@@ -171,6 +160,7 @@ async def _persist_item(
             stem=stem,
             deps=deps,
             mcp_types=mcp_types,
+            secrets=secrets,
         )
         if item.content is not None:
             new_content, content_changed = await _persist_item(
@@ -179,6 +169,7 @@ async def _persist_item(
                 stem=stem,
                 deps=deps,
                 mcp_types=mcp_types,
+                secrets=secrets,
             )
         else:
             new_content, content_changed = None, False
@@ -193,6 +184,22 @@ async def _persist_item(
             True,
         )
 
+    if isinstance(item, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for key, val in item.items():
+            new_val, val_changed = await _persist_item(
+                val,
+                tool_name=tool_name,
+                stem=stem,
+                deps=deps,
+                mcp_types=mcp_types,
+                secrets=secrets,
+            )
+            out_dict[key] = new_val
+            changed = changed or val_changed
+        return (out_dict, True) if changed else (item, False)
+
     if isinstance(item, list):
         changed = False
         out: list[Any] = []
@@ -203,6 +210,7 @@ async def _persist_item(
                 stem=stem,
                 deps=deps,
                 mcp_types=mcp_types,
+                secrets=secrets,
             )
             out.append(new_elem)
             changed = changed or elem_changed
@@ -218,6 +226,7 @@ async def _persist_item(
                 stem=stem,
                 deps=deps,
                 mcp_types=mcp_types,
+                secrets=secrets,
             )
             out_items.append(new_elem)
             changed = changed or elem_changed
@@ -230,15 +239,18 @@ async def _persist_item(
         return item, False
 
     if decode_error is not None or raw_bytes is None:
+        safe_error = scrub_secrets(
+            decode_error or "Invalid binary payload", secrets
+        )
         logger.warning(
             "Failed to decode binary MCP output tool=%s media_type=%s: %s",
             tool_name,
             media_type,
-            decode_error,
+            safe_error,
         )
         return (
             GeneratedFileToolResult.failure(
-                decode_error or "Invalid binary payload",
+                safe_error,
                 filename=filename,
                 media_type=media_type,
                 size_bytes=size_bytes,
@@ -254,17 +266,18 @@ async def _persist_item(
             media_type=media_type,
         )
     except Exception as exc:
+        safe_error = format_mcp_error(exc, secrets=secrets)
         logger.warning(
             "Failed to persist binary MCP output tool=%s filename=%s media_type=%s size_bytes=%s: %s",
             tool_name,
             filename,
             media_type,
             size_bytes,
-            exc,
+            safe_error,
         )
         return (
             GeneratedFileToolResult.failure(
-                str(exc) or type(exc).__name__,
+                safe_error,
                 filename=filename,
                 media_type=media_type,
                 size_bytes=size_bytes,
@@ -280,6 +293,7 @@ async def persist_mcp_binary_outputs(
     *,
     tool_name: str,
     ctx: Any,
+    secrets: Iterable[str] = (),
 ) -> Any:
     """Persist any binary or embedded-resource MCP outputs in `result` and
     replace them with compact generated-file reference dicts.
@@ -297,5 +311,6 @@ async def persist_mcp_binary_outputs(
         stem=stem,
         deps=deps,
         mcp_types=_mcp_types(),
+        secrets=tuple(secrets),
     )
     return converted

@@ -6,7 +6,7 @@ from fastapi import UploadFile
 
 from src.api.errors import ApiError, ApiErrorCode
 from src.api.schemas.files import MAX_UPLOAD_FILES, SignedUrl, UploadedFile
-from src.core.download_filename import attachment_disposition, inline_disposition
+from src.core.download_filename import attachment_disposition, storage_disposition
 from src.core.file_access import is_file_row_key
 from src.core.mime import OCTET_STREAM, resolve_mime_type
 from src.core.storage import get_storage
@@ -75,7 +75,7 @@ class FilesService:
             key,
             body,
             content_type=content_type,
-            content_disposition=inline_disposition(name),
+            content_disposition=storage_disposition(name, content_type),
         )
         return UploadedFile(
             key=key,
