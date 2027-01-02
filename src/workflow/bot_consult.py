@@ -1,12 +1,6 @@
-"""In-turn bot consultation (`run_bot_consult`) driven by the production step
-loop and the generalized `ChildRunLifecycle`.
-
-Runs a target Korgi bot in an isolated context with its own persona, isolated
-`bot_memory`, `default_model_id`, bot-scoped `memory` and `search_chats` tools,
-`list_bots`/`ask_bot`, `ask_parent` (instead of `question`), and borrowed MCP
-toolsets. Persists a `chat_run` (`trigger="bot_consult"`, `bot_id=target.id`)
-and streams live `data-bot-call` status cards.
-"""
+"""In-turn bot consultation (`run_bot_consult`) driven by the step loop and
+`ChildRunLifecycle`: runs a target bot with isolated memory, bot-scoped tools,
+borrowed MCP toolsets, persisted `chat_run`, and live `data-bot-call` cards."""
 
 from __future__ import annotations
 
@@ -373,6 +367,7 @@ async def run_bot_consult(
             mcp_registry=child_mcp_registry,
             trusted_mcp_server_ids=consult_trusted,
             data_parts_collector=parent_deps.data_parts_collector,
+            generated_files_collector=parent_deps.generated_files_collector,
             tool_output_buffer=parent_deps.tool_output_buffer,
             tool_output_max_chars=parent_deps.tool_output_max_chars,
         )

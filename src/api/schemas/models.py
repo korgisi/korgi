@@ -1,3 +1,5 @@
+from pydantic import Field
+
 from src.api.schemas.base import ApiModel
 
 
@@ -21,6 +23,7 @@ class ModelOption(ApiModel):
     context_length: int | None
     pricing: ModelPricing
     capabilities: ModelCapabilities
+    output_modalities: list[str] = Field(default_factory=lambda: ["text"])
 
 
 class ModelList(ApiModel):

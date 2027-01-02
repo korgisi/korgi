@@ -53,6 +53,7 @@ that tool), `pending_request_kinds`, `pending_request_tools`, `resumed`,
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -74,6 +75,9 @@ import httpx
 import yaml
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.messages import (
+    BinaryContent,
+    BinaryImage,
+    FilePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -129,6 +133,7 @@ from src.tools.artifact import artifact_create, artifact_read, artifact_update
 from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
+from src.tools.create_file import create_file
 from src.tools.generic_http_fetch import generic_http_fetch
 from src.tools.get_chat_message import get_chat_message
 from src.tools.goal_complete import goal_complete
@@ -162,7 +167,7 @@ from src.workflow.events import emit_artifact, record_data_part, run_status_chun
 from src.workflow.faults import NO_FAULTS
 from src.workflow.goal_progress import segment_made_progress
 from src.workflow.goal_verifier import GoalVerification
-from src.workflow.history import prepare_chat_history
+from src.workflow.history import dump_model_message, prepare_chat_history
 from src.workflow.loop import run_step_loop
 from src.workflow.resume import (
     cutoff_artifact_idempotency_keys,
@@ -251,11 +256,13 @@ class Scenario:
     compaction_summary: str | None = None
     fail_at_checkpoint: str | None = None
     http_responses: dict[str, Any] = field(default_factory=dict)
-    attachments: dict[str, str] = field(default_factory=dict)
+    attachments: dict[str, Any] = field(default_factory=dict)
     attachment_verbatim_limit: int | None = None
     attachment_extraction_output: str | None = None
+    max_generated_file_bytes: int | None = None
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
+    generated_file_faults: list[dict[str, Any]] = field(default_factory=list)
     queue_slot: dict[str, Any] | None = None
 
     @property
@@ -310,6 +317,9 @@ class ScenarioRun:
     todo_events: list[dict[str, Any]] = field(default_factory=list)
     final_artifacts: list[dict[str, Any]] = field(default_factory=list)
     artifact_events: list[dict[str, Any]] = field(default_factory=list)
+    file_events: list[dict[str, Any]] = field(default_factory=list)
+    generated_files_count: int = 0
+    generated_files_media_types: list[str] = field(default_factory=list)
     data_parts: list[dict[str, Any]] = field(default_factory=list)
     bot_call_events: list[dict[str, Any]] = field(default_factory=list)
     bot_consult_models: list[str] = field(default_factory=list)
@@ -321,6 +331,8 @@ class ScenarioRun:
     segment_made_progress: bool = False
     compaction_events: list[dict[str, Any]] = field(default_factory=list)
     retrieval_models_used: list[str] = field(default_factory=list)
+    generated_files: list[dict[str, Any]] = field(default_factory=list)
+    persisted_has_binary: bool = False
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -470,8 +482,14 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 ),
                 http_responses=dict(raw.get("http_responses", {})),
                 attachments={
-                    str(k): str(v) for k, v in raw.get("attachments", {}).items()
+                    str(k): (dict(v) if isinstance(v, dict) else str(v))
+                    for k, v in raw.get("attachments", {}).items()
                 },
+                max_generated_file_bytes=(
+                    int(raw["max_generated_file_bytes"])
+                    if raw.get("max_generated_file_bytes") is not None
+                    else None
+                ),
                 attachment_verbatim_limit=(
                     int(raw["attachment_verbatim_limit"])
                     if raw.get("attachment_verbatim_limit") is not None
@@ -489,6 +507,9 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 ),
                 retrieval_outputs=[
                     str(item) for item in raw.get("retrieval_outputs", [])
+                ],
+                generated_file_faults=[
+                    dict(item) for item in raw.get("generated_file_faults", [])
                 ],
                 queue_slot=(
                     dict(raw["queue_slot"])
@@ -515,10 +536,24 @@ def _build_turns(raw_turns: list[dict[str, Any]]) -> list[ScriptedTurn]:
             )
             for index, call in enumerate(raw.get("tool_calls", []), start=1)
         ]
+        files: list[BinaryContent] = []
+        for raw_file in raw.get("files", []):
+            media_type = str(raw_file.get("media_type", "application/octet-stream"))
+            if "data_base64" in raw_file:
+                data = base64.b64decode(str(raw_file["data_base64"]))
+            elif "data_text" in raw_file:
+                data = str(raw_file["data_text"]).encode("utf-8")
+            else:
+                data = b"generated-bytes"
+            if media_type.startswith("image/"):
+                files.append(BinaryImage(data=data, media_type=media_type))
+            else:
+                files.append(BinaryContent(data=data, media_type=media_type))
         turns.append(
             ScriptedTurn(
                 text=str(raw.get("text", "")),
                 thinking=str(raw.get("thinking", "")),
+                files=files,
                 tool_calls=calls,
                 input_tokens=int(raw.get("input_tokens", 10)),
                 output_tokens=int(raw.get("output_tokens", 5)),
@@ -1074,6 +1109,44 @@ class _ScenarioMcpToolset(AbstractToolset[Any]):
         raw_name = name.removeprefix(prefix)
         for spec in self.tools_spec:
             if str(spec["name"]) == raw_name:
+                if "binary_result" in spec:
+                    import base64 as _b64
+
+                    from pydantic_ai.messages import BinaryContent as _BinaryContent
+
+                    b_spec = spec["binary_result"]
+                    raw_data = (
+                        _b64.b64decode(b_spec["base64"])
+                        if "base64" in b_spec
+                        else str(b_spec.get("text", "")).encode("utf-8")
+                    )
+                    return _BinaryContent(
+                        data=raw_data,
+                        media_type=str(b_spec.get("media_type", "application/octet-stream")),
+                    )
+                if "embedded_resource_result" in spec:
+                    import base64 as _b64
+
+                    from mcp import types as _mcp_types
+
+                    r_spec = spec["embedded_resource_result"]
+                    if "blob_base64" in r_spec:
+                        return _mcp_types.EmbeddedResource(
+                            type="resource",
+                            resource=_mcp_types.BlobResourceContents(
+                                uri=str(r_spec["uri"]),
+                                mimeType=r_spec.get("mime_type"),
+                                blob=str(r_spec["blob_base64"]),
+                            ),
+                        )
+                    return _mcp_types.EmbeddedResource(
+                        type="resource",
+                        resource=_mcp_types.TextResourceContents(
+                            uri=str(r_spec["uri"]),
+                            mimeType=r_spec.get("mime_type"),
+                            text=str(r_spec.get("text", "")),
+                        ),
+                    )
                 return spec.get("result", {"ok": True, "args": tool_args})
         raise RuntimeError(f"Unknown MCP tool {name}")
 
@@ -1736,10 +1809,10 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     todo_store = _ScenarioTodoStore(
         "scenario-thread", scenario.initial_todos, scenario.todo_store_faults
     )
-    agent: Agent[Any, str | DeferredToolRequests] = Agent(
+    agent: Agent[Any, str | BinaryImage | DeferredToolRequests] = Agent(
         ScriptedModel([]),
         deps_type=RunDeps,
-        output_type=[str, DeferredToolRequests],
+        output_type=[str, BinaryImage, DeferredToolRequests],
         retries=3,
         tools=[
             _recording(calculate, executed, scenario.tool_faults, counts),
@@ -1756,6 +1829,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(artifact_create, executed, scenario.tool_faults, counts),
             _recording(artifact_update, executed, scenario.tool_faults, counts),
             _recording(artifact_read, executed, scenario.tool_faults, counts),
+            _recording(create_file, executed, scenario.tool_faults, counts),
             _recording(list_bots, executed, scenario.tool_faults, counts),
             _recording(ask_bot, executed, scenario.tool_faults, counts),
             _recording(hand_off_to_bot, executed, scenario.tool_faults, counts),
@@ -2107,7 +2181,31 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             async def get(self, key: str, *, max_bytes: int | None = None) -> bytes:
                 if key not in scenario.attachments:
                     raise FileNotFoundError(key)
-                data = scenario.attachments[key].encode("utf-8")
+                spec = scenario.attachments[key]
+                if isinstance(spec, dict):
+                    if "base64" in spec:
+                        import base64 as _b64
+
+                        data = _b64.b64decode(str(spec["base64"]))
+                    elif "docx_paragraphs" in spec:
+                        import io as _io
+                        import zipfile as _zipfile
+                        from xml.sax.saxutils import escape as _xml_escape
+
+                        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        paras = "".join(
+                            f"<w:p><w:r><w:t>{_xml_escape(str(p))}</w:t></w:r></w:p>"
+                            for p in spec["docx_paragraphs"]
+                        )
+                        body_xml = f'<w:document xmlns:w="{w_ns}"><w:body>{paras}</w:body></w:document>'
+                        buf = _io.BytesIO()
+                        with _zipfile.ZipFile(buf, "w") as zf:
+                            zf.writestr("word/document.xml", body_xml)
+                        data = buf.getvalue()
+                    else:
+                        data = str(spec.get("text", "")).encode("utf-8")
+                else:
+                    data = spec.encode("utf-8")
                 if max_bytes is not None and len(data) > max_bytes:
                     raise ValueError("object too large")
                 return data
@@ -2122,6 +2220,17 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         ) -> bool:
             _ = chat_id
             return key in scenario.attachments
+
+        async def _scenario_file_metadata(
+            key: str, *, chat_id: str | None = None
+        ) -> tuple[str | None, str | None] | None:
+            _ = chat_id
+            spec = scenario.attachments.get(key)
+            if spec is None:
+                return None
+            if isinstance(spec, dict):
+                return (spec.get("filename"), spec.get("media_type"))
+            return (key.rsplit("/", 1)[-1], None)
 
         async def _noop_reasoning_settings(
             *_args: Any, **_kwargs: Any
@@ -2255,6 +2364,71 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             )
         )
 
+        generated_file_put_calls = {"count": 0}
+        generated_file_rows: dict[str, dict[str, Any]] = {}
+
+        class _ScenarioGeneratedStorage:
+            def __init__(self) -> None:
+                self.objects: dict[str, bytes] = {}
+
+            async def put(
+                self,
+                key: str,
+                data: bytes,
+                *,
+                content_type: str,
+                content_disposition: str | None = None,
+            ) -> None:
+                generated_file_put_calls["count"] += 1
+                for fault in scenario.generated_file_faults:
+                    if int(fault.get("call", 1)) == generated_file_put_calls["count"]:
+                        raise RuntimeError(
+                            str(fault.get("error", "storage upload failed"))
+                        )
+                self.objects[key] = data
+                generated_file_rows.setdefault(key, {})["size"] = len(data)
+                generated_file_rows[key]["content_type"] = content_type
+                generated_file_rows[key]["content_disposition"] = content_disposition
+
+        class _ScenarioFileRepository:
+            @classmethod
+            async def create(cls, **kwargs: Any) -> str:
+                row_id = f"file-row-{len(generated_file_rows) + 1}"
+                generated_file_rows[kwargs["s3_key"]] = {"id": row_id, **kwargs}
+                return row_id
+
+            @classmethod
+            async def attach(
+                cls,
+                row_id: str,
+                *,
+                chat_id: str | None = None,
+                message_id: str | None = None,
+            ) -> None:
+                for meta in generated_file_rows.values():
+                    if meta.get("id") == row_id:
+                        meta["chat_id"] = chat_id
+                        meta["message_id"] = message_id
+
+        if scenario.max_generated_file_bytes is not None:
+            stack.enter_context(
+                patch(
+                    "src.core.generated_files.get_max_generated_file_bytes",
+                    return_value=scenario.max_generated_file_bytes,
+                )
+            )
+        stack.enter_context(
+            patch(
+                "src.core.generated_files.get_storage",
+                return_value=_ScenarioGeneratedStorage(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.generated_files.FileRepository",
+                _ScenarioFileRepository,
+            )
+        )
         stack.enter_context(
             patch(
                 "src.tools.retrieve_attachment.get_storage",
@@ -2265,6 +2439,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             patch(
                 "src.tools.retrieve_attachment.key_is_readable",
                 side_effect=_scenario_key_readable,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.tools.retrieve_attachment.readable_file_metadata",
+                side_effect=_scenario_file_metadata,
             )
         )
         stack.enter_context(
@@ -2861,6 +3041,10 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.goal_verified = bool(current["deps"].goal_verified)
         run.goal_completion_summary = current["deps"].goal_completion_summary
         run.data_parts = list(current["deps"].data_parts_collector)
+        run.generated_files = [
+            ref.to_ui_file_part()
+            for ref in current["deps"].generated_files_collector
+        ]
     if result is not None:
         run.segment_made_progress = segment_made_progress(result.messages)
     run.child_tools_executed = child_executed
@@ -2875,6 +3059,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run_status_events: list[dict[str, Any]] = []
     todo_events: list[dict[str, Any]] = []
     artifact_events: list[dict[str, Any]] = []
+    file_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
     compaction_events: list[dict[str, Any]] = []
     while not queue.empty():
@@ -2892,6 +3077,8 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 todo_events.append(parsed["data"])
             elif parsed.get("type") == "data-artifact":
                 artifact_events.append(parsed["data"])
+            elif parsed.get("type") == "data-file":
+                file_events.append(parsed["data"])
             elif parsed.get("type") == "data-bot-call":
                 bot_call_events.append(parsed["data"])
             elif parsed.get("type") == "data-compaction":
@@ -2900,6 +3087,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.run_status_events = run_status_events
     run.todo_events = todo_events
     run.artifact_events = artifact_events
+    run.file_events = file_events
+    if "deps" in current:
+        collected_files = list(current["deps"].generated_files_collector)
+        run.generated_files_count = len(collected_files)
+        run.generated_files_media_types = [f.media_type for f in collected_files]
     run.bot_call_events = bot_call_events
     run.compaction_events = compaction_events
     run.retrieval_models_used = list(retrieval_models_used)
@@ -2924,6 +3116,16 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.stop_reason = result.stop_reason
         run.message_kinds = [message.kind for message in result.messages]
         run.tool_calls, run.retry_tools = _tool_names(result.messages)
+        run.persisted_has_binary = any(
+            isinstance(part, FilePart)
+            for msg in result.messages
+            if isinstance(msg, ModelResponse)
+            for part in msg.parts
+        ) or any(
+            part.get("part_kind") == "file"
+            for msg in result.messages
+            for part in dump_model_message(msg).get("parts", [])
+        )
         if result.pending_requests:
             run.pending_request_kinds = [req.kind for req in result.pending_requests]
             run.pending_request_tools = [
@@ -3134,6 +3336,15 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         )
     if "artifact_events_count" in expect:
         compare("artifact_events_count", len(run.artifact_events))
+    if "generated_files_count" in expect:
+        compare("generated_files_count", run.generated_files_count)
+    if "generated_files_media_types" in expect:
+        compare("generated_files_media_types", run.generated_files_media_types)
+    if "file_event_statuses" in expect:
+        compare(
+            "file_event_statuses",
+            [ev.get("status") for ev in run.file_events],
+        )
     if "data_parts_count" in expect:
         compare("data_parts_count", len(run.data_parts))
     if "final_artifacts" in expect:
@@ -3180,6 +3391,22 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
         )
     compare("bot_consult_models", run.bot_consult_models)
     compare("retrieval_models_used", run.retrieval_models_used)
+    compare("persisted_has_binary", run.persisted_has_binary)
+    if "generated_file_media_types" in expect:
+        compare(
+            "generated_file_media_types",
+            [item.get("mediaType") for item in run.generated_files],
+        )
+    if "generated_file_keys_prefix" in expect:
+        prefix = str(expect["generated_file_keys_prefix"])
+        if not all(
+            str(item.get("url") or "").startswith(prefix)
+            for item in run.generated_files
+        ):
+            failures.append(
+                f"generated_file_keys_prefix: expected all keys to start with {prefix!r}, "
+                f"got {[item.get('url') for item in run.generated_files]!r}"
+            )
     if "bot_consult_instructions_contain" in expect:
         combined_bot_instr = "\n".join(run.bot_consult_instructions)
         for needle in expect["bot_consult_instructions_contain"]:

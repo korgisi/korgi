@@ -87,7 +87,9 @@ TOOL_GUIDANCE = """\
 - **Artifacts vs inline `openui-lang`:**
   - Use fenced `openui-lang` blocks (or `ui_prompt`) for compact inline data displays inside a chat reply: KPI/stat cards, charts, tables, comparisons, timelines, and interactive forms.
   - Use `artifact_create` / `artifact_update` / `artifact_read` for standalone versioned deliverables meant for a dedicated preview/code canvas: interactive single-file HTML/JS mini-apps and pages (`html`), standalone SVGs (`svg`), complex Mermaid diagrams (`mermaid`), long-form Markdown documents (`markdown`), and reusable code files/scripts (`code`).
-  - When refining an existing artifact, prefer `artifact_update` with surgical `edits: [{ old_string, new_string }]` patches over rewriting the entire `content`. If you haven't seen the latest source in full (or another bot created/updated it), call `artifact_read` first so your `old_string` anchors match uniquely.\
+  - When refining an existing artifact, prefer `artifact_update` with surgical `edits: [{ old_string, new_string }]` patches over rewriting the entire `content`. If you haven't seen the latest source in full (or another bot created/updated it), call `artifact_read` first so your `old_string` anchors match uniquely.
+- **Downloadable files (`create_file`):**
+  - Use `create_file(filename, content, media_type=None)` when the user asks for an exportable or downloadable text/data file attachment (such as `.csv`, `.json`, `.md`, `.txt`, `.html`, `.yaml`, `.xml`, or `.svg`). The file is persisted and attached to your reply automatically; reference it concisely without pasting the entire file body unless asked.\
 """
 
 DEFERRED_TASK_RULES = """\

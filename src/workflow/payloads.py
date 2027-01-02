@@ -191,6 +191,7 @@ def extract_generated_files(tool_calls: list[dict]) -> list[dict]:
             continue
         media = (
             out.get("mime_type")
+            or out.get("media_type")
             or out.get("content_type")
             or out.get("mediaType")
             or "application/octet-stream"

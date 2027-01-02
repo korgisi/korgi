@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
     InstructionPart,
     ModelMessage,
     ModelResponse,
@@ -29,6 +31,7 @@ from pydantic_ai.usage import RequestUsage
 class ScriptedTurn:
     text: str = ""
     thinking: str = ""
+    files: list[BinaryContent] = field(default_factory=list)
     tool_calls: list[ToolCallPart] = field(default_factory=list)
     input_tokens: int = 10
     output_tokens: int = 5
@@ -69,6 +72,11 @@ class ScriptedStreamedResponse(StreamedResponse):
                 vendor_part_id="t", content=self._turn.text
             ):
                 yield event
+        for idx, file_item in enumerate(self._turn.files):
+            yield self._parts_manager.handle_part(
+                vendor_part_id=f"file-{idx}",
+                part=FilePart(content=file_item),
+            )
         for call in self._turn.tool_calls:
             yield self._parts_manager.handle_part(
                 vendor_part_id=call.tool_call_id, part=call
@@ -163,6 +171,8 @@ class ScriptedModel(Model):
             parts.append(ThinkingPart(content=turn.thinking))
         if turn.text:
             parts.append(TextPart(content=turn.text))
+        for file_item in turn.files:
+            parts.append(FilePart(content=file_item))
         parts.extend(turn.tool_calls)
         return ModelResponse(
             parts=parts,

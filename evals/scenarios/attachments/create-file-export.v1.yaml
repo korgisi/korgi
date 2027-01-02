@@ -1,0 +1,23 @@
+id: attachments.create-file-export
+version: 1
+description: Built-in create_file exports a downloadable CSV file through the unified generated-file pipeline and emits data-file events.
+tags: [attachments, critical]
+prompt: Export a CSV file with two metrics.
+turns:
+  - tool_calls:
+      - name: create_file
+        args:
+          filename: metrics.csv
+          content: "metric,value\nusers,42\nrevenue,1000\n"
+  - text: "I created metrics.csv for you."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [create_file]
+  tools_executed: [create_file]
+  generated_files_count: 1
+  generated_files_media_types: [text/csv]
+  file_event_statuses: [transferring, done]
+  tool_returns_contain: ["generated/", "metrics.csv", "text/csv"]
+  final_text_contains: "metrics.csv"

@@ -36,7 +36,9 @@ from pydantic_ai.usage import RunUsage
 
 from src.core.chat_model import (
     agent_run_model,
+    merge_openrouter_model_settings,
     openrouter_model_settings,
+    resolve_multimodal_model_settings,
     resolve_reasoning_model_settings,
 )
 from src.core.observability import (
@@ -76,6 +78,11 @@ from src.workflow.events import (
 )
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
 from src.workflow.history import split_trailing_user_prompts_for_deferred_resume
+from src.workflow.multimodal_outputs import (
+    process_response_file_parts,
+    response_has_file_parts,
+    response_is_non_image_file_only,
+)
 from src.workflow.payloads import (
     build_step_call_usage,
     build_usage_delta_record,
@@ -372,10 +379,21 @@ async def run_step_loop(
         except TimeoutError:
             reasoning_settings = None
         if reasoning_settings is not None:
-            iter_kwargs["model_settings"] = {
-                **iter_kwargs["model_settings"],
-                **reasoning_settings,
-            }
+            iter_kwargs["model_settings"] = merge_openrouter_model_settings(
+                iter_kwargs["model_settings"], reasoning_settings
+            )
+        if not deps.is_child_run:
+            try:
+                async with asyncio.timeout(remaining_timeout()):
+                    multimodal_settings = await resolve_multimodal_model_settings(
+                        usage_model_name
+                    )
+            except TimeoutError:
+                multimodal_settings = None
+            if multimodal_settings is not None:
+                iter_kwargs["model_settings"] = merge_openrouter_model_settings(
+                    iter_kwargs["model_settings"], multimodal_settings
+                )
     if deps.deferred_tool_results is not None:
         iter_kwargs["deferred_tool_results"] = deps.deferred_tool_results
     if deps.toolsets:
@@ -543,11 +561,11 @@ async def run_step_loop(
                         record_llm_cache_read(
                             response.usage.cache_read_tokens, span=step_span
                         )
+                raw_response = response
                 if response is not None:
                     steps += 1
                     last_step_tokens = response_context_tokens(response)
                     compacted_since_last_step = False
-                    completed_steps.append(response)
                     deps.usage_collector.append(
                         build_step_call_usage(
                             agent_name=usage_agent_name,
@@ -555,12 +573,31 @@ async def run_step_loop(
                             response=response,
                         )
                     )
+                    if response_has_file_parts(response):
+                        sanitized_response = await process_response_file_parts(
+                            response, deps=deps
+                        )
+                        history_msgs = agent_run.ctx.state.message_history
+                        for idx in range(len(history_msgs) - 1, -1, -1):
+                            if history_msgs[idx] is response:
+                                history_msgs[idx] = sanitized_response
+                                break
+                        response = sanitized_response
+                    completed_steps.append(response)
                     await persist_now()
 
                 if Agent.is_call_tools_node(next_node):
                     if not next_node.model_response.tool_calls:
-                        after_validate = await agent_run.next(next_node)
-                        if Agent.is_end_node(after_validate):
+                        is_non_image_only = (
+                            raw_response is not None
+                            and response_is_non_image_file_only(raw_response)
+                        )
+                        after_validate = (
+                            None
+                            if is_non_image_only
+                            else await agent_run.next(next_node)
+                        )
+                        if is_non_image_only or Agent.is_end_node(after_validate):
                             if (
                                 not deps.abort_event.is_set()
                                 and check_pre_step_limits(

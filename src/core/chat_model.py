@@ -26,6 +26,7 @@ from src.core.openrouter import (
     get_openrouter_provider,
     openrouter_attribution_headers,
 )
+from src.core.openrouter_multimodal import KorgiOpenRouterModel
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 
@@ -94,7 +95,7 @@ def openrouter_model(
     # `OpenRouterProvider.model_profile` splits on `/` (`provider/model`) and
     # raises `ValueError` eagerly in `OpenRouterModel.__init__` without one.
     if active_provider is not None and "/" in bare:
-        return OpenRouterModel(bare, provider=active_provider)
+        return KorgiOpenRouterModel(bare, provider=active_provider)
     return to_openrouter_model(bare)
 
 
@@ -179,6 +180,44 @@ def openrouter_model_settings(
         settings["extra_headers"] = merged_headers
 
     return OpenRouterModelSettings(**settings)  # type: ignore[return-value]
+
+
+def merge_openrouter_model_settings(
+    base: OpenRouterModelSettings,
+    override: OpenRouterModelSettings,
+) -> OpenRouterModelSettings:
+    """Merge `override` into `base`, deep-merging `extra_body` and `extra_headers`
+    so nested routing keys like `session_id` and `modalities` coexist."""
+    merged: dict[str, Any] = {**base, **override}
+    for key in ("extra_body", "extra_headers"):
+        base_nested = base.get(key)
+        override_nested = override.get(key)
+        if isinstance(base_nested, dict) or isinstance(override_nested, dict):
+            merged[key] = {**(base_nested or {}), **(override_nested or {})}
+    return OpenRouterModelSettings(**merged)  # type: ignore[return-value]
+
+
+async def resolve_multimodal_model_settings(
+    model_id: str | None,
+) -> OpenRouterModelSettings | None:
+    """Request `modalities` for models that advertise native image generation.
+
+    Audio is intentionally omitted here so normal text turns on
+    audio-capable chat models do not force spoken output.
+    """
+    if not model_id:
+        return None
+    client = get_openrouter()
+    if client is None:
+        return None
+    try:
+        output_modalities = await client.output_modalities_for(model_id)
+    except OpenRouterError:
+        return None
+    if "image" not in output_modalities:
+        return None
+    modalities = ["image", "text"] if "text" in output_modalities else ["image"]
+    return OpenRouterModelSettings(extra_body={"modalities": modalities})
 
 
 async def resolve_reasoning_model_settings(

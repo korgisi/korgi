@@ -173,5 +173,8 @@ class WorkflowDeps:
     generated_files_collector: list[GeneratedFileRef] = field(default_factory=list)
     """Agent-generated files persisted during the turn and stored in the
     assistant turn's `metadata.files`."""
+    persist_generated_file: Callable[..., Awaitable[GeneratedFileRef]] | None = None
+    """Optional override for persisting native multimodal model outputs (used in
+    tests/scenarios). Defaults to `src.core.generated_files.persist_generated_file`."""
     tool_output_buffer: Any | None = None
     """Per-run `ToolOutputSpillBuffer` for spilled and pruned tool outputs."""

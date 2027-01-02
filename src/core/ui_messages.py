@@ -19,7 +19,11 @@ from typing import Any
 from src.core.untrusted import unwrap_untrusted_for_ui
 from src.db.models import Bookmark, ChatRun, Message
 from src.mcp.discovery import unwrap_mcp_call
-from src.workflow.history import starts_ui_message, user_parts_from_content
+from src.workflow.history import (
+    ATTACHMENT_MARKER,
+    starts_ui_message,
+    user_parts_from_content,
+)
 
 FINISH_REASON_BY_STATUS = {
     "completed": "stop",
@@ -188,7 +192,12 @@ def _assistant_parts(contents: Sequence[Mapping[str, Any]]) -> list[dict[str, An
                     flush_pending_texts()
                     parts.append({"type": "reasoning", "text": thought})
             elif part_kind == "text":
-                piece = str(part.get("content") or "")
+                raw_piece = str(part.get("content") or "")
+                piece = (
+                    ATTACHMENT_MARKER.sub("", raw_piece).strip()
+                    if ATTACHMENT_MARKER.search(raw_piece)
+                    else raw_piece
+                )
                 if piece:
                     step_text_pieces.append(piece)
         if step_text_pieces:
