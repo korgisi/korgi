@@ -36,7 +36,17 @@ TOOL_OUTPUT_BUFFER_MAX_BYTES = 24 * 1024 * 1024
 
 SPILL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SPILL_POINTER_ID_RE = re.compile(r"tool_output_id=([A-Za-z0-9_-]+)")
-UNTRUSTED_TOOL_NAMES = frozenset({"mcp_call_tool", "generic_http_fetch"})
+UNTRUSTED_TOOL_NAMES = frozenset(
+    {
+        "mcp_call_tool",
+        "mcp_search_tools",
+        "generic_http_fetch",
+        "retrieve_attachment",
+        "artifact_read",
+        "search_chats",
+        "get_chat_message",
+    }
+)
 
 _OUTER_UNTRUSTED_FRAME_RE = re.compile(
     r'^<untrusted_data\s+id="([0-9a-f]{8})"[^\n]*>\n'
@@ -145,7 +155,11 @@ class ToolOutputSpillBuffer:
             is_json=is_json,
             top_level_keys=top_keys,
             json_array_len=array_len,
-            is_untrusted=was_framed or is_untrusted_tool(tool_name),
+            is_untrusted=(
+                was_framed
+                or is_untrusted_tool(tool_name)
+                or contains_untrusted_frame(unwrapped)
+            ),
         )
         self.put(entry)
         return entry
@@ -161,6 +175,11 @@ def is_untrusted_tool(tool_name: str | None) -> bool:
     if not tool_name:
         return False
     return tool_name.startswith("mcp__") or tool_name in UNTRUSTED_TOOL_NAMES
+
+
+def contains_untrusted_frame(text: str) -> bool:
+    """Return True when `text` embeds an `<untrusted_data ...>` block."""
+    return "<untrusted_data " in text
 
 
 def unwrap_untrusted_frame(text: str) -> tuple[str, bool]:
@@ -319,7 +338,12 @@ async def spill_tool_output(
     touch storage or Postgres.
     """
     unwrapped, was_framed = unwrap_untrusted_frame(raw_text)
-    effective_untrusted = is_untrusted or was_framed or is_untrusted_tool(tool_name)
+    effective_untrusted = (
+        is_untrusted
+        or was_framed
+        or is_untrusted_tool(tool_name)
+        or contains_untrusted_frame(unwrapped)
+    )
     cleaned = scrub_error_text(unwrapped, extra_secrets=extra_secrets)
     bounded, capped = cap_utf8_bytes(cleaned, TOOL_OUTPUT_SPILL_MAX_BYTES)
     tool_output_id = uuid.uuid4().hex
@@ -410,7 +434,11 @@ async def _load_spilled_from_storage(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         text=text,
-        is_untrusted=True if tool_name is None else is_untrusted_tool(tool_name),
+        is_untrusted=(
+            True
+            if tool_name is None
+            else (is_untrusted_tool(tool_name) or contains_untrusted_frame(text))
+        ),
         s3_key=s3_key,
     )
 
@@ -522,5 +550,9 @@ async def resolve_tool_output(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         text=unwrapped,
-        is_untrusted=was_framed or is_untrusted_tool(tool_name),
+        is_untrusted=(
+            was_framed
+            or is_untrusted_tool(tool_name)
+            or contains_untrusted_frame(unwrapped)
+        ),
     )

@@ -28,6 +28,7 @@ from src.core.tool_output_spill import (
     TOOL_OUTPUT_SPILL_MAX_BYTES,
     ToolOutputSpillBuffer,
     cap_utf8_bytes,
+    is_untrusted_tool,
     resolve_tool_output,
     spill_tool_output,
 )
@@ -428,6 +429,63 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(cached)
         assert cached is not None
         self.assertEqual(cached.text, old_payload)
+
+    async def test_structured_builtin_untrusted_tools_and_embedded_frames_stay_framed(
+        self,
+    ) -> None:
+        for name in (
+            "mcp_call_tool",
+            "mcp_search_tools",
+            "generic_http_fetch",
+            "retrieve_attachment",
+            "artifact_read",
+            "search_chats",
+            "get_chat_message",
+        ):
+            self.assertTrue(is_untrusted_tool(name), name)
+
+        buffer = ToolOutputSpillBuffer()
+        artifact_lines = "\n".join(f"line-{i}: payload" for i in range(40))
+        embedded_payload = json.dumps(
+            {
+                "artifact_id": "art-1",
+                "secretField": "x",
+                "content": (
+                    '<untrusted_data id="a1b2c3d4" source="artifact">\n'
+                    f"{artifact_lines}\n"
+                    '</untrusted_data id="a1b2c3d4">'
+                ),
+            }
+        )
+        buffer.record_pruned(
+            tool_call_id="tc-art-1",
+            tool_name="artifact_read",
+            text=embedded_payload,
+        )
+        buffer.record_pruned(
+            tool_call_id="tc-embed-1",
+            tool_name="custom_structured_wrapper",
+            text=embedded_payload,
+        )
+        deps = RunDeps(
+            thread_id="chat-untrusted-builtins",
+            resource_id="user-1",
+            incognito=True,
+            tool_output_buffer=buffer,
+            tool_output_max_chars=2_000,
+        )
+        for call_id in ("tc-art-1", "tc-embed-1"):
+            res = await read_tool_output(
+                _fake_ctx(deps),
+                tool_call_id=call_id,
+                grep="line-25",
+                context_lines=0,
+            )
+            self.assertIsInstance(res, ReadToolOutputSuccess)
+            assert isinstance(res, ReadToolOutputSuccess)
+            self.assertIn("line-25: payload", res.content)
+            self.assertTrue(res.content.startswith("<untrusted_data "))
+            self.assertIsNone(res.json_keys)
 
 
 @unittest.skipUnless(os.getenv("PGHOST"), "PGHOST not set")
