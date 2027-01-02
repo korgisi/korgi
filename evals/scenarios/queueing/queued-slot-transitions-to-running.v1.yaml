@@ -1,0 +1,22 @@
+id: queueing.queued-slot-transitions-to-running
+version: 1
+description: When execution slots are full, a run emits queued, waits until a slot frees, transitions to running, and completes with one model call.
+tags: [queueing]
+prompt: Say hello.
+queue_slot:
+  max_concurrent: 1
+  interactive_headroom: 0
+  priority: interactive
+  hold_slots: 1
+  hold_priority: background
+  release_delay_seconds: 0.01
+turns:
+  - text: "Hello from queued run."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  final_text_contains: "Hello from queued run."
+  run_status_events:
+    - {status: queued}
+    - {status: running}

@@ -1,0 +1,21 @@
+id: queueing.stop-while-queued-aborts-with-zero-calls
+version: 1
+description: Stopping a run while it waits for an execution slot aborts immediately with user_abort and zero model calls.
+tags: [queueing]
+prompt: Never execute this.
+queue_slot:
+  max_concurrent: 1
+  interactive_headroom: 0
+  priority: interactive
+  hold_slots: 1
+  hold_priority: interactive
+  abort_while_queued: true
+turns:
+  - text: "This must never run."
+expect:
+  status: aborted
+  stop_reason: user_abort
+  model_calls: 0
+  run_status_events:
+    - {status: queued}
+    - {status: aborted, stopReason: user_abort}

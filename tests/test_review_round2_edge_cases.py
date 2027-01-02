@@ -345,43 +345,11 @@ class TestReviewRound2DbCases(SharedDbTestCase):
             self.assertEqual(c1.provider_cost_usd, Decimal("0.02"))
             self.assertEqual(c2.provider_cost_usd, Decimal("0.01"))
 
-    async def test_goal_final_concurrency_rejection_removes_only_newly_created_empty_chat(
+    async def test_delete_if_empty_removes_only_empty_chats(
         self,
     ) -> None:
-        settings = MagicMock()
-        settings.max_concurrent_runs = 2
-        settings.goal_max_cost_usd = Decimal("5.00")
-        settings.goal_max_steps = 50
-        settings.goal_max_duration_seconds = 600
-        engine = MagicMock()
-        engine.enter_chat_mutation.side_effect = lambda _cid: contextlib.nullcontext(
-            True
-        )
-        engine.active_for_chat.return_value = None
-        engine.active_runs.return_value = []
-        engine.start = AsyncMock(return_value=StartResult(kind="concurrency_limit"))
-
-        svc = GoalsService(engine, settings, rate_limiter=None)
-        with self.assertRaises(ApiError) as err:
-            await svc.create(
-                "brand-new-goal-chat",
-                "u1",
-                CreateGoalRequest(objective="Investigate incident"),
-            )
-        self.assertEqual(err.exception.code, ApiErrorCode.RATE_LIMITED)
-        self.assertIsNone(await ChatRepository.get_chat("brand-new-goal-chat"))
-
-        # Existing chats are NEVER deleted on final concurrency rejection.
-        with self.assertRaises(ApiError):
-            await svc.create(
-                "c1",
-                "u1",
-                CreateGoalRequest(objective="Investigate incident"),
-            )
-        self.assertIsNotNone(await ChatRepository.get_chat("c1"))
-
-        # A populated chat is NEVER deleted by `delete_if_empty`.
         async with self.Session() as session:
+            session.add(Chat(id="empty-chat", user_id="u1", title="Empty"))
             session.add(Chat(id="populated-chat", user_id="u1", title="Populated"))
             session.add(
                 Message(
@@ -399,17 +367,11 @@ class TestReviewRound2DbCases(SharedDbTestCase):
                 )
             )
             await session.commit()
+
+        self.assertTrue(await ChatRepository.delete_if_empty("empty-chat", "u1"))
+        self.assertIsNone(await ChatRepository.get_chat("empty-chat"))
         self.assertFalse(await ChatRepository.delete_if_empty("populated-chat", "u1"))
         self.assertIsNotNone(await ChatRepository.get_chat("populated-chat"))
-
-        # Also verify no orphaned Goal rows remain for `brand-new-goal-chat`.
-        async with self.Session() as session:
-            goals = list(
-                await session.scalars(
-                    Goal.__table__.select().where(Goal.chat_id == "brand-new-goal-chat")
-                )
-            )
-            self.assertEqual(goals, [])
 
 
 if __name__ == "__main__":
