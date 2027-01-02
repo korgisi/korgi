@@ -24,6 +24,7 @@ from src.core.json_truncation import dump_json
 from src.core.secret_scrub import scrub_error_text
 from src.core.storage import get_storage
 from src.core.storage.keys import tool_output_filename, tool_output_key
+from src.core.tool_output_cache import get_spill_object_cache
 from src.domain.file.repository import FileRepository
 from src.domain.message.repository import MessageRepository
 
@@ -390,6 +391,7 @@ async def spill_tool_output(
                 )
                 await FileRepository.attach(file_row_id, chat_id=chat_id)
             s3_key = candidate_key
+            get_spill_object_cache().put(candidate_key, bounded)
         except RuntimeError:
             logger.debug(
                 "Storage not configured; keeping spilled tool output %s in memory only",
@@ -424,20 +426,23 @@ async def _load_spilled_from_storage(
     tool_call_id: str | None,
     tool_name: str | None,
 ) -> SpilledToolOutput | None:
-    try:
-        raw_bytes = await get_storage().get(
-            s3_key, max_bytes=TOOL_OUTPUT_SPILL_MAX_BYTES + 4096
-        )
-    except RuntimeError:
-        return None
-    except Exception:
-        logger.warning(
-            "Failed to read spilled tool output from storage key=%s",
-            s3_key,
-            exc_info=True,
-        )
-        return None
-    text = raw_bytes.decode("utf-8", errors="replace")
+    text = get_spill_object_cache().get(s3_key)
+    if text is None:
+        try:
+            raw_bytes = await get_storage().get(
+                s3_key, max_bytes=TOOL_OUTPUT_SPILL_MAX_BYTES + 4096
+            )
+        except RuntimeError:
+            return None
+        except Exception:
+            logger.warning(
+                "Failed to read spilled tool output from storage key=%s",
+                s3_key,
+                exc_info=True,
+            )
+            return None
+        text = raw_bytes.decode("utf-8", errors="replace")
+        get_spill_object_cache().put(s3_key, text)
     # Conservatively treat storage-loaded spills with unknown origin as untrusted
     # so reloaded MCP outputs never lose `<untrusted_data>` framing across turns.
     return _build_entry(
@@ -487,12 +492,16 @@ async def resolve_tool_output(
             )
             allowed = False
         if allowed:
-            return await _load_spilled_from_storage(
+            loaded = await _load_spilled_from_storage(
                 s3_key=s3_key,
                 tool_output_id=tool_output_id,
                 tool_call_id=tool_call_id,
                 tool_name=None,
             )
+            if loaded is not None:
+                if buffer is not None:
+                    buffer.put(loaded)
+                return loaded
 
     if not tool_call_id:
         return pruned_fallback
@@ -518,6 +527,8 @@ async def resolve_tool_output(
             tool_name=None,
         )
         if loaded is not None:
+            if buffer is not None:
+                buffer.put(loaded)
             return loaded
 
     if pruned_fallback is not None:
@@ -553,10 +564,12 @@ async def resolve_tool_output(
                     tool_name=tool_name,
                 )
                 if loaded is not None:
+                    if buffer is not None:
+                        buffer.put(loaded)
                     return loaded
 
     unwrapped, was_framed = unwrap_untrusted_frame(rendered)
-    return _build_entry(
+    entry = _build_entry(
         tool_output_id=f"history-{tool_call_id}",
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -567,3 +580,6 @@ async def resolve_tool_output(
             or contains_untrusted_frame(unwrapped)
         ),
     )
+    if buffer is not None:
+        buffer.put(entry)
+    return entry
