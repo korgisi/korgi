@@ -1,0 +1,24 @@
+id: attachments.native-image-input
+version: 1
+description: When the active model supports image input and the file is within the byte cap, route the image natively in memory while keeping persisted messages binary-free.
+tags: [attachments, multimodal, critical]
+prompt: "Describe [ATTACHMENT: uploads/scenario-thread/photo.png (image/png)]."
+input_modalities: [text, image]
+output_modalities: [text]
+supports_tools: true
+attachments:
+  uploads/scenario-thread/photo.png:
+    filename: photo.png
+    media_type: image/png
+    base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+turns:
+  - text: "I see a 1x1 transparent pixel."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  tools_executed: []
+  request_has_binary: true
+  persisted_has_binary: false
+  fallback_reasons: []
+  final_text_contains: "1x1 transparent pixel"

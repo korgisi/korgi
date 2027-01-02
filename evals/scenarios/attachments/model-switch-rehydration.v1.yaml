@@ -1,0 +1,28 @@
+id: attachments.model-switch-rehydration
+version: 1
+description: Switching to an input+output image model rehydrates the latest generated image from history in memory without persisting raw bytes.
+tags: [attachments, multimodal]
+prompt: "Make the sky sunset orange."
+input_modalities: [text, image]
+output_modalities: [text, image]
+supports_tools: true
+history:
+  - role: user
+    text: "Draw a mountain."
+  - role: assistant
+    text: "[ATTACHMENT: generated/mountain.png (image/png)]"
+attachments:
+  generated/mountain.png:
+    filename: mountain.png
+    media_type: image/png
+    base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+turns:
+  - text: "Updated the sky to sunset orange."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  request_has_binary: true
+  persisted_has_binary: false
+  fallback_reasons: []
+  final_text_contains: "sunset orange"

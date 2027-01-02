@@ -95,7 +95,15 @@ def openrouter_model(
     # `OpenRouterProvider.model_profile` splits on `/` (`provider/model`) and
     # raises `ValueError` eagerly in `OpenRouterModel.__init__` without one.
     if active_provider is not None and "/" in bare:
-        return KorgiOpenRouterModel(bare, provider=active_provider)
+        client = get_openrouter()
+        input_modalities = (
+            client.cached_input_modalities_for(bare) if client is not None else None
+        )
+        return KorgiOpenRouterModel(
+            bare,
+            provider=active_provider,
+            input_modalities=input_modalities,
+        )
     return to_openrouter_model(bare)
 
 

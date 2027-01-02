@@ -13,10 +13,17 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal, cast
 
+from openai.types.chat import (
+    ChatCompletionContentPartInputAudioParam,
+    ChatCompletionContentPartParam,
+    ChatCompletionContentPartTextParam,
+)
+from openai.types.chat.chat_completion_content_part_input_audio_param import InputAudio
+from openai.types.chat.chat_completion_content_part_param import File, FileFile
 from pydantic_ai.messages import (
     BinaryContent,
     BinaryImage,
@@ -29,6 +36,9 @@ from pydantic_ai.models.openrouter import (
     OpenRouterModel,
     OpenRouterStreamedResponse,
 )
+from pydantic_ai.profiles import ModelProfileSpec
+from pydantic_ai.profiles.openai import OpenAIModelProfile
+from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 
 logger = logging.getLogger(__name__)
@@ -47,6 +57,51 @@ _AUDIO_FORMAT_MEDIA_TYPES: dict[str, str] = {
     "pcm": "audio/pcm",
     "pcm16": "audio/pcm",
 }
+
+_AUDIO_INPUT_FORMAT_BY_MEDIA_TYPE: dict[str, str] = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mpga": "mp3",
+    "audio/ogg": "ogg",
+    "audio/oga": "ogg",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/aac": "aac",
+    "audio/x-aac": "aac",
+    "audio/aiff": "aiff",
+    "audio/x-aiff": "aiff",
+    "audio/webm": "webm",
+    "audio/pcm": "pcm16",
+    "audio/l16": "pcm16",
+}
+
+
+def _binary_input_modality(item: BinaryContent) -> str | None:
+    cleaned = (item.media_type or "").split(";", 1)[0].strip().lower()
+    if cleaned.startswith("image/"):
+        return "image"
+    if cleaned.startswith("video/"):
+        return "video"
+    if cleaned.startswith("audio/"):
+        return "audio"
+    if cleaned == "application/pdf" or item.is_document:
+        return "file"
+    return None
+
+
+def _unsupported_input_text_part(
+    modality: str, media_type: str
+) -> ChatCompletionContentPartTextParam:
+    return ChatCompletionContentPartTextParam(
+        type="text",
+        text=f"[Unsupported {modality} input omitted: {media_type}]",
+    )
 
 
 def _extra_field(obj: Any, name: str) -> Any:
@@ -237,7 +292,85 @@ class KorgiOpenRouterStreamedResponse(OpenRouterStreamedResponse):
 
 class KorgiOpenRouterModel(OpenRouterModel):
     """`OpenRouterModel` subclass that preserves native multimodal outputs
-    (`images`, `audio`) on both streaming and non-streaming responses."""
+    (`images`, `audio`) on both streaming and non-streaming responses and maps
+    OpenRouter-supported audio and PDF binary inputs cleanly."""
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        provider: Literal["openrouter"] | Provider[Any] = "openrouter",
+        profile: ModelProfileSpec | None = None,
+        settings: ModelSettings | None = None,
+        input_modalities: Sequence[str] | None = None,
+    ) -> None:
+        super().__init__(
+            model_name,
+            provider=provider,
+            profile=profile,
+            settings=settings,
+        )
+        self._input_modalities: tuple[str, ...] | None = (
+            tuple(
+                dict.fromkeys(
+                    m.strip().lower()
+                    for m in input_modalities
+                    if isinstance(m, str) and m.strip()
+                )
+            )
+            if input_modalities is not None
+            else None
+        )
+
+    async def _map_binary_content_item(
+        self, item: BinaryContent
+    ) -> ChatCompletionContentPartParam:
+        cleaned_media_type = (item.media_type or "").split(";", 1)[0].strip().lower()
+        modality = _binary_input_modality(item)
+        if (
+            self._input_modalities is not None
+            and modality is not None
+            and modality not in self._input_modalities
+        ):
+            return _unsupported_input_text_part(modality, cleaned_media_type or item.media_type)
+
+        if item.is_audio:
+            fmt = _AUDIO_INPUT_FORMAT_BY_MEDIA_TYPE.get(cleaned_media_type)
+            if fmt is None:
+                return _unsupported_input_text_part("audio", cleaned_media_type or item.media_type)
+            profile = OpenAIModelProfile.from_profile(self.profile)
+            audio_data = (
+                item.data_uri
+                if profile.openai_chat_audio_input_encoding == "uri"
+                else item.base64
+            )
+            return cast(
+                ChatCompletionContentPartParam,
+                ChatCompletionContentPartInputAudioParam(
+                    type="input_audio",
+                    input_audio=cast(InputAudio, {"data": audio_data, "format": fmt}),
+                ),
+            )
+
+        if cleaned_media_type == "application/pdf" or (
+            item.is_document
+            and self._input_modalities is not None
+            and "file" in self._input_modalities
+        ):
+            filename = item.identifier or (
+                "document.pdf"
+                if cleaned_media_type == "application/pdf"
+                else f"document.{cleaned_media_type.rsplit('/', 1)[-1] or 'bin'}"
+            )
+            return File(
+                type="file",
+                file=FileFile(
+                    file_data=item.data_uri,
+                    filename=filename,
+                ),
+            )
+
+        return await super()._map_binary_content_item(item)
 
     def prepare_request(
         self,

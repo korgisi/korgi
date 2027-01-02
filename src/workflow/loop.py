@@ -78,6 +78,7 @@ from src.workflow.events import (
 )
 from src.workflow.faults import AFTER_TOOL_BEFORE_STORE, MID_MODEL_STREAM
 from src.workflow.history import split_trailing_user_prompts_for_deferred_resume
+from src.workflow.multimodal_inputs import build_in_memory_user_prompt
 from src.workflow.multimodal_outputs import (
     process_response_file_parts,
     response_has_file_parts,
@@ -407,47 +408,61 @@ async def run_step_loop(
     outer_span = trace.get_current_span()
     first_ttft_recorded = False
 
+    run_deps = RunDeps(
+        thread_id=deps.thread_id,
+        resource_id=getattr(deps, "resource_id", None),
+        bot_id=getattr(deps, "bot_id", None),
+        bot_name=getattr(deps, "bot_name", None),
+        incognito=getattr(deps, "incognito", False),
+        run_id=getattr(deps, "run_id", None),
+        context_instructions=getattr(deps, "context_instructions", None),
+        usage_collector=deps.usage_collector,
+        timezone=getattr(deps, "timezone", None),
+        event_queue=getattr(deps, "event_queue", None),
+        chat_model=usage_model_name or getattr(deps, "chat_model", None),
+        retrieval_model=getattr(deps, "retrieval_model", None),
+        input_modalities=getattr(deps, "input_modalities", None),
+        max_inline_media_bytes=getattr(deps, "max_inline_media_bytes", None),
+        abort_event=deps.abort_event,
+        toolsets=list(deps.toolsets),
+        mcp_registry=getattr(deps, "mcp_registry", None),
+        trusted_mcp_server_ids=getattr(deps, "trusted_mcp_server_ids", None),
+        child_limits=getattr(deps, "child_limits", None),
+        persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
+        is_child_run=bool(getattr(deps, "is_child_run", False)),
+        subagent_runner=getattr(deps, "subagent_runner", None),
+        bot_call_chain=tuple(getattr(deps, "bot_call_chain", ()) or ()),
+        stream_event_queue=getattr(deps, "stream_event_queue", None),
+        bot_consult_runner=getattr(deps, "bot_consult_runner", None),
+        enqueue_bot_handoff=getattr(deps, "enqueue_bot_handoff", None),
+        goal_id=getattr(deps, "goal_id", None),
+        trigger=getattr(deps, "trigger", "user"),
+        goal_objective=getattr(deps, "goal_objective", None),
+        goal_verifier=getattr(deps, "goal_verifier", None),
+        on_goal_verified=on_goal_verified
+        if getattr(deps, "goal_active", False)
+        else None,
+        client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
+        data_parts_collector=deps.data_parts_collector,
+        generated_files_collector=deps.generated_files_collector,
+        tool_output_buffer=spill_buffer,
+        tool_output_max_chars=deps.tool_output_max_chars,
+    )
+
+    model_prompt: str | list[Any] | None = None
+    if not deps.resuming and prompt:
+        model_prompt = await build_in_memory_user_prompt(
+            prompt=prompt,
+            history=initial_history,
+            model_id=usage_model_name,
+            deps=deps,
+            run_deps=run_deps,
+        )
+
     async with agent.iter(
-        None if deps.resuming else prompt,
+        None if deps.resuming else model_prompt,
         message_history=initial_history or None,
-        deps=RunDeps(
-            thread_id=deps.thread_id,
-            resource_id=getattr(deps, "resource_id", None),
-            bot_id=getattr(deps, "bot_id", None),
-            bot_name=getattr(deps, "bot_name", None),
-            incognito=getattr(deps, "incognito", False),
-            run_id=getattr(deps, "run_id", None),
-            context_instructions=getattr(deps, "context_instructions", None),
-            usage_collector=deps.usage_collector,
-            timezone=getattr(deps, "timezone", None),
-            event_queue=getattr(deps, "event_queue", None),
-            chat_model=usage_model_name or getattr(deps, "chat_model", None),
-            retrieval_model=getattr(deps, "retrieval_model", None),
-            abort_event=deps.abort_event,
-            toolsets=list(deps.toolsets),
-            mcp_registry=getattr(deps, "mcp_registry", None),
-            trusted_mcp_server_ids=getattr(deps, "trusted_mcp_server_ids", None),
-            child_limits=getattr(deps, "child_limits", None),
-            persist_child_runs=bool(getattr(deps, "persist_child_runs", False)),
-            is_child_run=bool(getattr(deps, "is_child_run", False)),
-            subagent_runner=getattr(deps, "subagent_runner", None),
-            bot_call_chain=tuple(getattr(deps, "bot_call_chain", ()) or ()),
-            stream_event_queue=getattr(deps, "stream_event_queue", None),
-            bot_consult_runner=getattr(deps, "bot_consult_runner", None),
-            enqueue_bot_handoff=getattr(deps, "enqueue_bot_handoff", None),
-            goal_id=getattr(deps, "goal_id", None),
-            trigger=getattr(deps, "trigger", "user"),
-            goal_objective=getattr(deps, "goal_objective", None),
-            goal_verifier=getattr(deps, "goal_verifier", None),
-            on_goal_verified=on_goal_verified
-            if getattr(deps, "goal_active", False)
-            else None,
-            client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
-            data_parts_collector=deps.data_parts_collector,
-            generated_files_collector=deps.generated_files_collector,
-            tool_output_buffer=spill_buffer,
-            tool_output_max_chars=deps.tool_output_max_chars,
-        ),
+        deps=run_deps,
         **iter_kwargs,
     ) as agent_run:
         node = agent_run.next_node

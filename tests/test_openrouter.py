@@ -88,6 +88,7 @@ class TestParseModel(unittest.TestCase):
         self.assertTrue(model.tools)
         self.assertTrue(model.images)
         self.assertTrue(model.reasoning)
+        self.assertEqual(model.input_modalities, ("text", "image", "file"))
         self.assertEqual(model.output_modalities, ("text",))
 
     def test_parses_and_normalizes_output_modalities(self) -> None:
@@ -102,6 +103,7 @@ class TestParseModel(unittest.TestCase):
             }
         )
         assert model is not None
+        self.assertEqual(model.input_modalities, ("text", "image"))
         self.assertEqual(model.output_modalities, ("text", "image", "audio"))
 
         fallback = parse_model(
@@ -111,6 +113,7 @@ class TestParseModel(unittest.TestCase):
             }
         )
         assert fallback is not None
+        self.assertEqual(fallback.input_modalities, ("text",))
         self.assertEqual(fallback.output_modalities, ("text",))
 
     def test_router_models_have_no_price_and_no_capabilities(self) -> None:
@@ -486,6 +489,27 @@ class TestAttributionHeaders(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("http-referer", headers)
         self.assertNotIn("x-openrouter-title", headers)
         self.assertNotIn("x-openrouter-categories", headers)
+
+
+class TestInputModalitiesAndToolsCache(unittest.IsolatedAsyncioTestCase):
+    async def test_caches_input_modalities_and_tools_with_single_fetch(self) -> None:
+        upstream = Upstream(models_response(GROK, ROUTER))
+        client = make_client(upstream)
+        self.addAsyncCleanup(client.aclose)
+
+        self.assertEqual(
+            await client.input_modalities_for("openrouter:~x-ai/grok-latest"),
+            ("text", "image", "file"),
+        )
+        self.assertEqual(
+            client.cached_input_modalities_for("~x-ai/grok-latest:free"),
+            ("text", "image", "file"),
+        )
+        self.assertTrue(await client.supports_tools("~x-ai/grok-latest"))
+        self.assertFalse(await client.supports_tools("openrouter/auto"))
+        self.assertIsNone(await client.supports_tools("unknown/model"))
+        self.assertEqual(await client.input_modalities_for("unknown/model"), ())
+        self.assertEqual(len(upstream.requests), 1)
 
 
 if __name__ == "__main__":

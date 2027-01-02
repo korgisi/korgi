@@ -1,0 +1,33 @@
+id: attachments.size-limit-fallback
+version: 1
+description: When a supported media attachment exceeds the inline byte cap, emit a size_limit fallback notice and keep the prompt binary-free.
+tags: [attachments, multimodal]
+prompt: "Describe [ATTACHMENT: uploads/scenario-thread/large.png (image/png)]."
+input_modalities: [text, image]
+output_modalities: [text]
+supports_tools: true
+max_inline_media_bytes: 8
+attachments:
+  uploads/scenario-thread/large.png:
+    filename: large.png
+    media_type: image/png
+    base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+retrieval_outputs:
+  - "Large diagram showing three layers."
+turns:
+  - tool_calls:
+      - name: retrieve_attachment
+        args:
+          s3_path: uploads/scenario-thread/large.png
+          instruction: Describe this image
+          mime_type: image/png
+  - text: "It is a large diagram showing three layers."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [retrieve_attachment]
+  request_has_binary: false
+  persisted_has_binary: false
+  fallback_reasons: [size_limit]
+  final_text_contains: "three layers"
