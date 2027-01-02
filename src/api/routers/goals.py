@@ -40,7 +40,7 @@ GoalsServiceDep = Annotated[GoalsService, Depends(get_goals_service)]
         409: {"model": ErrorResponse, "description": "`conflict`: chat already has an active goal"},
         429: {
             "model": ErrorResponse,
-            "description": "`rate_limited`: per-minute rate limit or concurrency cap reached",
+            "description": "`rate_limited`: per-minute rate limit reached",
         },
     },
 )

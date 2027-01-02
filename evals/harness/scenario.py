@@ -101,6 +101,7 @@ from src.core.run_limits import RunLimits
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
     RUN_ABORTED,
+    RUN_RUNNING,
     RUN_WAITING_INPUT,
     STOP_END_TURN,
     STOP_USER_ABORT,
@@ -144,6 +145,13 @@ from src.tools.search_chats import search_chats
 from src.tools.task import SubagentType, TaskResult, task
 from src.tools.todo import todo_read, todo_write
 from src.tools.ui_prompt import ui_prompt
+from src.runs.slots import (
+    DEFAULT_INTERACTIVE_HEADROOM,
+    PRIORITY_BACKGROUND,
+    PRIORITY_HANDOFF,
+    PRIORITY_INTERACTIVE,
+    RunSlotLimiter,
+)
 from src.workflow import prompts
 from src.workflow.agents import (
     _context_instructions,
@@ -152,7 +160,7 @@ from src.workflow.agents import (
 )
 from src.workflow.bot_consult import BOT_CONSULT_TOOLS, run_bot_consult
 from src.workflow.context import build_chat_instructions, build_scheduled_trigger_prompt
-from src.workflow.events import emit_artifact, record_data_part
+from src.workflow.events import emit_artifact, record_data_part, run_status_chunk
 from src.workflow.faults import NO_FAULTS
 from src.workflow.goal_progress import segment_made_progress
 from src.workflow.goal_verifier import GoalVerification
@@ -251,6 +259,7 @@ class Scenario:
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
     generated_file_faults: list[dict[str, Any]] = field(default_factory=list)
+    queue_slot: dict[str, Any] | None = None
 
     @property
     def label(self) -> str:
@@ -272,6 +281,7 @@ class ScenarioRun:
     persisted_reasoning: list[str] = field(default_factory=list)
     error: str | None = None
     stream_types: list[str] = field(default_factory=list)
+    run_status_events: list[dict[str, Any]] = field(default_factory=list)
     persisted_kinds: list[str] = field(default_factory=list)
     resumed: bool = False
     answer_outcome: str | None = None
@@ -489,6 +499,11 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 generated_file_faults=[
                     dict(item) for item in raw.get("generated_file_faults", [])
                 ],
+                queue_slot=(
+                    dict(raw["queue_slot"])
+                    if raw.get("queue_slot") is not None
+                    else None
+                ),
             )
         )
     ids = [scenario.id for scenario in scenarios]
@@ -1351,6 +1366,95 @@ async def _run_pass(
     except Exception:
         return None, traceback.format_exc()
     return result, None
+
+
+async def _run_pass_with_queue_slot(
+    cfg: dict[str, Any],
+    agent: Agent[Any, str],
+    model: ScriptedModel,
+    deps: WorkflowDeps,
+    stored: Callable[[], list[ModelMessage]],
+) -> tuple[StepLoopResult | None, str | None]:
+    priority_map = {
+        "interactive": PRIORITY_INTERACTIVE,
+        "handoff": PRIORITY_HANDOFF,
+        "background": PRIORITY_BACKGROUND,
+    }
+    limiter = RunSlotLimiter(
+        max_concurrent=int(cfg.get("max_concurrent", 1)),
+        interactive_headroom=int(
+            cfg.get("interactive_headroom", DEFAULT_INTERACTIVE_HEADROOM)
+        ),
+    )
+    priority = priority_map[str(cfg.get("priority", "interactive"))]
+    hold_priority = priority_map[str(cfg.get("hold_priority", "interactive"))]
+    held = 0
+    for _ in range(int(cfg.get("hold_slots", 0))):
+        if limiter.try_acquire(hold_priority):
+            held += 1
+
+    never_interrupt = asyncio.Event()
+    releaser: asyncio.Task[None] | None = None
+    try:
+        acquired = limiter.try_acquire(priority)
+        if not acquired:
+            await deps.event_queue.put(
+                run_status_chunk(run_id=deps.run_id, status="queued")
+            )
+            if cfg.get("abort_while_queued"):
+                deps.abort_event.set()
+            else:
+                delay = float(cfg.get("release_delay_seconds", 0.01))
+
+                async def _release_one() -> None:
+                    nonlocal held
+                    await asyncio.sleep(delay)
+                    if held > 0:
+                        held -= 1
+                        limiter.release()
+
+                releaser = asyncio.create_task(_release_one())
+            outcome = await limiter.acquire_wait(
+                priority,
+                abort_event=deps.abort_event,
+                interrupt_event=never_interrupt,
+            )
+            if outcome == "aborted":
+                await deps.event_queue.put(
+                    run_status_chunk(
+                        run_id=deps.run_id,
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_USER_ABORT,
+                    )
+                )
+                return (
+                    StepLoopResult(
+                        status=RUN_ABORTED,
+                        stop_reason=STOP_USER_ABORT,
+                        messages=[],
+                    ),
+                    None,
+                )
+            if outcome == "interrupted":
+                return None, "interrupted while waiting for slot"
+
+        await deps.event_queue.put(
+            run_status_chunk(run_id=deps.run_id, status=RUN_RUNNING)
+        )
+        try:
+            return await _run_pass(agent, model, deps, stored)
+        finally:
+            limiter.release()
+    finally:
+        if releaser is not None and not releaser.done():
+            releaser.cancel()
+            try:
+                await releaser
+            except asyncio.CancelledError:
+                pass
+        while held > 0:
+            held -= 1
+            limiter.release()
 
 
 def _tool_names(messages: list[ModelMessage]) -> tuple[list[str], list[str]]:
@@ -2299,9 +2403,18 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 goal_verifier=scenario_goal_verifier,
             )
             current["deps"] = deps
-            result, error = await _run_pass(
-                agent, model_for(turns), deps, lambda: snapshot["stored"]
-            )
+            if scenario.queue_slot is not None:
+                result, error = await _run_pass_with_queue_slot(
+                    scenario.queue_slot,
+                    agent,
+                    model_for(turns),
+                    deps,
+                    lambda: snapshot["stored"],
+                )
+            else:
+                result, error = await _run_pass(
+                    agent, model_for(turns), deps, lambda: snapshot["stored"]
+                )
             run.interrupted_status = result.status if result else None
             run.interrupted_stop_reason = result.stop_reason if result else None
             run.interrupted_error = error
@@ -2731,6 +2844,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.child_retry_tools = child_retries
     run.child_questions_count = sum(len(report.questions) for report in child_reports)
     stream: list[str] = []
+    run_status_events: list[dict[str, Any]] = []
     todo_events: list[dict[str, Any]] = []
     artifact_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
@@ -2741,7 +2855,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         if item is not None:
             parsed = json.loads(item)
             stream.append(parsed["type"])
-            if parsed.get("type") == "data-todo":
+            if parsed.get("type") == "data-run-status":
+                data = parsed.get("data") or {}
+                entry: dict[str, Any] = {"status": data.get("status")}
+                if "stopReason" in data:
+                    entry["stopReason"] = data["stopReason"]
+                run_status_events.append(entry)
+            elif parsed.get("type") == "data-todo":
                 todo_events.append(parsed["data"])
             elif parsed.get("type") == "data-artifact":
                 artifact_events.append(parsed["data"])
@@ -2752,6 +2872,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             elif parsed.get("type") == "data-file":
                 file_events.append(parsed["data"])
     run.stream_types = stream
+    run.run_status_events = run_status_events
     run.todo_events = todo_events
     run.artifact_events = artifact_events
     run.bot_call_events = bot_call_events
@@ -2817,6 +2938,7 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("message_kinds", run.message_kinds)
     compare("persisted_reasoning", run.persisted_reasoning)
     compare("stream_types", run.stream_types)
+    compare("run_status_events", run.run_status_events)
     compare("persisted_kinds", run.persisted_kinds)
     compare("resumed", run.resumed)
     compare("answer_outcome", run.answer_outcome)

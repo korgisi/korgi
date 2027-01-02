@@ -38,7 +38,7 @@ STREAM_RESPONSE = {
         **STREAM_RESPONSE,
         429: {
             "model": ErrorResponse,
-            "description": "`rate_limited`: per-minute rate limit or concurrency cap reached",
+            "description": "`rate_limited`: per-minute rate limit reached",
         },
         502: {"model": ErrorResponse, "description": "`upstream_error`"},
     },
