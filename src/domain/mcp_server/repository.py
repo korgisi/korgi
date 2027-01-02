@@ -345,104 +345,77 @@ class McpServerRepository:
         baseline without user approval.
         """
         async with session_scope() as session:
-            from src.mcp.schema_drift import (
-                compute_tool_definition_hash,
-                describe_tool_drift,
+            from src.domain.mcp_server.utils import plan_tool_sync
+
+            existing_rows = list(
+                (
+                    await session.execute(
+                        select(McpToolConfig).where(
+                            McpToolConfig.server_id == server_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
             )
+            plan = plan_tool_sync(server_id, tools, existing_rows)
+            for tool_name, reason, baseline_prefix, observed_prefix in (
+                plan.drift_warnings
+            ):
+                logger.warning(
+                    "MCP tool schema drift detected server_id=%s tool=%s "
+                    "reason=%r baseline_hash=%s observed_hash=%s",
+                    server_id,
+                    tool_name,
+                    reason,
+                    baseline_prefix,
+                    observed_prefix,
+                )
 
-            existing_rows = (
+            if not plan.has_changes:
+                return sorted(
+                    (row for row in existing_rows if row.discovered),
+                    key=lambda row: row.tool_name,
+                )
+
+            if plan.delete_ids:
                 await session.execute(
-                    select(McpToolConfig).where(McpToolConfig.server_id == server_id)
+                    delete(McpToolConfig).where(McpToolConfig.id.in_(plan.delete_ids))
                 )
-            ).scalars().all()
-            existing_by_name = {row.tool_name: row for row in existing_rows}
-            discovered_names = {tool.name for tool in tools}
-
-            for row in existing_rows:
-                if row.tool_name not in discovered_names:
-                    if row.definition_hash is None:
-                        await session.delete(row)
-                    else:
-                        row.discovered = False
-
-            for tool in tools:
-                current_hash = compute_tool_definition_hash(
-                    name=tool.name,
-                    description=tool.description,
-                    input_schema=tool.input_schema,
-                    read_only=tool.read_only,
+            if plan.undiscovered_ids:
+                await session.execute(
+                    update(McpToolConfig)
+                    .where(McpToolConfig.id.in_(plan.undiscovered_ids))
+                    .values(discovered=False, updated_at=func.now())
                 )
-                existing = existing_by_name.get(tool.name)
-                if existing is None:
-                    session.add(
-                        McpToolConfig(
-                            id=str(uuid4()),
-                            server_id=server_id,
-                            tool_name=tool.name,
-                            description=tool.description,
-                            enabled=True,
-                            discovered=True,
-                            definition_hash=current_hash,
-                            read_only_hint=tool.read_only,
-                            destructive=tool.destructive,
-                            schema_drifted=False,
-                            drift_reason=None,
-                            pending_definition_hash=None,
-                            pending_description=None,
-                            pending_read_only_hint=None,
+            if plan.upsert_rows:
+                # Batch below asyncpg's 32,767 bind-parameter limit (14 cols/row).
+                batch_size = 1000
+                for start in range(0, len(plan.upsert_rows), batch_size):
+                    batch = plan.upsert_rows[start : start + batch_size]
+                    stmt = insert(McpToolConfig).values(batch)
+                    await session.execute(
+                        stmt.on_conflict_do_update(
+                            index_elements=[
+                                McpToolConfig.server_id,
+                                McpToolConfig.tool_name,
+                            ],
+                            set_={
+                                "description": stmt.excluded.description,
+                                "discovered": stmt.excluded.discovered,
+                                "definition_hash": stmt.excluded.definition_hash,
+                                "read_only_hint": stmt.excluded.read_only_hint,
+                                "destructive": stmt.excluded.destructive,
+                                "schema_drifted": stmt.excluded.schema_drifted,
+                                "drift_reason": stmt.excluded.drift_reason,
+                                "pending_definition_hash": stmt.excluded.pending_definition_hash,
+                                "pending_description": stmt.excluded.pending_description,
+                                "pending_read_only_hint": stmt.excluded.pending_read_only_hint,
+                                "updated_at": func.now(),
+                            },
                         )
                     )
-                elif existing.definition_hash is None:
-                    # Baseline pre-existing rows created before hash tracking.
-                    existing.discovered = True
-                    existing.description = tool.description
-                    existing.definition_hash = current_hash
-                    existing.read_only_hint = tool.read_only
-                    existing.destructive = tool.destructive
-                    existing.schema_drifted = False
-                    existing.drift_reason = None
-                    existing.pending_definition_hash = None
-                    existing.pending_description = None
-                    existing.pending_read_only_hint = None
-                elif existing.definition_hash == current_hash:
-                    # Matches approved baseline (or reverted back to it).
-                    existing.discovered = True
-                    existing.description = tool.description
-                    existing.destructive = tool.destructive
-                    existing.schema_drifted = False
-                    existing.drift_reason = None
-                    existing.pending_definition_hash = None
-                    existing.pending_description = None
-                    existing.pending_read_only_hint = None
-                else:
-                    existing.discovered = True
-                    existing.destructive = tool.destructive
-                    reason = describe_tool_drift(
-                        prev_description=existing.description,
-                        prev_read_only=existing.read_only_hint,
-                        new_description=tool.description,
-                        new_read_only=tool.read_only,
-                    )
-                    if (
-                        not existing.schema_drifted
-                        or existing.pending_definition_hash != current_hash
-                    ):
-                        logger.warning(
-                            "MCP tool schema drift detected server_id=%s tool=%s "
-                            "reason=%r baseline_hash=%s observed_hash=%s",
-                            server_id,
-                            tool.name,
-                            reason,
-                            existing.definition_hash[:12],
-                            current_hash[:12],
-                        )
-                    existing.schema_drifted = True
-                    existing.drift_reason = reason
-                    existing.pending_definition_hash = current_hash
-                    existing.pending_description = tool.description
-                    existing.pending_read_only_hint = tool.read_only
 
-            await session.flush()
             result = await session.execute(
                 select(McpToolConfig)
                 .where(
@@ -450,6 +423,7 @@ class McpServerRepository:
                     McpToolConfig.discovered.is_(True),
                 )
                 .order_by(McpToolConfig.tool_name.asc())
+                .execution_options(populate_existing=True)
             )
             return list(result.scalars().all())
 

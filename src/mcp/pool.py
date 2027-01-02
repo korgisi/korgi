@@ -37,6 +37,7 @@ from src.domain.mcp_server.models import (
     DiscoveredTool,
 )
 from src.domain.mcp_server.repository import McpServerRepository
+from src.domain.mcp_server.utils import plan_tool_sync
 from src.mcp.discovery import (
     MCP_EAGER_TOOL_THRESHOLD,
     LazyMcpRegistry,
@@ -1010,30 +1011,50 @@ class McpConnectionPool:
             ]
             disabled_names = {cfg.tool_name for cfg in tool_rows if not cfg.enabled}
             if snapshot.needs_db_sync or snapshot.freshly_fetched:
-                try:
-                    synced = await McpServerRepository.sync_discovered_tools(
-                        server.id, snapshot.tools
-                    )
-                    tool_rows = list(synced)
-                    disabled_names = {
-                        cfg.tool_name for cfg in tool_rows if not cfg.enabled
-                    }
-                    if server.last_error is not None:
-                        await McpServerRepository.set_last_error(server.id, None)
+                sync_plan = plan_tool_sync(
+                    server.id, snapshot.tools, server.tools or ()
+                )
+                if not sync_plan.has_changes:
+                    try:
+                        if server.last_error is not None:
+                            await McpServerRepository.set_last_error(server.id, None)
+                    except Exception:
+                        logger.debug(
+                            "Failed to clear last_error for MCP server %s",
+                            server.id,
+                            exc_info=True,
+                        )
                     entry_after_sync = self._entries.get(server.id)
                     if (
                         entry_after_sync is not None
                         and entry_after_sync.client is snapshot_client
                     ):
                         entry_after_sync.tools_synced = True
-                except Exception:
-                    logger.warning(
-                        "Failed to sync discovered tools for MCP server %s; "
-                        "comparing discovered definitions against stored baselines "
-                        "in memory",
-                        server.id,
-                        exc_info=True,
-                    )
+                else:
+                    try:
+                        synced = await McpServerRepository.sync_discovered_tools(
+                            server.id, snapshot.tools
+                        )
+                        tool_rows = list(synced)
+                        disabled_names = {
+                            cfg.tool_name for cfg in tool_rows if not cfg.enabled
+                        }
+                        if server.last_error is not None:
+                            await McpServerRepository.set_last_error(server.id, None)
+                        entry_after_sync = self._entries.get(server.id)
+                        if (
+                            entry_after_sync is not None
+                            and entry_after_sync.client is snapshot_client
+                        ):
+                            entry_after_sync.tools_synced = True
+                    except Exception:
+                        logger.warning(
+                            "Failed to sync discovered tools for MCP server %s; "
+                            "comparing discovered definitions against stored baselines "
+                            "in memory",
+                            server.id,
+                            exc_info=True,
+                        )
 
             approved_baselines = {
                 cfg.tool_name: ApprovedToolBaseline(

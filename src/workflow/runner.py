@@ -238,7 +238,10 @@ async def workflow_sse_source(
     before_message_id: str | None = None
 
     if resume:
-        run_row = await ChatRunRepository.get_for_user(run_id, user_id)
+        run_row, run_rows = await asyncio.gather(
+            ChatRunRepository.get_for_user(run_id, user_id),
+            MessageRepository.list_run_rows(run_id),
+        )
         if run_row is not None:
             started_at = run_row.started_at
             if chat_model is None:
@@ -251,7 +254,6 @@ async def workflow_sse_source(
             prior_calls = (run_row.usage or {}).get("calls")
             if isinstance(prior_calls, list):
                 usage.extend(prior_calls)
-        run_rows = await MessageRepository.list_run_rows(run_id)
         incognito = incognito or run_is_incognito_from_rows(run_rows)
         user_rows = [row for row in run_rows if row.seq == 0]
         step_rows = [row for row in run_rows if row.seq > 0]
@@ -308,17 +310,141 @@ async def workflow_sse_source(
         if not prompt:
             prompt = _prompt_from_messages(stored_run_messages)
 
-    if not incognito:
+    pool = get_mcp_pool() if (toolsets is None and user_id) else None
+    will_load_mcp = pool is not None
+
+    async def _load_history() -> list[Any]:
+        if incognito:
+            return []
         if resume and run_compacted:
-            history_rows = await MessageRepository.list_history_rows(thread_id)
-        elif resume or run_already_started:
-            history_rows = await MessageRepository.list_history_rows(
+            return await MessageRepository.list_history_rows(thread_id)
+        if resume or run_already_started:
+            return await MessageRepository.list_history_rows(
                 thread_id,
                 before_message_id=before_message_id,
                 exclude_run_id=run_id,
             )
-        else:
-            history_rows = await MessageRepository.list_history_rows(thread_id)
+        return await MessageRepository.list_history_rows(thread_id)
+
+    async def _load_bot() -> Any:
+        if bot_id is None or not user_id or (bot_persona is not None and not will_load_mcp):
+            return None
+        try:
+            return await BotRepository.get_owned(bot_id, user_id)
+        except Exception:
+            logger.warning(
+                "Failed to load bot persona for bot_id=%s user_id=%s run_id=%s",
+                bot_id,
+                user_id,
+                run_id,
+                exc_info=True,
+            )
+            return None
+
+    async def _load_user_persona() -> str | None:
+        if bot_id is not None or not user_id:
+            return None
+        try:
+            loaded_persona, _ = await UserRepository.get_persona(user_id)
+            return loaded_persona
+        except Exception:
+            logger.warning(
+                "Failed to load persona for user_id=%s run_id=%s",
+                user_id,
+                run_id,
+                exc_info=True,
+            )
+            return None
+
+    async def _load_memories() -> list[Any]:
+        if incognito or not user_id:
+            return []
+        try:
+            return await UserMemoryRepository.list_for_user(user_id, bot_id=bot_id)
+        except Exception:
+            logger.warning(
+                "Failed to load user memory for user_id=%s bot_id=%s run_id=%s",
+                user_id,
+                bot_id,
+                run_id,
+                exc_info=True,
+            )
+            return []
+
+    async def _load_goal() -> Any:
+        if goal_id is None:
+            return None
+        return await GoalRepository.get(goal_id)
+
+    async def _load_todos() -> list[Any] | None:
+        if goal_id is None or incognito:
+            return None
+        try:
+            return await TodoRepository.list_for_chat(thread_id)
+        except Exception:
+            logger.warning(
+                "Failed to snapshot todos for goal_id=%s run_id=%s",
+                goal_id,
+                run_id,
+                exc_info=True,
+            )
+            return None
+
+    async def _load_run_settings() -> Any:
+        if goal_id is not None or limits is not None or not user_id:
+            return None
+        return await UserRepository.get_run_settings(user_id)
+
+    async def _load_retrieval_model() -> str | None:
+        if not user_id:
+            return None
+        try:
+            return await UserRepository.get_retrieval_model(user_id)
+        except Exception:
+            logger.warning(
+                "Failed to load retrieval_model setting for user=%s run_id=%s",
+                user_id,
+                run_id,
+                exc_info=True,
+            )
+            return None
+
+    async def _load_chat_for_trust() -> Any:
+        if not will_load_mcp or not thread_id:
+            return None
+        try:
+            return await ChatRepository.get_chat(thread_id)
+        except Exception:
+            logger.warning(
+                "Failed to load trusted MCP servers for run_id=%s",
+                run_id,
+                exc_info=True,
+            )
+            return None
+
+    (
+        history_rows,
+        bot_row,
+        user_persona,
+        user_memories,
+        goal_row,
+        todos_rows,
+        run_settings,
+        effective_retrieval_model,
+        chat_row_for_trust,
+    ) = await asyncio.gather(
+        _load_history(),
+        _load_bot(),
+        _load_user_persona(),
+        _load_memories(),
+        _load_goal(),
+        _load_todos(),
+        _load_run_settings(),
+        _load_retrieval_model(),
+        _load_chat_for_trust(),
+    )
+
+    if not incognito:
         message_history = prepare_chat_history(
             rows_to_model_messages(
                 history_rows,
@@ -333,59 +459,16 @@ async def workflow_sse_source(
     if bot_id is not None:
         if bot_persona is not None:
             persona_content = bot_persona
-        elif user_id:
-            try:
-                bot = await BotRepository.get_owned(bot_id, user_id)
-                if bot is not None:
-                    persona_content = bot.persona
-                    if bot_name is None:
-                        bot_name = bot.name
-            except Exception:
-                logger.warning(
-                    "Failed to load bot persona for bot_id=%s user_id=%s run_id=%s",
-                    bot_id,
-                    user_id,
-                    run_id,
-                    exc_info=True,
-                )
+        elif bot_row is not None:
+            persona_content = bot_row.persona
+            if bot_name is None:
+                bot_name = bot_row.name
     elif user_id:
-        try:
-            persona_content, _ = await UserRepository.get_persona(user_id)
-        except Exception:
-            logger.warning(
-                "Failed to load persona for user_id=%s run_id=%s",
-                user_id,
-                run_id,
-                exc_info=True,
-            )
+        persona_content = user_persona
 
-    user_memories: list[Any] = []
-    if not incognito and user_id:
-        try:
-            user_memories = await UserMemoryRepository.list_for_user(
-                user_id, bot_id=bot_id
-            )
-        except Exception:
-            logger.warning(
-                "Failed to load user memory for user_id=%s bot_id=%s run_id=%s",
-                user_id,
-                bot_id,
-                run_id,
-                exc_info=True,
-            )
-
-    goal_row = await GoalRepository.get(goal_id) if goal_id is not None else None
     todos_before: tuple[tuple[str, str, str], ...] = ()
-    if goal_row is not None and not incognito:
-        try:
-            todos_before = todo_snapshot(await TodoRepository.list_for_chat(thread_id))
-        except Exception:
-            logger.warning(
-                "Failed to snapshot todos for goal_id=%s run_id=%s",
-                goal_id,
-                run_id,
-                exc_info=True,
-            )
+    if goal_row is not None and not incognito and todos_rows is not None:
+        todos_before = todo_snapshot(todos_rows)
     effective_limits = limits
     goal_budget_exhausted = False
     goal_stopped_before_turn = False
@@ -401,24 +484,27 @@ async def workflow_sse_source(
     elif effective_limits is None:
         base_limits = default_run_limits()
         if user_id:
-            overrides = await UserRepository.get_run_settings(user_id)
+            overrides = (
+                run_settings
+                if goal_id is None
+                else await UserRepository.get_run_settings(user_id)
+            )
             effective_limits = merge_run_limits(base_limits, overrides)
         else:
             effective_limits = base_limits
 
-    effective_retrieval_model: str | None = None
-    if user_id:
-        try:
-            effective_retrieval_model = await UserRepository.get_retrieval_model(
-                user_id
+    trusted_server_ids: list[str] = []
+    if will_load_mcp:
+        if bot_row is not None:
+            trusted_server_ids.extend(
+                getattr(bot_row, "approved_mcp_server_ids", None) or ()
             )
-        except Exception:
-            logger.warning(
-                "Failed to load retrieval_model setting for user=%s run_id=%s",
-                user_id,
-                run_id,
-                exc_info=True,
-            )
+        if chat_row_for_trust is not None:
+            for sid in (
+                getattr(chat_row_for_trust, "approved_mcp_server_ids", None) or ()
+            ):
+                if sid not in trusted_server_ids:
+                    trusted_server_ids.append(sid)
 
     normalized_capabilities = tuple(client_capabilities or ())
     context_instructions = build_chat_instructions(
@@ -805,60 +891,32 @@ async def workflow_sse_source(
                 for event_payload in initial_events:
                     await queue.put(event_payload)
 
-                if toolsets is None and user_id:
-                    pool = get_mcp_pool()
-                    if pool is not None:
-                        trusted_server_ids: list[str] = []
-                        try:
-                            if bot_id is not None:
-                                bot_row = await BotRepository.get_owned(bot_id, user_id)
-                                if bot_row is not None:
-                                    trusted_server_ids.extend(
-                                        getattr(bot_row, "approved_mcp_server_ids", None)
-                                        or ()
-                                    )
-                            if thread_id:
-                                chat_row = await ChatRepository.get_chat(thread_id)
-                                if chat_row is not None:
-                                    for sid in (
-                                        getattr(
-                                            chat_row, "approved_mcp_server_ids", None
-                                        )
-                                        or ()
-                                    ):
-                                        if sid not in trusted_server_ids:
-                                            trusted_server_ids.append(sid)
-                        except Exception:
-                            logger.warning(
-                                "Failed to load trusted MCP servers for run_id=%s",
-                                run_id,
-                                exc_info=True,
+                if pool is not None:
+                    try:
+                        mcp_ctx = (
+                            await pool.load_run_toolsets(
+                                user_id, trusted_server_ids=trusted_server_ids
                             )
-                        try:
-                            mcp_ctx = (
-                                await pool.load_run_toolsets(
-                                    user_id, trusted_server_ids=trusted_server_ids
-                                )
-                                if trusted_server_ids
-                                else await pool.load_run_toolsets(user_id)
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Failed to load MCP toolsets for user_id=%s run_id=%s",
-                                user_id,
-                                run_id,
-                                exc_info=True,
-                            )
-                        else:
-                            deps.toolsets = list(mcp_ctx.toolsets)
-                            deps.mcp_registry = mcp_ctx.lazy_registry
-                            deps.trusted_mcp_server_ids = frozenset(trusted_server_ids)
-                            if mcp_ctx.tool_metadata:
-                                merged_meta = dict(mcp_ctx.tool_metadata)
-                                if tool_metadata:
-                                    merged_meta.update(tool_metadata)
-                                tool_metadata = merged_meta
-                                deps.tool_metadata = tool_metadata
+                            if trusted_server_ids
+                            else await pool.load_run_toolsets(user_id)
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to load MCP toolsets for user_id=%s run_id=%s",
+                            user_id,
+                            run_id,
+                            exc_info=True,
+                        )
+                    else:
+                        deps.toolsets = list(mcp_ctx.toolsets)
+                        deps.mcp_registry = mcp_ctx.lazy_registry
+                        deps.trusted_mcp_server_ids = frozenset(trusted_server_ids)
+                        if mcp_ctx.tool_metadata:
+                            merged_meta = dict(mcp_ctx.tool_metadata)
+                            if tool_metadata:
+                                merged_meta.update(tool_metadata)
+                            tool_metadata = merged_meta
+                            deps.tool_metadata = tool_metadata
 
                 should_run_turn = True
                 if goal_stopped_before_turn:
