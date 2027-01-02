@@ -79,11 +79,6 @@ class GoalsService:
             user_id=user_id,
             bot_id=body.bot_id,
         )
-        max_concurrent = (
-            self._settings.max_concurrent_runs
-            if self._settings.max_concurrent_runs > 0
-            else None
-        )
         with self._engine.enter_chat_mutation(chat_id) as allowed:
             if not allowed:
                 raise ApiError(
@@ -102,21 +97,10 @@ class GoalsService:
                         },
                         headers={"Retry-After": str(retry_after)},
                     )
-            if (
-                max_concurrent is not None
-                and self._engine.active_for_chat(chat_id) is None
-                and len(list(self._engine.active_runs())) >= max_concurrent
-            ):
-                raise ApiError(
-                    ApiErrorCode.RATE_LIMITED,
-                    "Too many concurrent runs in progress; wait for an active run to finish",
-                    details={"reason": "concurrency_limit"},
-                )
             if existing_chat is not None:
                 chat = existing_chat
-                chat_created = False
             else:
-                chat, chat_created = await self._create_missing_chat(
+                chat, _ = await self._create_missing_chat(
                     chat_id=chat_id,
                     user_id=user_id,
                     model_id=body.model_id,
@@ -155,18 +139,8 @@ class GoalsService:
                     timezone=timezone,
                     is_incognito=False,
                     limits=compute_segment_limits(goal),
-                    max_concurrent_runs=max_concurrent,
                 )
             )
-            if started.kind == "concurrency_limit":
-                await GoalRepository.delete_unstarted(goal.id, user_id)
-                if chat_created:
-                    await ChatRepository.delete_if_empty(chat.id, user_id)
-                raise ApiError(
-                    ApiErrorCode.RATE_LIMITED,
-                    "Too many concurrent runs in progress; wait for an active run to finish",
-                    details={"reason": "concurrency_limit"},
-                )
             publish_goal_updated(user_id, serialize_goal(goal))
             publish_chat_updated(user_id, chat.id)
             if started.kind in ("busy", "duplicate"):

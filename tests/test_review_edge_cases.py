@@ -168,7 +168,6 @@ class TestMcpDriftAndChildEdgeCases(unittest.IsolatedAsyncioTestCase):
 
     async def test_goal_create_429_does_not_insert_missing_chat(self) -> None:
         settings = MagicMock()
-        settings.max_concurrent_runs = 1
         engine = MagicMock()
         engine.enter_chat_mutation.side_effect = lambda _cid: contextlib.nullcontext(
             True
@@ -200,30 +199,6 @@ class TestMcpDriftAndChildEdgeCases(unittest.IsolatedAsyncioTestCase):
                 (rate_err.exception.details or {}).get("reason"), "rate_limit"
             )
             create_chat_mock.assert_not_awaited()
-
-        svc_conc = GoalsService(engine, settings, rate_limiter=None)
-        with (
-            patch(
-                "src.api.services.goals.ChatRepository.get_chat",
-                AsyncMock(return_value=None),
-            ),
-            patch(
-                "src.api.services.goals.ChatRepository.create_if_missing",
-                AsyncMock(),
-            ) as create_conc_mock,
-        ):
-            with self.assertRaises(ApiError) as conc_err:
-                await svc_conc.create(
-                    "new-chat-2",
-                    "u-conc",
-                    CreateGoalRequest(objective="Investigate logs"),
-                )
-            self.assertEqual(conc_err.exception.code, ApiErrorCode.RATE_LIMITED)
-            self.assertEqual(
-                (conc_err.exception.details or {}).get("reason"),
-                "concurrency_limit",
-            )
-            create_conc_mock.assert_not_awaited()
 
     async def test_settle_scheduled_run_with_retry_defers_follow_up_on_db_error(
         self,

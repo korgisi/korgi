@@ -13,7 +13,7 @@ from collections import deque
 from collections.abc import Callable
 
 DEFAULT_RUN_RATE_LIMIT_PER_MINUTE = 30
-DEFAULT_MAX_CONCURRENT_RUNS = 5
+DEFAULT_MAX_CONCURRENT_RUNS = 12
 WINDOW_SECONDS = 60.0
 MAX_TRACKED_KEYS = 10_000
 

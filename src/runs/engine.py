@@ -25,7 +25,7 @@ import contextvars
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic_ai import DeferredToolResults
@@ -51,10 +51,12 @@ from src.domain.chat_run.models import (
     RUN_INTERRUPTED,
     RUN_RUNNING,
     RUN_WAITING_INPUT,
+    STOP_USER_ABORT,
     TRIGGER_GOAL,
     TRIGGER_SCHEDULED,
     ChatBusyError,
     DuplicateMessageIdError,
+    RunStart,
 )
 from src.domain.chat_run.repository import ChatRunRepository
 from src.domain.goal.models import GOAL_ACTIVE
@@ -86,8 +88,19 @@ from src.runs.models import (
     StartResult,
     UserMessage,
 )
+from src.runs.slots import (
+    DEFAULT_INTERACTIVE_HEADROOM,
+    PRIORITY_INTERACTIVE,
+    RunSlotLimiter,
+    run_priority_for_job,
+)
 from src.workflow import workflow_sse_source
-from src.workflow.events import queued_message_chunk
+from src.workflow.events import (
+    goal_status_chunk,
+    queued_message_chunk,
+    run_status_chunk,
+)
+from src.workflow.goal_run import settle_goal_segment
 from src.workflow.faults import (
     AFTER_ANSWER_COMMIT,
     AFTER_RESUME_COMMIT,
@@ -135,10 +148,14 @@ class RunEngine:
         source: RunSource = workflow_sse_source,
         faults: FaultInjector = NO_FAULTS,
         max_concurrent_runs: int | None = None,
+        interactive_headroom: int = DEFAULT_INTERACTIVE_HEADROOM,
     ) -> None:
         self._source = source
         self._faults = faults
-        self._max_concurrent_runs = max_concurrent_runs
+        self._slots = RunSlotLimiter(
+            max_concurrent=max_concurrent_runs,
+            interactive_headroom=interactive_headroom,
+        )
         self._by_chat: dict[str, ActiveRun] = {}
         self._by_id: dict[str, ActiveRun] = {}
         self._settling: set[asyncio.Task[None]] = set()
@@ -220,12 +237,12 @@ class RunEngine:
             for cid in unique_ids:
                 self._reserved_chats.discard(cid)
 
+    @property
+    def slots(self) -> RunSlotLimiter:
+        return self._slots
+
     def active_runs(self) -> Iterable[ActiveRun]:
         return list(self._by_id.values())
-
-    def _at_concurrency_cap(self, job_cap: int | None = None) -> bool:
-        cap = job_cap if job_cap is not None else self._max_concurrent_runs
-        return cap is not None and cap > 0 and len(self._by_id) >= cap
 
     async def recover(self) -> list[str]:
         """Mark runs a previous process left `running` as `interrupted`,
@@ -288,9 +305,6 @@ class RunEngine:
                     or self._by_chat.get(job.chat_id) is not None
                 ):
                     continue
-
-            if self._at_concurrency_cap(job.max_concurrent_runs):
-                return StartResult("concurrency_limit")
 
             run = ActiveRun(
                 id=job.id,
@@ -915,10 +929,6 @@ class RunEngine:
 
             eligible_ids = [req.id for req in eligible_questions]
 
-        if self._at_concurrency_cap(job.max_concurrent_runs):
-            if job.from_queue:
-                await self._restore_starting_row(job.id, job.chat_id)
-            return StartResult("concurrency_limit")
         chat = await ChatRepository.get_chat(job.chat_id)
         if chat is None or chat.user_id != job.user_id:
             if job.from_queue:
@@ -1144,7 +1154,6 @@ class RunEngine:
                     self._interrupt_event.is_set()
                     or chat_id in self._reserved_chats
                     or self._by_chat.get(chat_id) is not None
-                    or self._at_concurrency_cap()
                 ):
                     return None
 
@@ -1302,6 +1311,46 @@ class RunEngine:
         finally:
             await self._finish(run, job, outcome)
 
+    async def _abort_queued_run(
+        self,
+        run: ActiveRun,
+        *,
+        goal_id: str | None,
+        incognito: bool,
+        activate_waiting_goal: bool = False,
+    ) -> None:
+        """Abort a run stopped before acquiring a slot, settling its goal when present."""
+        await ChatRunRepository.abort_unstarted(run.id)
+        run.broadcaster.publish(
+            run_status_chunk(
+                run_id=run.id,
+                status=RUN_ABORTED,
+                stop_reason=STOP_USER_ABORT,
+            )
+        )
+        if goal_id is None:
+            return
+        if activate_waiting_goal:
+            resumed_goal = await GoalRepository.mark_active_from_waiting(goal_id)
+            if resumed_goal is not None:
+                publish_goal_updated(run.user_id, serialize_goal(resumed_goal))
+        run_rows = await MessageRepository.list_run_rows(run.id)
+        stored_steps = rows_to_model_messages(
+            [row for row in run_rows if row.seq > 0]
+        )
+        updated_goal, _ = await settle_goal_segment(
+            goal_id,
+            run.id,
+            run_status=RUN_ABORTED,
+            stop_reason=STOP_USER_ABORT,
+            messages=stored_steps,
+            incognito=incognito,
+        )
+        if updated_goal is not None:
+            run.broadcaster.publish(
+                goal_status_chunk(goal=serialize_goal(updated_goal), run_id=run.id)
+            )
+
     async def _drive(self, run: ActiveRun, job: RunJob) -> RunOutcome:
         admitted = await admit_run(job)
         if isinstance(admitted, Rejected):
@@ -1309,43 +1358,119 @@ class RunEngine:
                 run.broadcaster.publish(chunk)
             return RunOutcome("rejected", admitted.reason)
 
-        publish_run_status(job.user_id, job.chat_id, run.id, "running")
         user_message = job.user_message
-        extra_kwargs: dict = {
-            "steer_event": run.steer_event,
-            "on_run_started": run.ready.set,
-            "enqueue_bot_handoff": self.enqueue_bot_handoff,
-        }
-        if job.limits is not None:
-            extra_kwargs["limits"] = job.limits
-        if job.goal_id is not None:
-            extra_kwargs["goal_id"] = job.goal_id
-        if admitted.bot_id is not None:
-            extra_kwargs["bot_id"] = admitted.bot_id
-            extra_kwargs["bot_name"] = admitted.bot_name
-            extra_kwargs["bot_persona"] = admitted.bot_persona
-        if job.client_capabilities:
-            extra_kwargs["client_capabilities"] = job.client_capabilities
-        async for chunk in self._source(
-            stream_id=run.id,
-            prompt=admitted.prompt,
-            thread_id=job.chat_id,
-            user_id=job.user_id,
-            user_message_parts=user_message.parts if user_message else None,
-            user_message_role=user_message.role if user_message else "user",
-            assistant_message_id=job.assistant_message_id,
-            incognito=admitted.incognito,
-            timezone=job.timezone,
-            chat_model=admitted.chat_model,
-            trigger=RUN_TRIGGERS[job.kind],
-            abort_event=run.abort_event,
-            interrupt_event=self._interrupt_event,
-            faults=self._faults,
-            **extra_kwargs,
-        ):
-            if not run.ready.is_set():
-                run.ready.set()
-            run.broadcaster.publish(chunk)
+        priority = run_priority_for_job(job)
+        acquired = self._slots.try_acquire(priority)
+        started_in_db = False
+        if not acquired:
+            started_at = datetime.now(UTC).replace(tzinfo=None)
+            user_record = build_user_message(
+                message_id=run.id,
+                prompt=admitted.prompt,
+                parts=user_message.parts if user_message else None,
+                role=user_message.role if user_message else "user",
+                is_incognito=admitted.incognito,
+            )
+            try:
+                await ChatRunRepository.start(
+                    RunStart(
+                        id=run.id,
+                        chat_id=job.chat_id,
+                        user_id=job.user_id,
+                        bot_id=admitted.bot_id,
+                        goal_id=job.goal_id,
+                        model=admitted.chat_model,
+                        started_at=started_at,
+                        trigger=RUN_TRIGGERS[job.kind],
+                        user_message=user_record,
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist queued chat run for run_id=%s", run.id
+                )
+                for chunk in error_chunks(RUN_FAILED_TEXT):
+                    run.broadcaster.publish(chunk)
+                return RunOutcome("failed", incognito=admitted.incognito)
+            started_in_db = True
+            run.ready.set()
+            run.broadcaster.publish(run_status_chunk(run_id=run.id, status="queued"))
+            publish_run_status(job.user_id, job.chat_id, run.id, "queued")
+            try:
+                slot_outcome = await self._slots.acquire_wait(
+                    priority,
+                    abort_event=run.abort_event,
+                    interrupt_event=self._interrupt_event,
+                )
+            except asyncio.CancelledError:
+                await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+                raise
+            if slot_outcome == "aborted":
+                await self._abort_queued_run(
+                    run,
+                    goal_id=job.goal_id,
+                    incognito=admitted.incognito,
+                )
+                return RunOutcome("completed", incognito=admitted.incognito)
+            if slot_outcome == "interrupted":
+                await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+                return RunOutcome("completed", incognito=admitted.incognito)
+            acquired = True
+            run.broadcaster.publish(
+                run_status_chunk(run_id=run.id, status=RUN_RUNNING)
+            )
+
+        try:
+            publish_run_status(job.user_id, job.chat_id, run.id, "running")
+            extra_kwargs: dict = {
+                "steer_event": run.steer_event,
+                "on_run_started": run.ready.set,
+                "enqueue_bot_handoff": self.enqueue_bot_handoff,
+            }
+            if started_in_db:
+                extra_kwargs["run_already_started"] = True
+            if job.limits is not None:
+                extra_kwargs["limits"] = job.limits
+            if job.goal_id is not None:
+                extra_kwargs["goal_id"] = job.goal_id
+            if admitted.bot_id is not None:
+                extra_kwargs["bot_id"] = admitted.bot_id
+                extra_kwargs["bot_name"] = admitted.bot_name
+                extra_kwargs["bot_persona"] = admitted.bot_persona
+            if job.client_capabilities:
+                extra_kwargs["client_capabilities"] = job.client_capabilities
+            async for chunk in self._source(
+                stream_id=run.id,
+                prompt=admitted.prompt,
+                thread_id=job.chat_id,
+                user_id=job.user_id,
+                user_message_parts=user_message.parts if user_message else None,
+                user_message_role=user_message.role if user_message else "user",
+                assistant_message_id=job.assistant_message_id,
+                incognito=admitted.incognito,
+                timezone=job.timezone,
+                chat_model=admitted.chat_model,
+                trigger=RUN_TRIGGERS[job.kind],
+                abort_event=run.abort_event,
+                interrupt_event=self._interrupt_event,
+                faults=self._faults,
+                **extra_kwargs,
+            ):
+                if not run.ready.is_set():
+                    run.ready.set()
+                run.broadcaster.publish(chunk)
+        except asyncio.CancelledError:
+            if started_in_db:
+                await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+            raise
+        except Exception as exc:
+            if started_in_db:
+                await ChatRunRepository.mark_failed(
+                    run.id, str(exc) or RUN_FAILED_TEXT
+                )
+            raise
+        finally:
+            self._slots.release()
         return RunOutcome("completed", incognito=admitted.incognito)
 
     async def _execute_resumed(
@@ -1415,65 +1540,103 @@ class RunEngine:
         effective_incognito = (
             bool(chat.is_incognito) if incognito is None else bool(incognito)
         )
-        publish_run_status(run.user_id, run.chat_id, run.id, "running")
-        goal_id = getattr(chat_run, "goal_id", None)
-        if goal_id is not None:
-            resumed_goal = await GoalRepository.mark_active_from_waiting(goal_id)
-            if resumed_goal is not None:
-                publish_goal_updated(run.user_id, serialize_goal(resumed_goal))
-        effective_bot_id = (
-            chat_run.bot_id if chat_run.bot_id is not None else chat.bot_id
-        )
-        bot = (
-            await BotRepository.get_owned(effective_bot_id, run.user_id)
-            if effective_bot_id is not None
-            else None
-        )
-        model = chat_run.model or to_openrouter_model(
-            chat_model_id(
-                chat.model_id or (bot.default_model_id if bot is not None else None)
+        priority = PRIORITY_INTERACTIVE
+        acquired = self._slots.try_acquire(priority)
+        if not acquired:
+            run.broadcaster.publish(run_status_chunk(run_id=run.id, status="queued"))
+            publish_run_status(run.user_id, run.chat_id, run.id, "queued")
+            try:
+                slot_outcome = await self._slots.acquire_wait(
+                    priority,
+                    abort_event=run.abort_event,
+                    interrupt_event=self._interrupt_event,
+                )
+            except asyncio.CancelledError:
+                await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+                raise
+            if slot_outcome == "aborted":
+                await self._abort_queued_run(
+                    run,
+                    goal_id=getattr(chat_run, "goal_id", None),
+                    incognito=effective_incognito,
+                    activate_waiting_goal=True,
+                )
+                return RunOutcome("completed", incognito=effective_incognito)
+            if slot_outcome == "interrupted":
+                await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+                return RunOutcome("completed", incognito=effective_incognito)
+            run.broadcaster.publish(
+                run_status_chunk(run_id=run.id, status=RUN_RUNNING)
             )
-        )
-        extra_kwargs: dict = {
-            "resume": True,
-            "steer_event": run.steer_event,
-            "on_run_started": run.ready.set,
-            "enqueue_bot_handoff": self.enqueue_bot_handoff,
-        }
-        if effective_bot_id is not None:
-            extra_kwargs["bot_id"] = effective_bot_id
-            extra_kwargs["bot_name"] = bot.name if bot is not None else None
-            extra_kwargs["bot_persona"] = bot.persona if bot is not None else None
-        if initial_events:
-            extra_kwargs["initial_events"] = initial_events
-        if deferred_tool_results is not None:
-            extra_kwargs["deferred_tool_results"] = deferred_tool_results
-        if limits is not None:
-            extra_kwargs["limits"] = limits
-        if goal_id is not None:
-            extra_kwargs["goal_id"] = goal_id
-        if client_capabilities:
-            extra_kwargs["client_capabilities"] = tuple(client_capabilities)
-        async for chunk in self._source(
-            stream_id=run.id,
-            prompt="",
-            thread_id=run.chat_id,
-            user_id=run.user_id,
-            user_message_parts=None,
-            user_message_role="user",
-            assistant_message_id=None,
-            incognito=effective_incognito,
-            timezone=timezone,
-            chat_model=model,
-            trigger=chat_run.trigger,
-            abort_event=run.abort_event,
-            interrupt_event=self._interrupt_event,
-            faults=self._faults,
-            **extra_kwargs,
-        ):
-            if not run.ready.is_set():
-                run.ready.set()
-            run.broadcaster.publish(chunk)
+
+        try:
+            publish_run_status(run.user_id, run.chat_id, run.id, "running")
+            goal_id = getattr(chat_run, "goal_id", None)
+            if goal_id is not None:
+                resumed_goal = await GoalRepository.mark_active_from_waiting(goal_id)
+                if resumed_goal is not None:
+                    publish_goal_updated(run.user_id, serialize_goal(resumed_goal))
+            effective_bot_id = (
+                chat_run.bot_id if chat_run.bot_id is not None else chat.bot_id
+            )
+            bot = (
+                await BotRepository.get_owned(effective_bot_id, run.user_id)
+                if effective_bot_id is not None
+                else None
+            )
+            model = chat_run.model or to_openrouter_model(
+                chat_model_id(
+                    chat.model_id or (bot.default_model_id if bot is not None else None)
+                )
+            )
+            extra_kwargs: dict = {
+                "resume": True,
+                "steer_event": run.steer_event,
+                "on_run_started": run.ready.set,
+                "enqueue_bot_handoff": self.enqueue_bot_handoff,
+            }
+            if effective_bot_id is not None:
+                extra_kwargs["bot_id"] = effective_bot_id
+                extra_kwargs["bot_name"] = bot.name if bot is not None else None
+                extra_kwargs["bot_persona"] = bot.persona if bot is not None else None
+            if initial_events:
+                extra_kwargs["initial_events"] = initial_events
+            if deferred_tool_results is not None:
+                extra_kwargs["deferred_tool_results"] = deferred_tool_results
+            if limits is not None:
+                extra_kwargs["limits"] = limits
+            if goal_id is not None:
+                extra_kwargs["goal_id"] = goal_id
+            if client_capabilities:
+                extra_kwargs["client_capabilities"] = tuple(client_capabilities)
+            async for chunk in self._source(
+                stream_id=run.id,
+                prompt="",
+                thread_id=run.chat_id,
+                user_id=run.user_id,
+                user_message_parts=None,
+                user_message_role="user",
+                assistant_message_id=None,
+                incognito=effective_incognito,
+                timezone=timezone,
+                chat_model=model,
+                trigger=chat_run.trigger,
+                abort_event=run.abort_event,
+                interrupt_event=self._interrupt_event,
+                faults=self._faults,
+                **extra_kwargs,
+            ):
+                if not run.ready.is_set():
+                    run.ready.set()
+                run.broadcaster.publish(chunk)
+        except asyncio.CancelledError:
+            await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+            raise
+        except Exception as exc:
+            await ChatRunRepository.mark_failed(run.id, str(exc) or RUN_FAILED_TEXT)
+            raise
+        finally:
+            self._slots.release()
         return RunOutcome("completed", incognito=effective_incognito)
 
     async def _cancel_pending_bot_handoffs(
@@ -1563,12 +1726,10 @@ class RunEngine:
                 logger.exception(
                     "Failed to drain queued messages for chat %s", run.chat_id
                 )
-        if not self._interrupt_event.is_set() and not self._at_concurrency_cap():
+        if not self._interrupt_event.is_set():
             for other_chat_id in list(self._queued_chats):
                 if other_chat_id == run.chat_id:
                     continue
-                if self._at_concurrency_cap():
-                    break
                 try:
                     await self._advance_chat_queue(other_chat_id)
                 except Exception:
