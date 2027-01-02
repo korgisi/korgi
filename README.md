@@ -1,5 +1,7 @@
 # Korgi
 
+[![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
+
 A self-hosted, single-user personal AI agent with native mobile clients. One Python service runs the `/api/v1` HTTP API, agent step loop, MCP integrations, and Postgres-backed background jobs — bring your own OpenRouter key, Postgres, and S3-compatible storage.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for system design and layer boundaries.
