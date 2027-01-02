@@ -95,7 +95,12 @@ from src.runs.slots import (
     run_priority_for_job,
 )
 from src.workflow import workflow_sse_source
-from src.workflow.events import queued_message_chunk, run_status_chunk
+from src.workflow.events import (
+    goal_status_chunk,
+    queued_message_chunk,
+    run_status_chunk,
+)
+from src.workflow.goal_run import settle_goal_segment
 from src.workflow.faults import (
     AFTER_ANSWER_COMMIT,
     AFTER_RESUME_COMMIT,
@@ -1306,6 +1311,46 @@ class RunEngine:
         finally:
             await self._finish(run, job, outcome)
 
+    async def _abort_queued_run(
+        self,
+        run: ActiveRun,
+        *,
+        goal_id: str | None,
+        incognito: bool,
+        activate_waiting_goal: bool = False,
+    ) -> None:
+        """Abort a run stopped before acquiring a slot, settling its goal when present."""
+        await ChatRunRepository.abort_unstarted(run.id)
+        run.broadcaster.publish(
+            run_status_chunk(
+                run_id=run.id,
+                status=RUN_ABORTED,
+                stop_reason=STOP_USER_ABORT,
+            )
+        )
+        if goal_id is None:
+            return
+        if activate_waiting_goal:
+            resumed_goal = await GoalRepository.mark_active_from_waiting(goal_id)
+            if resumed_goal is not None:
+                publish_goal_updated(run.user_id, serialize_goal(resumed_goal))
+        run_rows = await MessageRepository.list_run_rows(run.id)
+        stored_steps = rows_to_model_messages(
+            [row for row in run_rows if row.seq > 0]
+        )
+        updated_goal, _ = await settle_goal_segment(
+            goal_id,
+            run.id,
+            run_status=RUN_ABORTED,
+            stop_reason=STOP_USER_ABORT,
+            messages=stored_steps,
+            incognito=incognito,
+        )
+        if updated_goal is not None:
+            run.broadcaster.publish(
+                goal_status_chunk(goal=serialize_goal(updated_goal), run_id=run.id)
+            )
+
     async def _drive(self, run: ActiveRun, job: RunJob) -> RunOutcome:
         admitted = await admit_run(job)
         if isinstance(admitted, Rejected):
@@ -1361,13 +1406,10 @@ class RunEngine:
                 await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
                 raise
             if slot_outcome == "aborted":
-                await ChatRunRepository.abort_unstarted(run.id)
-                run.broadcaster.publish(
-                    run_status_chunk(
-                        run_id=run.id,
-                        status=RUN_ABORTED,
-                        stop_reason=STOP_USER_ABORT,
-                    )
+                await self._abort_queued_run(
+                    run,
+                    goal_id=job.goal_id,
+                    incognito=admitted.incognito,
                 )
                 return RunOutcome("completed", incognito=admitted.incognito)
             if slot_outcome == "interrupted":
@@ -1417,6 +1459,16 @@ class RunEngine:
                 if not run.ready.is_set():
                     run.ready.set()
                 run.broadcaster.publish(chunk)
+        except asyncio.CancelledError:
+            if started_in_db:
+                await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+            raise
+        except Exception as exc:
+            if started_in_db:
+                await ChatRunRepository.mark_failed(
+                    run.id, str(exc) or RUN_FAILED_TEXT
+                )
+            raise
         finally:
             self._slots.release()
         return RunOutcome("completed", incognito=admitted.incognito)
@@ -1503,13 +1555,11 @@ class RunEngine:
                 await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
                 raise
             if slot_outcome == "aborted":
-                await ChatRunRepository.abort_unstarted(run.id)
-                run.broadcaster.publish(
-                    run_status_chunk(
-                        run_id=run.id,
-                        status=RUN_ABORTED,
-                        stop_reason=STOP_USER_ABORT,
-                    )
+                await self._abort_queued_run(
+                    run,
+                    goal_id=getattr(chat_run, "goal_id", None),
+                    incognito=effective_incognito,
+                    activate_waiting_goal=True,
                 )
                 return RunOutcome("completed", incognito=effective_incognito)
             if slot_outcome == "interrupted":
@@ -1579,6 +1629,12 @@ class RunEngine:
                 if not run.ready.is_set():
                     run.ready.set()
                 run.broadcaster.publish(chunk)
+        except asyncio.CancelledError:
+            await self._recover_unstarted_running(run.id, INTERRUPTED_ERROR)
+            raise
+        except Exception as exc:
+            await ChatRunRepository.mark_failed(run.id, str(exc) or RUN_FAILED_TEXT)
+            raise
         finally:
             self._slots.release()
         return RunOutcome("completed", incognito=effective_incognito)

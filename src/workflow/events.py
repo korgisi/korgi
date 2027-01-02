@@ -282,13 +282,12 @@ async def emit_todo_list(
     await emit_data(queue, "todo", data)
 
 
-async def emit_goal_status(
-    queue,
+def goal_status_chunk(
     *,
     goal: dict[str, object],
     run_id: str | None = None,
-) -> None:
-    """Stream a `data-goal` part (`id: "goal:<id>"`) carrying the latest goal state."""
+) -> str:
+    """Build a `data-goal` AI-SDK payload string (`id: "goal:<id>"`)."""
     goal_id = str(goal.get("id") or goal.get("goalId") or "")
     data: dict[str, object] = {
         **goal,
@@ -297,7 +296,17 @@ async def emit_goal_status(
     }
     if run_id is not None:
         data["runId"] = run_id
-    await emit_data(queue, "goal", data)
+    return _data_payload("goal", data)
+
+
+async def emit_goal_status(
+    queue,
+    *,
+    goal: dict[str, object],
+    run_id: str | None = None,
+) -> None:
+    """Stream a `data-goal` part (`id: "goal:<id>"`) carrying the latest goal state."""
+    await queue.put(goal_status_chunk(goal=goal, run_id=run_id))
 
 
 async def emit_routine_event(
