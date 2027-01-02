@@ -84,6 +84,7 @@ class TestWorkflowAgents(unittest.TestCase):
                 "artifact_create",
                 "artifact_update",
                 "artifact_read",
+                "create_file",
                 "list_bots",
                 "ask_bot",
                 "hand_off_to_bot",

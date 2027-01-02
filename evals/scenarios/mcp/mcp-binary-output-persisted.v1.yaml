@@ -1,0 +1,31 @@
+id: mcp.binary-output-persisted
+version: 1
+description: MCP tool returning BinaryContent persists it as a generated file, emits data-file events, and returns a compact reference without base64.
+tags: [mcp, attachments, critical]
+prompt: Render a PNG chart for Q1 sales.
+mcp_servers:
+  - slug: charts
+    tools:
+      - name: render_png
+        description: Render a chart as PNG
+        read_only: true
+        binary_result:
+          base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+          media_type: image/png
+turns:
+  - tool_calls:
+      - name: mcp__charts__render_png
+        args: {}
+  - text: "I generated your Q1 chart."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [mcp__charts__render_png]
+  tools_executed: [mcp__charts__render_png]
+  generated_files_count: 1
+  generated_files_media_types: [image/png]
+  file_event_statuses: [transferring, done]
+  tool_returns_contain: ["generated/", "render_png.png", "image/png"]
+  tool_returns_exclude: ["iVBORw0KGgo"]
+  final_text_contains: "Q1 chart"

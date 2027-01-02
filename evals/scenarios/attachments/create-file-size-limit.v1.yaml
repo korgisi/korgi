@@ -1,0 +1,23 @@
+id: attachments.create-file-size-limit
+version: 1
+description: Exceeding max_generated_file_bytes in create_file emits transferring and error data-file events, persists nothing, and returns a structured error without aborting the run.
+tags: [attachments, limits, critical]
+prompt: Save a large text file.
+max_generated_file_bytes: 10
+turns:
+  - tool_calls:
+      - name: create_file
+        args:
+          filename: oversized.txt
+          content: "this content is definitely longer than ten bytes"
+  - text: "That file exceeded the size limit and could not be saved."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [create_file]
+  tools_executed: [create_file]
+  generated_files_count: 0
+  file_event_statuses: [transferring, error]
+  tool_returns_contain: ["exceeds maximum size"]
+  final_text_contains: "size limit"

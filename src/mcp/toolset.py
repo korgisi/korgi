@@ -30,6 +30,7 @@ from src.mcp.helpers import (
     format_mcp_error,
     format_mcp_retry_message,
 )
+from src.mcp.media import persist_mcp_binary_outputs
 from src.mcp.oauth import find_needs_auth_error
 from src.mcp.policy import (
     approved_drift_matches_live,
@@ -558,6 +559,9 @@ class ResilientMcpToolset(WrapperToolset[Any]):
                     "explain the failure to the user."
                 ),
             }
+        result = await persist_mcp_binary_outputs(
+            result, tool_name=name, ctx=ctx, secrets=self._current_secrets()
+        )
         return finalize_mcp_tool_result(
             result,
             tool_name=name,
