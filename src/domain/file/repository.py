@@ -121,6 +121,29 @@ class FileRepository:
             return bool(await session.scalar(select(exists().where(*condition))))
 
     @staticmethod
+    async def get_metadata(
+        s3_key: str, *, chat_id: str | None = None
+    ) -> tuple[str | None, str | None] | None:
+        """Return `(filename, media_type)` for the earliest readable `file` row."""
+        if not s3_key:
+            return None
+        async with session_scope() as session:
+            condition = (
+                (File.s3_key == s3_key, File.chat_id == chat_id)
+                if chat_id is not None
+                else (File.s3_key == s3_key,)
+            )
+            row = (
+                await session.execute(
+                    select(File.filename, File.media_type)
+                    .where(*condition)
+                    .order_by(File.created_at)
+                    .limit(1)
+                )
+            ).first()
+            return (row.filename, row.media_type) if row is not None else None
+
+    @staticmethod
     async def delete_orphaned(
         *,
         cutoff: datetime,

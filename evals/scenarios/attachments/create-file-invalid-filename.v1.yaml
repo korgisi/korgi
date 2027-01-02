@@ -1,0 +1,28 @@
+id: attachments.create-file-invalid-filename
+version: 1
+description: Passing a blank filename to create_file returns a structured failure without aborting the run, and the model retries with a valid name.
+tags: [attachments]
+prompt: Save my notes to a file.
+turns:
+  - tool_calls:
+      - name: create_file
+        args:
+          filename: "   "
+          content: "Hello notes"
+  - tool_calls:
+      - name: create_file
+        args:
+          filename: notes.txt
+          content: "Hello notes"
+  - text: "Saved as notes.txt."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tool_calls: [create_file, create_file]
+  tools_executed: [create_file, create_file]
+  generated_files_count: 1
+  generated_files_media_types: [text/plain]
+  file_event_statuses: [transferring, done]
+  tool_returns_contain: ["filename must not be empty", "notes.txt"]
+  final_text_contains: "notes.txt"

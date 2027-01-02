@@ -1,0 +1,26 @@
+id: attachments.retrieve-docx-opaque-key
+version: 1
+description: Calling retrieve_attachment on an extensionless uploads/{uuid} DOCX key without mime_type resolves media_type from file metadata and extracts text locally without calling the retrieval model.
+tags: [attachments, critical]
+prompt: "Read [ATTACHMENT: uploads/00000000-0000-4000-8000-000000000001 (application/octet-stream)]."
+attachments:
+  uploads/00000000-0000-4000-8000-000000000001:
+    filename: quarterly-memo.docx
+    media_type: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+    docx_paragraphs:
+      - "Q1 Revenue grew 24% year over year."
+turns:
+  - tool_calls:
+      - name: retrieve_attachment
+        args:
+          s3_path: uploads/00000000-0000-4000-8000-000000000001
+          instruction: Extract all text from this document.
+  - text: "Q1 Revenue grew 24% year over year."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [retrieve_attachment]
+  retrieval_models_used: []
+  tool_returns_contain: ["Q1 Revenue grew 24% year over year."]
+  final_text_contains: "24%"

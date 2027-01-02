@@ -19,6 +19,15 @@ ALPHANUMERIC = re.compile(r"[a-z0-9]", re.IGNORECASE)
 # Kept as is by `encodeURIComponent` and allowed by RFC 5987's attr-char;
 # `urllib.parse.quote` already encodes `'()*`, which RFC 5987 excludes.
 RFC_5987_SAFE = "!"
+ACTIVE_CONTENT_TYPES = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "text/xml",
+        "application/xml",
+    }
+)
 
 
 def attachment_disposition(filename: str, fallback: str = "download") -> str:
@@ -29,6 +38,17 @@ def inline_disposition(filename: str, fallback: str = "download") -> str:
     """Browsers still display images and PDFs, and "save as" uses the real
     name. Stored on uploads, whose keys carry no filename."""
     return _disposition("inline", filename, fallback)
+
+
+def storage_disposition(
+    filename: str, content_type: str | None, fallback: str = "download"
+) -> str:
+    """Force `attachment` for active/scriptable markup so opening a signed S3
+    URL never executes HTML/SVG/XML scripts in the storage origin."""
+    base_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if base_type in ACTIVE_CONTENT_TYPES:
+        return attachment_disposition(filename, fallback)
+    return inline_disposition(filename, fallback)
 
 
 def _disposition(kind: str, filename: str, fallback: str) -> str:
