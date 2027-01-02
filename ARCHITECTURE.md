@@ -101,6 +101,7 @@ Files live in one bucket of an S3-compatible service, behind the `Storage` inter
 |--------|-----------|------|
 | `uploads/{uuid}` | `POST /api/v1/files` (`FilesService`), URL attachments in `process_attachments` | user-supplied files |
 | `generated/{uuid}` | tools that write files | files the agent produces |
+| `generated/tool-outputs/{id}` | `spill_tool_output` (`src/core/tool_output_spill.py`) | off-prompt spilled tool/MCP outputs (persisted chats only) |
 
 **`file` rows are the access list.** Client downloads (`FilesService.signed_url`) require a `file` row owned by the user; agent reads (`key_is_readable(key, chat_id=...)` in `src/core/file_access.py`, called by `retrieve_attachment`) allow any key backed by a `file` row in normal chats (single-user server, so regular chats and forks share objects) and pass `chat_id` on incognito runs so an incognito run can only read `file` rows attached to that incognito chat. Never decide access from the key's shape.
 

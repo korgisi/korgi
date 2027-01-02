@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Any
 
 DEFAULT_READ_LINES = 200
 DEFAULT_READ_CHARS = 20_000
+_GREP_TIMEOUT_SECONDS = 1.0
+_NESTED_QUANTIFIER_RE = re.compile(
+    r"\([^)]*[+*?][^)]*\)\s*(?:[+*?]|\{\d+,\d*\})"
+)
 _MAX_SCHEMA_KEYS = 50
 _MAX_HINT_KEYS = 30
 _PATH_TOKEN_RE = re.compile(
@@ -47,6 +52,24 @@ class ReadQueryResult:
     truncated: bool = False
     error: str | None = None
     message: str | None = None
+
+
+def _err(
+    mode: str,
+    total_chars: int,
+    total_lines: int,
+    error: str,
+    message: str,
+) -> ReadQueryResult:
+    return ReadQueryResult(
+        ok=False,
+        content="",
+        mode=mode,
+        total_chars=total_chars,
+        total_lines=total_lines,
+        error=error,
+        message=message,
+    )
 
 
 def _json_type_name(value: Any) -> str:
@@ -122,11 +145,17 @@ def _parse_json_path(path: str) -> list[tuple[str, Any]] | None:
             tokens.append(("key", match.group("sq").replace("\\'", "'")))
         elif match.group("slice") is not None:
             raw_start, raw_stop = match.group("slice").split(":", 1)
-            start = int(raw_start.strip()) if raw_start.strip() else None
-            stop = int(raw_stop.strip()) if raw_stop.strip() else None
+            try:
+                start = int(raw_start.strip()) if raw_start.strip() else None
+                stop = int(raw_stop.strip()) if raw_stop.strip() else None
+            except ValueError:
+                return None
             tokens.append(("slice", (start, stop)))
         elif match.group("idx") is not None:
-            tokens.append(("idx", int(match.group("idx"))))
+            try:
+                tokens.append(("idx", int(match.group("idx"))))
+            except ValueError:
+                return None
     return tokens
 
 
@@ -232,13 +261,14 @@ def slice_lines(
     used = 0
     truncated = False
     end = start
+    mid_line_clipped = False
     for idx in range(start, end_target):
         line = lines[idx]
         add_len = len(line) + (1 if out_lines else 0)
         if used + add_len > max_chars:
             if not out_lines:
                 out_lines.append(line[: max(0, max_chars)])
-                end = idx + 1
+                mid_line_clipped = True
             truncated = True
             break
         out_lines.append(line)
@@ -255,7 +285,7 @@ def slice_lines(
         returned_start=start,
         returned_end=end,
         has_more=has_more,
-        next_offset=end if has_more else None,
+        next_offset=None if mid_line_clipped else (end if has_more else None),
         truncated=truncated,
     )
 
@@ -286,7 +316,8 @@ def slice_chars(
             next_offset=None,
         )
     end = min(total_chars, start + effective_limit)
-    truncated = requested > max_chars and start + requested <= total_chars
+    available = max(0, total_chars - start)
+    truncated = effective_limit < min(requested, available)
     has_more = end < total_chars
     return ReadQueryResult(
         ok=True,
@@ -315,20 +346,34 @@ def grep_text(
     lines = text.splitlines()
     total_lines = len(lines)
     total_chars = len(text)
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        return _err(
+            "grep",
+            total_chars,
+            total_lines,
+            "invalid_regex",
+            f"Regex pattern {pattern!r} contains nested quantifiers; simplify it.",
+        )
     try:
         regex = re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
-        return ReadQueryResult(
-            ok=False,
-            content="",
-            mode="grep",
-            total_chars=total_chars,
-            total_lines=total_lines,
-            error="invalid_regex",
-            message=f"Invalid regex pattern {pattern!r}: {exc}",
+        return _err(
+            "grep", total_chars, total_lines, "invalid_regex", f"Invalid regex pattern {pattern!r}: {exc}"
         )
 
-    match_indices = [idx for idx, line in enumerate(lines) if regex.search(line)]
+    deadline = time.monotonic() + _GREP_TIMEOUT_SECONDS
+    match_indices: list[int] = []
+    for idx, line in enumerate(lines):
+        if idx % 256 == 0 and time.monotonic() > deadline:
+            return _err(
+                "grep",
+                total_chars,
+                total_lines,
+                "grep_timeout",
+                "Regex search exceeded time budget; use a simpler pattern.",
+            )
+        if regex.search(line):
+            match_indices.append(idx)
     total_matches = len(match_indices)
     start_match = max(0, offset)
     max_matches = len(match_indices) if limit is None else max(1, limit)
@@ -357,6 +402,8 @@ def grep_text(
         else:
             ranges.append((lo, hi))
 
+    selected_set = set(selected)
+    emitted_match_lines: set[int] = set()
     out_lines: list[str] = []
     used = 0
     truncated = False
@@ -377,8 +424,6 @@ def grep_text(
                 truncated = True
                 break
             if len(formatted) > remaining_budget:
-                # For a single long line (e.g. minified JSON), center the
-                # excerpt around the first regex match so the hit is visible.
                 hit = regex.search(raw_line)
                 if hit is not None and remaining_budget > len(prefix) + 8:
                     text_budget = remaining_budget - len(prefix)
@@ -394,20 +439,29 @@ def grep_text(
                             start_pos = max(0, end_pos - (text_budget - 2))
                     left_ellipsis = "…" if start_pos > 0 else ""
                     right_ellipsis = "…" if end_pos < len(raw_line) else ""
-                    excerpt = f"{left_ellipsis}{raw_line[start_pos:end_pos]}{right_ellipsis}"
+                    excerpt = (
+                        f"{left_ellipsis}{raw_line[start_pos:end_pos]}{right_ellipsis}"
+                    )
                     out_lines.append(f"{prefix}{excerpt}")
+                    if line_idx in selected_set:
+                        emitted_match_lines.add(line_idx)
                     truncated = True
                     break
                 if not out_lines:
                     out_lines.append(formatted[: max(0, max_chars)])
+                    if line_idx in selected_set:
+                        emitted_match_lines.add(line_idx)
                 truncated = True
                 break
             out_lines.append(formatted)
             used += len(formatted) + (1 if len(out_lines) > 1 else 0)
+            if line_idx in selected_set:
+                emitted_match_lines.add(line_idx)
         if truncated:
             break
 
-    end_match = start_match + len(selected)
+    emitted_count = sum(1 for idx in selected if idx in emitted_match_lines)
+    end_match = start_match + emitted_count
     has_more = end_match < total_matches or truncated
     return ReadQueryResult(
         ok=True,
@@ -451,25 +505,21 @@ def query_tool_output(
         try:
             parsed = json.loads(text)
         except ValueError as exc:
-            return ReadQueryResult(
-                ok=False,
-                content="",
-                mode="json_path",
-                total_chars=total_chars,
-                total_lines=total_lines,
-                error="not_json",
-                message=f"Tool output is not valid JSON: {exc}",
+            return _err(
+                "json_path",
+                total_chars,
+                total_lines,
+                "not_json",
+                f"Tool output is not valid JSON: {exc}",
             )
         ok, value, err_code, err_msg = evaluate_json_path(parsed, json_path)
         if not ok:
-            return ReadQueryResult(
-                ok=False,
-                content="",
-                mode="json_path",
-                total_chars=total_chars,
-                total_lines=total_lines,
-                error=err_code,
-                message=err_msg,
+            return _err(
+                "json_path",
+                total_chars,
+                total_lines,
+                err_code or "invalid_json_path",
+                err_msg or "Invalid json_path.",
             )
         json_type = _json_type_name(value)
         json_keys = (
@@ -480,7 +530,7 @@ def query_tool_output(
         json_length = len(value) if isinstance(value, (list, dict)) else None
         rendered = _serialize_json_value(value)
         if grep is not None:
-            grep_res = grep_text(
+            sub = grep_text(
                 rendered,
                 grep,
                 context_lines=context_lines,
@@ -488,26 +538,8 @@ def query_tool_output(
                 limit=limit,
                 max_chars=effective_max,
             )
-            return ReadQueryResult(
-                ok=grep_res.ok,
-                content=grep_res.content,
-                mode="json_path",
-                total_chars=total_chars,
-                total_lines=total_lines,
-                returned_start=grep_res.returned_start,
-                returned_end=grep_res.returned_end,
-                has_more=grep_res.has_more,
-                next_offset=grep_res.next_offset,
-                match_count=grep_res.match_count,
-                json_type=json_type,
-                json_keys=json_keys,
-                json_length=json_length,
-                truncated=grep_res.truncated,
-                error=grep_res.error,
-                message=grep_res.message,
-            )
-        if offset > 0 or limit is not None:
-            win_res = (
+        elif offset > 0 or limit is not None or len(rendered) > effective_max:
+            sub = (
                 slice_chars(
                     rendered, offset=offset, limit=limit, max_chars=effective_max
                 )
@@ -516,36 +548,26 @@ def query_tool_output(
                     rendered, offset=offset, limit=limit, max_chars=effective_max
                 )
             )
-            return ReadQueryResult(
+        else:
+            sub = ReadQueryResult(
                 ok=True,
-                content=win_res.content,
+                content=rendered,
                 mode="json_path",
                 total_chars=total_chars,
                 total_lines=total_lines,
-                returned_start=win_res.returned_start,
-                returned_end=win_res.returned_end,
-                has_more=win_res.has_more,
-                next_offset=win_res.next_offset,
-                json_type=json_type,
-                json_keys=json_keys,
-                json_length=json_length,
-                truncated=win_res.truncated,
+                returned_start=0,
+                returned_end=(
+                    len(rendered) if unit == "chars" else len(rendered.splitlines())
+                ),
             )
-        truncated = len(rendered) > effective_max
-        return ReadQueryResult(
-            ok=True,
-            content=rendered[:effective_max] if truncated else rendered,
+        return replace(
+            sub,
             mode="json_path",
             total_chars=total_chars,
             total_lines=total_lines,
-            returned_start=0,
-            returned_end=effective_max if truncated else len(rendered),
-            has_more=truncated,
-            next_offset=effective_max if truncated else None,
             json_type=json_type,
             json_keys=json_keys,
             json_length=json_length,
-            truncated=truncated,
         )
 
     if grep is not None:

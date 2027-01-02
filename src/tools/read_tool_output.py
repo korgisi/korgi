@@ -160,54 +160,68 @@ async def read_tool_output(
         if getattr(ctx.deps, "tool_output_max_chars", None) is not None
         else default_compaction_limits().tool_output_max_chars
     )
-    # Reserve room for the JSON response envelope, JSON escaping of quotes, and
-    # optional `<untrusted_data>` wrapper so the returned payload stays within
-    # `configured_max` without being re-truncated by the step loop.
     headroom = min(_ENVELOPE_HEADROOM_CHARS, max(0, configured_max // 2))
     effective_max = max(1, configured_max - headroom)
     if entry.is_untrusted and configured_max < 4_000:
         effective_max = max(1, min(effective_max, (configured_max - 420) // 2))
 
-    result = query_tool_output(
-        entry.text,
-        offset=offset,
-        limit=limit,
-        unit=unit,
-        grep=grep,
-        context_lines=context_lines,
-        json_path=json_path,
-        max_chars=effective_max,
-    )
-    if not result.ok:
-        return ReadToolOutputError(
-            error=result.error or "read_failed",
-            message=result.message or "Failed to read tool output.",
+    # Re-budget against the complete serialized + framed response so the outer
+    # step loop never clips content past the returned pagination cursor.
+    response: ReadToolOutputSuccess | None = None
+    for _ in range(4):
+        result = query_tool_output(
+            entry.text,
+            offset=offset,
+            limit=limit,
+            unit=unit,
+            grep=grep,
+            context_lines=context_lines,
+            json_path=json_path,
+            max_chars=effective_max,
         )
+        if not result.ok:
+            err_msg = result.message or "Failed to read tool output."
+            if entry.is_untrusted and result.error == "json_path_not_found":
+                err_msg = (
+                    "Requested json_path was not found in the untrusted JSON output. "
+                    "Call read_tool_output with json_path='$' to inspect available keys."
+                )
+            return ReadToolOutputError(
+                error=result.error or "read_failed",
+                message=err_msg,
+            )
 
-    content = (
-        frame_untrusted_text(
-            result.content,
-            source="tool_output",
-            label=entry.tool_name or "tool_output",
+        content = (
+            frame_untrusted_text(
+                result.content,
+                source="tool_output",
+                label=entry.tool_name or "tool_output",
+            )
+            if entry.is_untrusted
+            else result.content
         )
-        if entry.is_untrusted
-        else result.content
-    )
-    return ReadToolOutputSuccess(
-        tool_output_id=entry.tool_output_id,
-        tool_call_id=entry.tool_call_id or cleaned_call_id,
-        tool_name=entry.tool_name,
-        mode=result.mode,
-        content=content,
-        total_chars=result.total_chars,
-        total_lines=result.total_lines,
-        returned_start=result.returned_start,
-        returned_end=result.returned_end,
-        has_more=result.has_more,
-        next_offset=result.next_offset,
-        match_count=result.match_count,
-        json_type=result.json_type,
-        json_keys=result.json_keys,
-        json_length=result.json_length,
-        truncated=result.truncated,
-    )
+        response = ReadToolOutputSuccess(
+            tool_output_id=entry.tool_output_id,
+            tool_call_id=entry.tool_call_id or cleaned_call_id,
+            tool_name=entry.tool_name,
+            mode=result.mode,
+            content=content,
+            total_chars=result.total_chars,
+            total_lines=result.total_lines,
+            returned_start=result.returned_start,
+            returned_end=result.returned_end,
+            has_more=result.has_more,
+            next_offset=result.next_offset,
+            match_count=result.match_count,
+            json_type=result.json_type,
+            json_keys=None if entry.is_untrusted else result.json_keys,
+            json_length=result.json_length,
+            truncated=result.truncated,
+        )
+        serialized_len = len(response.model_dump_json())
+        if serialized_len <= configured_max or effective_max <= 1:
+            break
+        overshoot = serialized_len - configured_max
+        effective_max = max(1, effective_max - overshoot - 32)
+    assert response is not None
+    return response

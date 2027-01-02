@@ -10,6 +10,7 @@ never touch Postgres or S3 and keep spilled outputs strictly in a per-run
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -189,7 +190,7 @@ def inspect_json_shape(text: str) -> tuple[bool, tuple[str, ...], int | None]:
         return False, (), None
     try:
         parsed = json.loads(stripped)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False, (), None
     if isinstance(parsed, dict):
         keys = tuple(str(k) for k in list(parsed.keys())[:_MAX_SHAPE_KEYS])
@@ -200,12 +201,13 @@ def inspect_json_shape(text: str) -> tuple[bool, tuple[str, ...], int | None]:
 
 
 def _shape_hint(entry: SpilledToolOutput) -> str:
+    # Keep attacker-controlled JSON key names out of the trusted spill pointer;
+    # callers can inspect keys safely inside `<untrusted_data>` via json_path="$".
     if not entry.is_json:
         return ""
     if entry.top_level_keys:
-        shown = ", ".join(entry.top_level_keys[:8])
-        suffix = ", ..." if len(entry.top_level_keys) > 8 else ""
-        return f", json keys=[{shown}{suffix}]"
+        suffix = "+" if len(entry.top_level_keys) >= _MAX_SHAPE_KEYS else ""
+        return f", json object ({len(entry.top_level_keys)}{suffix} keys)"
     if entry.json_array_len is not None:
         return f", json array len={entry.json_array_len}"
     return ", json"
@@ -308,6 +310,7 @@ async def spill_tool_output(
     buffer: ToolOutputSpillBuffer | None,
     is_untrusted: bool = False,
     extra_secrets: Iterable[str] = (),
+    persist_timeout_seconds: float | None = None,
 ) -> SpilledToolOutput:
     """Scrub secrets, cap at the spill ceiling, and store a tool output off-prompt.
 
@@ -334,19 +337,23 @@ async def spill_tool_output(
         )
         try:
             storage = get_storage()
-            await storage.put(
-                candidate_key,
-                body_bytes,
-                content_type=media_type,
-            )
-            await FileRepository.create(
-                s3_key=candidate_key,
-                user_id=user_id,
-                chat_id=chat_id,
-                filename=filename,
-                media_type=media_type,
-                size_bytes=len(body_bytes),
-            )
+            async with asyncio.timeout(persist_timeout_seconds):
+                # Create an unattached `file` row first so a failed upload or
+                # attach leaves no untracked S3 orphan for `file-cleanup`.
+                file_row_id = await FileRepository.create(
+                    s3_key=candidate_key,
+                    user_id=user_id,
+                    chat_id=None,
+                    filename=filename,
+                    media_type=media_type,
+                    size_bytes=len(body_bytes),
+                )
+                await storage.put(
+                    candidate_key,
+                    body_bytes,
+                    content_type=media_type,
+                )
+                await FileRepository.attach(file_row_id, chat_id=chat_id)
             s3_key = candidate_key
         except RuntimeError:
             logger.debug(
@@ -396,12 +403,14 @@ async def _load_spilled_from_storage(
         )
         return None
     text = raw_bytes.decode("utf-8", errors="replace")
+    # Conservatively treat storage-loaded spills with unknown origin as untrusted
+    # so reloaded MCP outputs never lose `<untrusted_data>` framing across turns.
     return _build_entry(
         tool_output_id=tool_output_id,
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         text=text,
-        is_untrusted=is_untrusted_tool(tool_name),
+        is_untrusted=True if tool_name is None else is_untrusted_tool(tool_name),
         s3_key=s3_key,
     )
 
@@ -415,10 +424,13 @@ async def resolve_tool_output(
     tool_output_id: str | None = None,
 ) -> SpilledToolOutput | None:
     """Resolve a spilled or historical tool output strictly scoped to `chat_id`."""
+    pruned_fallback: SpilledToolOutput | None = None
     if buffer is not None:
         cached = buffer.get(tool_call_id=tool_call_id, tool_output_id=tool_output_id)
         if cached is not None:
-            return cached
+            if incognito or not cached.tool_output_id.startswith("pruned-"):
+                return cached
+            pruned_fallback = cached
 
     if incognito:
         return None
@@ -444,7 +456,7 @@ async def resolve_tool_output(
             )
 
     if not tool_call_id:
-        return None
+        return pruned_fallback
 
     try:
         s3_key = await FileRepository.find_tool_output_key(
@@ -468,6 +480,9 @@ async def resolve_tool_output(
         )
         if loaded is not None:
             return loaded
+
+    if pruned_fallback is not None:
+        return pruned_fallback
 
     try:
         found = await MessageRepository.find_tool_return_in_chat(

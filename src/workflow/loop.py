@@ -701,6 +701,7 @@ async def run_step_loop(
                             user_id=deps.resource_id,
                             incognito=deps.incognito,
                             buffer=spill_buffer,
+                            persist_timeout_seconds=2.0,
                         )
                         completed_steps.append(bounded_skipped)
                         await persist_now()

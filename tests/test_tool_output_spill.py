@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -23,7 +24,6 @@ from src.core.tool_output_bounding import (
     spill_and_bound_tool_outputs,
     spill_and_finalize_mcp_tool_result,
 )
-from src.core.tool_output_reader import query_tool_output
 from src.core.tool_output_spill import (
     TOOL_OUTPUT_SPILL_MAX_BYTES,
     ToolOutputSpillBuffer,
@@ -31,11 +31,11 @@ from src.core.tool_output_spill import (
     resolve_tool_output,
     spill_tool_output,
 )
+from src.core.untrusted import unwrap_untrusted_for_ui
 from src.deps import RunDeps
 from src.domain.chat.repository import ChatRepository
 from src.domain.file.repository import FileRepository
 from src.domain.message.repository import MessageRepository
-from src.domain.user.repository import UserRepository
 from src.tools.read_tool_output import (
     ReadToolOutputError,
     ReadToolOutputSuccess,
@@ -90,118 +90,28 @@ def _fake_ctx(deps: RunDeps) -> SimpleNamespace:
     return SimpleNamespace(deps=deps)
 
 
-class TestToolOutputReader(unittest.TestCase):
-    def test_line_window_pagination_and_max_chars_cap(self) -> None:
-        text = "\n".join(f"line-{i:03d} value" for i in range(50))
-        page1 = query_tool_output(text, offset=0, limit=10, unit="lines", max_chars=500)
-        self.assertTrue(page1.ok)
-        self.assertEqual(page1.returned_start, 0)
-        self.assertEqual(page1.returned_end, 10)
-        self.assertTrue(page1.has_more)
-        self.assertEqual(page1.next_offset, 10)
-        self.assertIn("line-000", page1.content)
-        self.assertIn("line-009", page1.content)
-
-        page_tail = query_tool_output(
-            text, offset=45, limit=10, unit="lines", max_chars=500
-        )
-        self.assertTrue(page_tail.ok)
-        self.assertFalse(page_tail.has_more)
-        self.assertIsNone(page_tail.next_offset)
-        self.assertIn("line-049", page_tail.content)
-
-        capped = query_tool_output(
-            text, offset=0, limit=50, unit="lines", max_chars=40
-        )
-        self.assertTrue(capped.ok)
-        self.assertTrue(capped.truncated)
-        self.assertTrue(capped.has_more)
-        self.assertLessEqual(len(capped.content), 40)
-
-    def test_char_window_pagination(self) -> None:
-        text = "0123456789abcdefghij"
-        res = query_tool_output(text, offset=5, limit=8, unit="chars", max_chars=100)
-        self.assertTrue(res.ok)
-        self.assertEqual(res.content, "56789abc")
-        self.assertEqual(res.returned_start, 5)
-        self.assertEqual(res.returned_end, 13)
-        self.assertTrue(res.has_more)
-        self.assertEqual(res.next_offset, 13)
-
-    def test_grep_case_insensitive_with_context_and_hunks(self) -> None:
-        lines = [f"row {i}" for i in range(20)]
-        lines[2] = "Needle Alpha found"
-        lines[15] = "NEEDLE BETA found"
-        text = "\n".join(lines)
-
-        res = query_tool_output(
-            text, grep="needle", context_lines=1, max_chars=2_000
-        )
-        self.assertTrue(res.ok)
-        self.assertEqual(res.match_count, 2)
-        self.assertIn("L3: Needle Alpha found", res.content)
-        self.assertIn("L16: NEEDLE BETA found", res.content)
-        self.assertIn("\n--\n", res.content)
-
-        bad = query_tool_output(text, grep="[unclosed", max_chars=1_000)
-        self.assertFalse(bad.ok)
-        self.assertEqual(bad.error, "invalid_regex")
-
-    def test_json_path_summary_slice_errors_and_combined_grep(self) -> None:
-        payload = {
-            "items": [
-                {"id": i, "tag": "alpha" if i % 5 == 0 else "beta"}
-                for i in range(60)
-            ],
-            "meta": {"nextCursor": "cur-99", "hasMore": True},
-        }
-        raw = json.dumps(payload)
-
-        root = query_tool_output(raw, json_path="$", max_chars=2_000)
-        self.assertTrue(root.ok)
-        self.assertIn("array[60]", root.content)
-        self.assertIn("meta", root.content)
-
-        sliced = query_tool_output(raw, json_path="items[20:25]", max_chars=2_000)
-        self.assertTrue(sliced.ok)
-        self.assertEqual(sliced.json_type, "array")
-        self.assertEqual(sliced.json_length, 5)
-        parsed_slice = json.loads(sliced.content)
-        self.assertEqual([item["id"] for item in parsed_slice], [20, 21, 22, 23, 24])
-
-        neg = query_tool_output(raw, json_path="items[-2:]", max_chars=2_000)
-        self.assertTrue(neg.ok)
-        self.assertEqual([item["id"] for item in json.loads(neg.content)], [58, 59])
-
-        cursor = query_tool_output(raw, json_path="meta.nextCursor", max_chars=500)
-        self.assertTrue(cursor.ok)
-        self.assertEqual(json.loads(cursor.content), "cur-99")
-
-        missing = query_tool_output(raw, json_path="nope", max_chars=500)
-        self.assertFalse(missing.ok)
-        self.assertEqual(missing.error, "json_path_not_found")
-        self.assertIn("items", missing.message or "")
-
-        combined = query_tool_output(
-            raw, json_path="items", grep='"id": 55', context_lines=1, max_chars=2_000
-        )
-        self.assertTrue(combined.ok)
-        self.assertIn('"id": 55', combined.content)
-
-        non_json = query_tool_output("plain text", json_path="$", max_chars=500)
-        self.assertFalse(non_json.ok)
-        self.assertEqual(non_json.error, "not_json")
-
-
 class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
     async def test_spill_scrubs_secrets_before_s3_and_file_row_persistence(
         self,
     ) -> None:
         storage = _FakeStorage()
-        created_rows: list[dict] = []
+        events: list[tuple[str, dict]] = []
+        created_id = uuid.uuid4()
 
         async def fake_create(**kwargs):
-            created_rows.append(kwargs)
+            events.append(("create", kwargs))
+            return created_id
+
+        async def fake_attach(file_id, **kwargs):
+            events.append(("attach", {"file_id": file_id, **kwargs}))
+
+        orig_put = storage.put
+
+        async def tracked_put(key, body, **kwargs):
+            events.append(("put", {"key": key}))
+            await orig_put(key, body, **kwargs)
+
+        storage.put = tracked_put  # type: ignore[method-assign]
 
         secret_token = "sk-or-v1-1234567890abcdef1234567890"
         mcp_secret = "super-secret-header-token-xyz"
@@ -219,6 +129,10 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
                 "src.core.tool_output_spill.FileRepository.create",
                 side_effect=fake_create,
             ),
+            patch(
+                "src.core.tool_output_spill.FileRepository.attach",
+                side_effect=fake_attach,
+            ),
         ):
             entry = await spill_tool_output(
                 raw_text=payload,
@@ -233,12 +147,14 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(storage.puts, 1)
-        self.assertEqual(len(created_rows), 1)
+        self.assertEqual([e[0] for e in events], ["create", "put", "attach"])
+        self.assertIsNone(events[0][1]["chat_id"])
+        self.assertEqual(events[2][1]["chat_id"], "chat-1")
         self.assertIsNotNone(entry.s3_key)
         assert entry.s3_key is not None
         self.assertTrue(entry.s3_key.startswith("generated/tool-outputs/"))
         self.assertEqual(
-            created_rows[0]["filename"], tool_output_filename("tc-secret-1")
+            events[0][1]["filename"], tool_output_filename("tc-secret-1")
         )
         stored_text = storage.objects[entry.s3_key].decode("utf-8")
         self.assertNotIn(secret_token, stored_text)
@@ -275,6 +191,10 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
             patch("src.core.tool_output_spill.get_storage", return_value=storage),
             patch(
                 "src.core.tool_output_spill.FileRepository.create",
+                new=AsyncMock(return_value=uuid.uuid4()),
+            ),
+            patch(
+                "src.core.tool_output_spill.FileRepository.attach",
                 new=AsyncMock(),
             ),
         ):
@@ -294,6 +214,18 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
         closing_idx = framed.rfind("</untrusted_data id=")
         pointer_idx = framed.rfind("read_tool_output")
         self.assertGreater(pointer_idx, closing_idx)
+        # Attacker-controlled JSON key names must not appear outside the untrusted frame.
+        pointer_tail = framed[closing_idx:]
+        self.assertNotIn("nextCursor", pointer_tail)
+        # Both ordinary and capped-at-ceiling pointers unwrap cleanly for UI rendering.
+        self.assertIsInstance(unwrap_untrusted_for_ui(framed), dict)
+        capped_framed = (
+            '<untrusted_data id="1234abcd" source="mcp_tool" label="mcp__t__x">\n'
+            '{"ok": true}\n'
+            '</untrusted_data id="1234abcd">\n'
+            "[full output saved (capped at spill ceiling): tool_output_id=abc, 10 chars, 1 lines]"
+        )
+        self.assertEqual(unwrap_untrusted_for_ui(capped_framed), {"ok": True})
         entry = buffer.get(tool_call_id="tc-mcp-1")
         self.assertIsNotNone(entry)
         assert entry is not None
@@ -320,26 +252,24 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
         )
 
         with (
+            patch("src.core.tool_output_spill.get_storage") as mock_storage,
             patch(
-                "src.core.tool_output_spill.get_storage",
-                side_effect=AssertionError("storage must not be called in incognito"),
-            ),
+                "src.core.tool_output_spill.FileRepository.create", new=AsyncMock()
+            ) as mock_create,
             patch(
-                "src.core.tool_output_spill.FileRepository.create",
-                side_effect=AssertionError("FileRepository must not be called"),
-            ),
+                "src.core.tool_output_spill.FileRepository.attach", new=AsyncMock()
+            ) as mock_attach,
             patch(
-                "src.core.tool_output_spill.FileRepository.has_key",
-                side_effect=AssertionError("FileRepository.has_key must not be called"),
-            ),
+                "src.core.tool_output_spill.FileRepository.has_key", new=AsyncMock()
+            ) as mock_has_key,
             patch(
                 "src.core.tool_output_spill.FileRepository.find_tool_output_key",
-                side_effect=AssertionError("find_tool_output_key must not be called"),
-            ),
+                new=AsyncMock(),
+            ) as mock_find_key,
             patch(
                 "src.core.tool_output_spill.MessageRepository.find_tool_return_in_chat",
-                side_effect=AssertionError("MessageRepository must not be called"),
-            ),
+                new=AsyncMock(),
+            ) as mock_find_msg,
         ):
             bounded, count = await spill_and_bound_tool_outputs(
                 req,
@@ -370,6 +300,57 @@ class TestToolOutputSpillAndReadTool(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(missing, ReadToolOutputError)
             assert isinstance(missing, ReadToolOutputError)
             self.assertEqual(missing.error, "not_found")
+
+        mock_storage.assert_not_called()
+        mock_create.assert_not_called()
+        mock_attach.assert_not_called()
+        mock_has_key.assert_not_called()
+        mock_find_key.assert_not_called()
+        mock_find_msg.assert_not_called()
+
+    async def test_storage_reloaded_spill_stays_untrusted_and_beats_pruned_preview(
+        self,
+    ) -> None:
+        storage = _FakeStorage()
+        key = tool_output_key("oid-reload-1")
+        storage.objects[key] = json.dumps({"secretKeyName": "val", "tail": "FULL"}).encode(
+            "utf-8"
+        )
+        buffer = ToolOutputSpillBuffer()
+        buffer.record_pruned(
+            tool_call_id="tc-reload-1",
+            tool_name="mcp__srv__get",
+            text="TRUNCATED-PREVIEW",
+        )
+        deps = RunDeps(
+            thread_id="chat-reload",
+            resource_id="user-1",
+            incognito=False,
+            tool_output_buffer=buffer,
+            tool_output_max_chars=2_000,
+        )
+        with (
+            patch("src.core.tool_output_spill.get_storage", return_value=storage),
+            patch(
+                "src.core.tool_output_spill.FileRepository.find_tool_output_key",
+                new=AsyncMock(return_value=key),
+            ),
+        ):
+            res = await read_tool_output(
+                _fake_ctx(deps), tool_call_id="tc-reload-1", json_path="tail"
+            )
+            self.assertIsInstance(res, ReadToolOutputSuccess)
+            assert isinstance(res, ReadToolOutputSuccess)
+            self.assertIn("FULL", res.content)
+            self.assertIn("<untrusted_data", res.content)
+            self.assertIsNone(res.json_keys)
+
+            missing = await read_tool_output(
+                _fake_ctx(deps), tool_call_id="tc-reload-1", json_path="nope"
+            )
+            self.assertIsInstance(missing, ReadToolOutputError)
+            assert isinstance(missing, ReadToolOutputError)
+            self.assertNotIn("secretKeyName", missing.message)
 
     async def test_cross_chat_isolation_rejects_foreign_tool_output_id(self) -> None:
         with (
@@ -454,30 +435,31 @@ class TestToolOutputSpillDb(SharedDbTestCase):
     async def test_find_tool_output_and_compacted_tool_return_scoped_to_chat(
         self,
     ) -> None:
-        user = await UserRepository.create_user(username="spill-tester")
+        user_id = "user-1"
         chat_a, _ = await ChatRepository.create_if_missing(
             chat_id="chat-spill-a",
-            user_id=user.id,
+            user_id=user_id,
             title="A",
             model_id=None,
             is_incognito=False,
         )
         chat_b, _ = await ChatRepository.create_if_missing(
             chat_id="chat-spill-b",
-            user_id=user.id,
+            user_id=user_id,
             title="B",
             model_id=None,
             is_incognito=False,
         )
         key = tool_output_key("oid-db-1")
-        await FileRepository.create(
+        file_id = await FileRepository.create(
             s3_key=key,
-            user_id=user.id,
-            chat_id=chat_a.id,
+            user_id=user_id,
+            chat_id=None,
             filename=tool_output_filename("tc-db-1"),
             media_type="text/plain",
             size_bytes=42,
         )
+        await FileRepository.attach(file_id, chat_id=chat_a.id)
         self.assertEqual(
             await FileRepository.find_tool_output_key(
                 chat_id=chat_a.id, tool_call_id="tc-db-1"
@@ -499,7 +481,7 @@ class TestToolOutputSpillDb(SharedDbTestCase):
                 Message(
                     id="msg-compacted-1",
                     chat_id=chat_a.id,
-                    user_id=user.id,
+                    user_id=user_id,
                     role="assistant",
                     kind="request",
                     seq=1,

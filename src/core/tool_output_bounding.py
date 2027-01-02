@@ -36,6 +36,7 @@ async def spill_and_bound_tool_outputs(
     user_id: str | None = None,
     incognito: bool = False,
     buffer: ToolOutputSpillBuffer | None = None,
+    persist_timeout_seconds: float | None = None,
 ) -> tuple[ModelRequest, int]:
     """Spill oversized `ToolReturnPart` payloads off-prompt and truncate them
     (plus tool-scoped `RetryPromptPart` payloads) to `max_chars`."""
@@ -91,6 +92,7 @@ async def spill_and_bound_tool_outputs(
                 user_id=user_id,
                 incognito=incognito,
                 buffer=buffer,
+                persist_timeout_seconds=persist_timeout_seconds,
             )
             clipped = attach_spill_pointer(
                 clipped,
@@ -157,7 +159,12 @@ async def spill_and_finalize_mcp_tool_result(
     )
     if can_spill and total_limit > 0:
         raw_text = serialize_tool_content(spill_source)
-        if len(raw_text) > limit:
+        effective_inner_limit = (
+            max(1, total_limit - _FRAME_HEADROOM_CHARS)
+            if total_limit > _FRAME_HEADROOM_CHARS
+            else min(limit, total_limit)
+        )
+        if len(raw_text) > effective_inner_limit:
             spilled_entry = await spill_tool_output(
                 raw_text=raw_text,
                 tool_name=tool_name,

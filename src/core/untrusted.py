@@ -68,7 +68,7 @@ _UI_FRAMED_BLOCK_RE = re.compile(
     r'^<untrusted_data id="([0-9a-f]{8})" source="([^"]+)"(?: label="[^"]*")?>\n'
     r"(.*)\n"
     r'</untrusted_data id="\1">'
-    r"(?:\n\[(?:full output saved|saved): [^\n]*\])?$",
+    r"(?:\n\[(?:full output saved(?:\s+\([^)\n]+\))?|saved): [^\n]*\])?$",
     re.DOTALL,
 )
 _FULLWIDTH_SLASH_RE = re.compile(rf"[{_SLASH}]")

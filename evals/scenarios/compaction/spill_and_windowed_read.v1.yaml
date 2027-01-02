@@ -35,10 +35,9 @@ turns:
       - name: read_tool_output
         args:
           tool_call_id: tc-1-1
-          offset: 0
-          limit: 50
+          offset: 920
+          limit: 120
           unit: chars
-          grep: TAIL_SENTINEL
   - text: "Found TAIL_SENTINEL_WINDOW_99 via read_tool_output."
 expect:
   status: completed
@@ -49,5 +48,5 @@ expect:
     - tool: mcp__docs__fetch_log
       contains: ["read_tool_output"]
     - tool: read_tool_output
-      contains: ["TAIL_SENTINEL_WINDOW_99"]
+      contains: ["TAIL_SENTINEL_WINDOW_99", '"mode":"chars"', '"returned_start":920', '"returned_end":987']
   final_text_contains: "TAIL_SENTINEL_WINDOW_99"
