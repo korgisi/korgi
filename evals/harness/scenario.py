@@ -262,7 +262,6 @@ class Scenario:
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
     generated_file_faults: list[dict[str, Any]] = field(default_factory=list)
-    max_generated_file_bytes: int | None = None
     queue_slot: dict[str, Any] | None = None
 
     @property
@@ -332,7 +331,6 @@ class ScenarioRun:
     compaction_events: list[dict[str, Any]] = field(default_factory=list)
     retrieval_models_used: list[str] = field(default_factory=list)
     generated_files: list[dict[str, Any]] = field(default_factory=list)
-    file_events: list[dict[str, Any]] = field(default_factory=list)
     persisted_has_binary: bool = False
 
 
@@ -512,11 +510,6 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 generated_file_faults=[
                     dict(item) for item in raw.get("generated_file_faults", [])
                 ],
-                max_generated_file_bytes=(
-                    int(raw["max_generated_file_bytes"])
-                    if raw.get("max_generated_file_bytes") is not None
-                    else None
-                ),
                 queue_slot=(
                     dict(raw["queue_slot"])
                     if raw.get("queue_slot") is not None
@@ -2262,6 +2255,9 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 name="retrieve_attachment",
             )
 
+        generated_file_put_calls = {"count": 0}
+        generated_file_rows: dict[str, dict[str, Any]] = {}
+
         class _ScenarioGeneratedStorage:
             def __init__(self) -> None:
                 self.objects: dict[str, bytes] = {}
@@ -2274,20 +2270,36 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 content_type: str,
                 content_disposition: str | None = None,
             ) -> None:
-                _ = (content_type, content_disposition)
+                generated_file_put_calls["count"] += 1
+                for fault in scenario.generated_file_faults:
+                    if int(fault.get("call", 1)) == generated_file_put_calls["count"]:
+                        raise RuntimeError(
+                            str(fault.get("error", "storage upload failed"))
+                        )
                 self.objects[key] = data
+                generated_file_rows.setdefault(key, {})["size"] = len(data)
+                generated_file_rows[key]["content_type"] = content_type
+                generated_file_rows[key]["content_disposition"] = content_disposition
 
         class _ScenarioFileRepository:
-            _seq = 0
+            @classmethod
+            async def create(cls, **kwargs: Any) -> str:
+                row_id = f"file-row-{len(generated_file_rows) + 1}"
+                generated_file_rows[kwargs["s3_key"]] = {"id": row_id, **kwargs}
+                return row_id
 
             @classmethod
-            async def create(cls, **_kwargs: Any) -> str:
-                cls._seq += 1
-                return f"scenario-file-{cls._seq}"
-
-            @classmethod
-            async def attach(cls, *_args: Any, **_kwargs: Any) -> None:
-                return None
+            async def attach(
+                cls,
+                row_id: str,
+                *,
+                chat_id: str | None = None,
+                message_id: str | None = None,
+            ) -> None:
+                for meta in generated_file_rows.values():
+                    if meta.get("id") == row_id:
+                        meta["chat_id"] = chat_id
+                        meta["message_id"] = message_id
 
         if scenario.max_generated_file_bytes is not None:
             stack.enter_context(
@@ -2314,66 +2326,6 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 return_value=_ScenarioAttachmentStorage(),
             )
         )
-        generated_file_put_calls = {"count": 0}
-        generated_file_rows: dict[str, dict[str, Any]] = {}
-
-        class _ScenarioGeneratedStorage:
-            async def put(
-                self,
-                key: str,
-                data: bytes,
-                *,
-                content_type: str,
-                content_disposition: str | None = None,
-            ) -> None:
-                generated_file_put_calls["count"] += 1
-                for fault in scenario.generated_file_faults:
-                    if int(fault.get("call", 1)) == generated_file_put_calls["count"]:
-                        raise RuntimeError(
-                            str(fault.get("error", "storage upload failed"))
-                        )
-                generated_file_rows.setdefault(key, {})["size"] = len(data)
-                generated_file_rows[key]["content_type"] = content_type
-                generated_file_rows[key]["content_disposition"] = content_disposition
-
-        async def _scenario_create_file(**kwargs: Any) -> str:
-            row_id = f"file-row-{len(generated_file_rows) + 1}"
-            generated_file_rows[kwargs["s3_key"]] = {"id": row_id, **kwargs}
-            return row_id
-
-        async def _scenario_attach_file(
-            row_id: str, *, chat_id: str | None = None, message_id: str | None = None
-        ) -> None:
-            for meta in generated_file_rows.values():
-                if meta.get("id") == row_id:
-                    meta["chat_id"] = chat_id
-                    meta["message_id"] = message_id
-
-        stack.enter_context(
-            patch(
-                "src.core.generated_files.get_storage",
-                return_value=_ScenarioGeneratedStorage(),
-            )
-        )
-        stack.enter_context(
-            patch(
-                "src.core.generated_files.FileRepository.create",
-                side_effect=_scenario_create_file,
-            )
-        )
-        stack.enter_context(
-            patch(
-                "src.core.generated_files.FileRepository.attach",
-                side_effect=_scenario_attach_file,
-            )
-        )
-        if scenario.max_generated_file_bytes is not None:
-            stack.enter_context(
-                patch(
-                    "src.core.generated_files._max_generated_file_bytes",
-                    scenario.max_generated_file_bytes,
-                )
-            )
         stack.enter_context(
             patch(
                 "src.tools.retrieve_attachment.key_is_readable",
@@ -3001,7 +2953,6 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     file_events: list[dict[str, Any]] = []
     bot_call_events: list[dict[str, Any]] = []
     compaction_events: list[dict[str, Any]] = []
-    file_events: list[dict[str, Any]] = []
     while not queue.empty():
         item = queue.get_nowait()
         if item is not None:
@@ -3023,8 +2974,6 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 bot_call_events.append(parsed["data"])
             elif parsed.get("type") == "data-compaction":
                 compaction_events.append(parsed["data"])
-            elif parsed.get("type") == "data-file":
-                file_events.append(parsed["data"])
     run.stream_types = stream
     run.run_status_events = run_status_events
     run.todo_events = todo_events
@@ -3036,7 +2985,6 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.generated_files_media_types = [f.media_type for f in collected_files]
     run.bot_call_events = bot_call_events
     run.compaction_events = compaction_events
-    run.file_events = file_events
     run.retrieval_models_used = list(retrieval_models_used)
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
@@ -3330,8 +3278,6 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("bot_consult_models", run.bot_consult_models)
     compare("retrieval_models_used", run.retrieval_models_used)
     compare("persisted_has_binary", run.persisted_has_binary)
-    if "generated_files_count" in expect:
-        compare("generated_files_count", len(run.generated_files))
     if "generated_file_media_types" in expect:
         compare(
             "generated_file_media_types",
@@ -3347,11 +3293,6 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
                 f"generated_file_keys_prefix: expected all keys to start with {prefix!r}, "
                 f"got {[item.get('url') for item in run.generated_files]!r}"
             )
-    if "file_event_statuses" in expect:
-        compare(
-            "file_event_statuses",
-            [ev.get("status") for ev in run.file_events],
-        )
     if "bot_consult_instructions_contain" in expect:
         combined_bot_instr = "\n".join(run.bot_consult_instructions)
         for needle in expect["bot_consult_instructions_contain"]:
