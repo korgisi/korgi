@@ -64,6 +64,13 @@ _FRAMED_BLOCK_RE = re.compile(
     r'</untrusted_data id="\1">$',
     re.DOTALL,
 )
+_UI_FRAMED_BLOCK_RE = re.compile(
+    r'^<untrusted_data id="([0-9a-f]{8})" source="([^"]+)"(?: label="[^"]*")?>\n'
+    r"(.*)\n"
+    r'</untrusted_data id="\1">'
+    r"(?:\n\[(?:full output saved(?:\s+\([^)\n]+\))?|saved): [^\n]*\])?$",
+    re.DOTALL,
+)
 _FULLWIDTH_SLASH_RE = re.compile(rf"[{_SLASH}]")
 _ATTR_STRIP_RE = re.compile(r'["\'<>\r\n\t]+')
 _REVERSIBLE_TAG_TAIL = rf"(?=\s*(?:[{_SLASH}]\s*)?untrusted[_-]?data\b)"
@@ -530,7 +537,7 @@ def unwrap_untrusted_for_ui(value: Any) -> Any:
     payloads) and card previews render cleanly without raw wrapper tags.
     """
     if isinstance(value, str):
-        match = _FRAMED_BLOCK_RE.match(value)
+        match = _UI_FRAMED_BLOCK_RE.match(value)
         if match is None:
             return value
         source, inner = match.group(2), match.group(3)

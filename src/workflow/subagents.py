@@ -236,6 +236,8 @@ async def run_subagent(
             trusted_mcp_server_ids=parent_deps.trusted_mcp_server_ids,
             stream_event_queue=parent_deps.stream_event_queue or parent_deps.event_queue,
             generated_files_collector=parent_deps.generated_files_collector,
+            tool_output_buffer=parent_deps.tool_output_buffer,
+            tool_output_max_chars=parent_deps.tool_output_max_chars,
         )
 
         resolve_agent = agent_factory or subagent_for

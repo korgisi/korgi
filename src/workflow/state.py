@@ -176,3 +176,5 @@ class WorkflowDeps:
     persist_generated_file: Callable[..., Awaitable[GeneratedFileRef]] | None = None
     """Optional override for persisting native multimodal model outputs (used in
     tests/scenarios). Defaults to `src.core.generated_files.persist_generated_file`."""
+    tool_output_buffer: Any | None = None
+    """Per-run `ToolOutputSpillBuffer` for spilled and pruned tool outputs."""

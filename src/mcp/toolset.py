@@ -25,8 +25,8 @@ from src.core.untrusted import (
     frame_mcp_tool_description,
 )
 from src.domain.mcp_server.models import MCP_APPROVAL_AUTO
+from src.core.tool_output_bounding import spill_and_finalize_mcp_tool_result
 from src.mcp.helpers import (
-    finalize_mcp_tool_result,
     format_mcp_error,
     format_mcp_retry_message,
 )
@@ -562,11 +562,13 @@ class ResilientMcpToolset(WrapperToolset[Any]):
         result = await persist_mcp_binary_outputs(
             result, tool_name=name, ctx=ctx, secrets=self._current_secrets()
         )
-        return finalize_mcp_tool_result(
+        return await spill_and_finalize_mcp_tool_result(
             result,
             tool_name=name,
+            tool_call_id=getattr(ctx, "tool_call_id", None),
             secrets=self._current_secrets(),
             max_output_chars=self.max_output_chars,
+            deps=getattr(ctx, "deps", None),
         )
 
     async def get_instructions(self, ctx: RunContext[Any]) -> Any:

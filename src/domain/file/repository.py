@@ -4,6 +4,7 @@ from datetime import datetime
 
 from sqlalchemy import delete, exists, select, update
 
+from src.core.storage.keys import TOOL_OUTPUTS_PREFIX, tool_output_filename
 from src.db.engine import session_scope
 from src.db.models import File
 
@@ -119,6 +120,24 @@ class FileRepository:
                 else (File.s3_key == s3_key,)
             )
             return bool(await session.scalar(select(exists().where(*condition))))
+
+    @staticmethod
+    async def find_tool_output_key(
+        *, chat_id: str, tool_call_id: str
+    ) -> str | None:
+        if not chat_id or not tool_call_id:
+            return None
+        async with session_scope() as session:
+            return await session.scalar(
+                select(File.s3_key)
+                .where(
+                    File.chat_id == chat_id,
+                    File.s3_key.like(f"{TOOL_OUTPUTS_PREFIX}/%"),
+                    File.filename == tool_output_filename(tool_call_id),
+                )
+                .order_by(File.created_at.desc())
+                .limit(1)
+            )
 
     @staticmethod
     async def get_metadata(

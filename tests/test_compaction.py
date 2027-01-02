@@ -47,11 +47,13 @@ from src.workflow.compaction import (
     DEFAULT_CONTEXT_LENGTH,
     PRUNE_PROTECT_TOKENS,
     PRUNED_TOOL_OUTPUT_MARKER,
+    PRUNED_TOOL_OUTPUT_MARKER_PREFIX,
     bound_tool_outputs,
     build_summary_message,
     context_threshold_tokens,
     effective_prune_protect_tokens,
     estimate_messages_tokens,
+    format_pruned_tool_output_marker,
     needs_context_management,
     prune_tool_outputs,
     render_compaction_transcript,
@@ -239,8 +241,12 @@ class TestPruningOrder(unittest.TestCase):
         self.assertEqual(
             [part.content for part in returns],
             [
-                PRUNED_TOOL_OUTPUT_MARKER,
-                PRUNED_TOOL_OUTPUT_MARKER,
+                format_pruned_tool_output_marker(
+                    tool_name="fetch", tool_call_id="c0", char_count=len(payloads[0])
+                ),
+                format_pruned_tool_output_marker(
+                    tool_name="fetch", tool_call_id="c1", char_count=len(payloads[1])
+                ),
                 payloads[2],
                 payloads[3],
             ],
@@ -281,7 +287,15 @@ class TestPruningOrder(unittest.TestCase):
         ]
         self.assertEqual(
             returns,
-            [PRUNED_TOOL_OUTPUT_MARKER, PRUNED_TOOL_OUTPUT_MARKER, newest],
+            [
+                format_pruned_tool_output_marker(
+                    tool_name="fetch", tool_call_id="c0", char_count=len(oldest)
+                ),
+                format_pruned_tool_output_marker(
+                    tool_name="fetch", tool_call_id="c1", char_count=len(middle)
+                ),
+                newest,
+            ],
         )
 
     def test_always_protects_latest_tool_return_request(self) -> None:
@@ -305,7 +319,15 @@ class TestPruningOrder(unittest.TestCase):
             for part in msg.parts
             if isinstance(part, ToolReturnPart)
         ]
-        self.assertEqual(returns, [PRUNED_TOOL_OUTPUT_MARKER, new_payload])
+        self.assertEqual(
+            returns,
+            [
+                format_pruned_tool_output_marker(
+                    tool_name="fetch", tool_call_id="c0", char_count=len(old_payload)
+                ),
+                new_payload,
+            ],
+        )
 
     def test_skips_already_pruned_and_tiny_outputs(self) -> None:
         messages: list[ModelMessage] = [
@@ -349,7 +371,12 @@ class TestPruningOrder(unittest.TestCase):
         assert isinstance(request, ModelRequest)
         self.assertEqual(
             [p.content for p in request.parts],
-            [PRUNED_TOOL_OUTPUT_MARKER, b],
+            [
+                format_pruned_tool_output_marker(
+                    tool_name="fetch", tool_call_id="c1", char_count=len(a)
+                ),
+                b,
+            ],
         )
 
 
@@ -621,6 +648,25 @@ class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
             summary_msg.metadata["dataParts"][0]["type"], "data-compaction"
         )
 
+    def test_render_compaction_transcript_preserves_tool_call_id_and_spill_pointer(
+        self,
+    ) -> None:
+        pointer = (
+            "[full output saved: tool_output_id=oid-99, tool_call_id=tc-big, "
+            "120000 chars, 400 lines; inspect with read_tool_output("
+            'tool_call_id="tc-big", offset=..., limit=..., grep=..., json_path=...)]'
+        )
+        oversized = ("x" * 10_000) + f"\n{pointer}"
+        msgs: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content="Inspect dataset")]),
+            *_tool_step("tc-big", oversized),
+        ]
+        transcript = render_compaction_transcript(msgs)
+        self.assertIn("Assistant called fetch [tool_call_id=tc-big]", transcript)
+        self.assertIn("Tool (fetch, tool_call_id=tc-big) output:", transcript)
+        self.assertIn("tool_output_id=oid-99", transcript)
+        self.assertIn(pointer, transcript)
+
 
 class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
     def _deps(
@@ -730,7 +776,11 @@ class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
             for part in msg.parts
             if isinstance(part, ToolReturnPart)
         ]
-        self.assertEqual(step3_returns[0], PRUNED_TOOL_OUTPUT_MARKER)
+        self.assertTrue(
+            step3_returns[0].startswith(PRUNED_TOOL_OUTPUT_MARKER_PREFIX)
+        )
+        self.assertIn("tool_call_id=", step3_returns[0])
+        self.assertIn("read_tool_output", step3_returns[0])
         self.assertTrue(step3_returns[1].startswith("doc-2:"))
         # No compaction events emitted.
         events = self._drain_events(deps.event_queue)

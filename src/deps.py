@@ -99,3 +99,8 @@ class RunDeps:
     """Agent-generated files persisted during the turn (from native multimodal
     model outputs, built-in tools, MCP tools, or execution sidecars), merged
     into the assistant message's `metadata.files` and linked to `file.message_id`."""
+    tool_output_buffer: Any | None = None
+    """Per-run `ToolOutputSpillBuffer` holding spilled/pruned tool outputs in
+    memory (the sole store for incognito chats, fast cache for normal chats)."""
+    tool_output_max_chars: int | None = None
+    """Optional override for the per-tool-return truncation limit in chars."""

@@ -1,0 +1,36 @@
+id: compaction.incognito-spill-in-memory-only
+version: 1
+description: >-
+  In an incognito chat, oversized MCP outputs spill strictly to the ephemeral
+  in-memory buffer and read_tool_output still retrieves the tail cleanly.
+tags: [compaction]
+incognito: true
+prompt: Fetch the ephemeral report and read the tail sentinel.
+tool_output_max_chars: 800
+mcp_servers:
+  - slug: notes
+    tools:
+      - name: get_report
+        read_only: true
+        result: >-
+          SECTION_1: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          END_SENTINEL: INCOG_EPHEMERAL_77
+turns:
+  - tool_calls:
+      - name: mcp__notes__get_report
+        args: {}
+  - tool_calls:
+      - name: read_tool_output
+        args:
+          tool_call_id: tc-1-1
+          grep: INCOG_EPHEMERAL_77
+  - text: "Read INCOG_EPHEMERAL_77 from ephemeral memory."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [mcp__notes__get_report, read_tool_output]
+  tool_call_returns_contain:
+    - tool: read_tool_output
+      contains: ["INCOG_EPHEMERAL_77"]
+  final_text_contains: "INCOG_EPHEMERAL_77"

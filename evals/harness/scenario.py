@@ -140,6 +140,7 @@ from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
 from src.tools.question import question
+from src.tools.read_tool_output import read_tool_output
 from src.tools.retrieve_attachment import retrieve_attachment
 from src.tools.routines import routine
 from src.tools.schedule_follow_up import schedule_follow_up
@@ -1822,6 +1823,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(memory, executed, scenario.tool_faults, counts),
             _recording(search_chats, executed, scenario.tool_faults, counts),
             _recording(get_chat_message, executed, scenario.tool_faults, counts),
+            _recording(read_tool_output, executed, scenario.tool_faults, counts),
             _recording(todo_write, executed, scenario.tool_faults, counts),
             _recording(todo_read, executed, scenario.tool_faults, counts),
             _recording(artifact_create, executed, scenario.tool_faults, counts),
@@ -2254,6 +2256,113 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 ScriptedModel([ScriptedTurn(text=text_out)]),
                 name="retrieve_attachment",
             )
+
+        spill_objects: dict[str, bytes] = {}
+        spill_file_rows: dict[uuid.UUID, dict[str, Any]] = {}
+        spill_persistence_calls = {"count": 0}
+
+        class _ScenarioSpillStorage:
+            async def put(
+                self,
+                key: str,
+                body: bytes,
+                *,
+                content_type: str,
+                content_disposition: str | None = None,
+            ) -> None:
+                spill_persistence_calls["count"] += 1
+                spill_objects[key] = body
+
+            async def get(self, key: str, *, max_bytes: int) -> bytes:
+                spill_persistence_calls["count"] += 1
+                if key not in spill_objects:
+                    raise FileNotFoundError(key)
+                data = spill_objects[key]
+                if len(data) > max_bytes:
+                    raise ValueError("object exceeds max_bytes")
+                return data
+
+        async def _scenario_spill_create(**kwargs: Any) -> uuid.UUID:
+            spill_persistence_calls["count"] += 1
+            row_id = uuid.uuid4()
+            spill_file_rows[row_id] = dict(kwargs)
+            return row_id
+
+        async def _scenario_spill_attach(
+            file_id: uuid.UUID,
+            *,
+            chat_id: str | None = None,
+            message_id: str | None = None,
+        ) -> None:
+            spill_persistence_calls["count"] += 1
+            if file_id in spill_file_rows and chat_id is not None:
+                spill_file_rows[file_id]["chat_id"] = chat_id
+
+        async def _scenario_spill_has_key(
+            s3_key: str, *, chat_id: str | None = None
+        ) -> bool:
+            spill_persistence_calls["count"] += 1
+            return any(
+                row.get("s3_key") == s3_key
+                and (chat_id is None or row.get("chat_id") == chat_id)
+                for row in spill_file_rows.values()
+            )
+
+        async def _scenario_spill_find_key(
+            *, chat_id: str, tool_call_id: str
+        ) -> str | None:
+            spill_persistence_calls["count"] += 1
+            target_filename = f"tool-output:{tool_call_id}"
+            for row in reversed(list(spill_file_rows.values())):
+                if (
+                    row.get("chat_id") == chat_id
+                    and row.get("filename") == target_filename
+                ):
+                    return str(row.get("s3_key"))
+            return None
+
+        async def _scenario_find_tool_return(
+            *, chat_id: str, tool_call_id: str
+        ) -> tuple[str | None, Any] | None:
+            spill_persistence_calls["count"] += 1
+            return None
+
+        stack.enter_context(
+            patch(
+                "src.core.tool_output_spill.get_storage",
+                return_value=_ScenarioSpillStorage(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.tool_output_spill.FileRepository.create",
+                side_effect=_scenario_spill_create,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.tool_output_spill.FileRepository.attach",
+                side_effect=_scenario_spill_attach,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.tool_output_spill.FileRepository.has_key",
+                side_effect=_scenario_spill_has_key,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.tool_output_spill.FileRepository.find_tool_output_key",
+                side_effect=_scenario_spill_find_key,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.core.tool_output_spill.MessageRepository.find_tool_return_in_chat",
+                side_effect=_scenario_find_tool_return,
+            )
+        )
 
         generated_file_put_calls = {"count": 0}
         generated_file_rows: dict[str, dict[str, Any]] = {}
@@ -2989,6 +3098,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
+    if scenario.incognito and spill_persistence_calls["count"] != 0:
+        raise AssertionError(
+            f"Incognito scenario {scenario.id} made "
+            f"{spill_persistence_calls['count']} forbidden spill persistence/repo call(s)."
+        )
     run.final_reasoning = "".join(final_reasoning)
     if result is not None:
         run.persisted_reasoning = [

@@ -47,6 +47,8 @@ from src.core.observability import (
     record_llm_ttft,
 )
 from src.core.run_limits import default_run_limits
+from src.core.tool_output_bounding import spill_and_bound_tool_outputs
+from src.core.tool_output_spill import ToolOutputSpillBuffer
 from src.deps import RunDeps
 from src.domain.chat_run.models import (
     RUN_ABORTED,
@@ -60,7 +62,6 @@ from src.domain.chat_run.models import (
     STOP_USER_ABORT,
 )
 from src.workflow.compaction import (
-    bound_tool_outputs,
     compact_messages,
     context_threshold_tokens,
     effective_prune_protect_tokens,
@@ -222,6 +223,19 @@ async def run_step_loop(
     initial_history: list[ModelMessage] = list(
         getattr(deps, "message_history", None) or []
     )
+    spill_buffer = (
+        deps.tool_output_buffer
+        if deps.tool_output_buffer is not None
+        else ToolOutputSpillBuffer()
+    )
+    deps.tool_output_buffer = spill_buffer
+
+    def on_tool_pruned(part: Any, rendered: str) -> None:
+        spill_buffer.record_pruned(
+            tool_call_id=getattr(part, "tool_call_id", None),
+            tool_name=getattr(part, "tool_name", None),
+            text=rendered,
+        )
 
     # Check limits before opening an agent run (e.g. a resumed run that already
     # exhausted its step or cost budget).
@@ -308,6 +322,7 @@ async def run_step_loop(
                 initial_history,
                 protect_tokens=protect_tokens,
                 protect_last_request=deps.resuming,
+                on_prune=on_tool_pruned,
             )
             if pruned.pruned_count:
                 initial_history = pruned.messages
@@ -430,6 +445,8 @@ async def run_step_loop(
             client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
             data_parts_collector=deps.data_parts_collector,
             generated_files_collector=deps.generated_files_collector,
+            tool_output_buffer=spill_buffer,
+            tool_output_max_chars=deps.tool_output_max_chars,
         ),
         **iter_kwargs,
     ) as agent_run:
@@ -714,9 +731,14 @@ async def run_step_loop(
                         reason=STOP_TIMEOUT,
                     )
                     if skipped is not None:
-                        bounded_skipped, _ = bound_tool_outputs(
+                        bounded_skipped, _ = await spill_and_bound_tool_outputs(
                             skipped,
                             max_chars=deps.tool_output_max_chars,
+                            chat_id=deps.thread_id,
+                            user_id=deps.resource_id,
+                            incognito=deps.incognito,
+                            buffer=spill_buffer,
+                            persist_timeout_seconds=2.0,
                         )
                         completed_steps.append(bounded_skipped)
                         await persist_now()
@@ -733,9 +755,13 @@ async def run_step_loop(
                         reason=STOP_ERROR,
                     )
                     if skipped is not None:
-                        bounded_skipped, _ = bound_tool_outputs(
+                        bounded_skipped, _ = await spill_and_bound_tool_outputs(
                             skipped,
                             max_chars=deps.tool_output_max_chars,
+                            chat_id=deps.thread_id,
+                            user_id=deps.resource_id,
+                            incognito=deps.incognito,
+                            buffer=spill_buffer,
                         )
                         completed_steps.append(bounded_skipped)
                         await persist_now()
@@ -748,9 +774,15 @@ async def run_step_loop(
                         if len(history_after) > history_len_before and isinstance(
                             history_after[-1], ModelRequest
                         ):
-                            bounded_request, truncated_count = bound_tool_outputs(
-                                history_after[-1],
-                                max_chars=deps.tool_output_max_chars,
+                            bounded_request, truncated_count = (
+                                await spill_and_bound_tool_outputs(
+                                    history_after[-1],
+                                    max_chars=deps.tool_output_max_chars,
+                                    chat_id=deps.thread_id,
+                                    user_id=deps.resource_id,
+                                    incognito=deps.incognito,
+                                    buffer=spill_buffer,
+                                )
                             )
                             if truncated_count:
                                 history_after[-1] = bounded_request
@@ -783,9 +815,15 @@ async def run_step_loop(
 
                 if Agent.is_model_request_node(next_node):
                     await deps.faults.checkpoint(AFTER_TOOL_BEFORE_STORE, deps.run_id)
-                    bounded_request, truncated_count = bound_tool_outputs(
-                        next_node.request,
-                        max_chars=deps.tool_output_max_chars,
+                    bounded_request, truncated_count = (
+                        await spill_and_bound_tool_outputs(
+                            next_node.request,
+                            max_chars=deps.tool_output_max_chars,
+                            chat_id=deps.thread_id,
+                            user_id=deps.resource_id,
+                            incognito=deps.incognito,
+                            buffer=spill_buffer,
+                        )
                     )
                     if truncated_count:
                         next_node = ModelRequestNode(request=bounded_request)
@@ -828,6 +866,7 @@ async def run_step_loop(
                             full_context,
                             protect_tokens=protect_tokens,
                             protect_last_request=True,
+                            on_prune=on_tool_pruned,
                         )
                         if pruned.pruned_count:
                             agent_run.ctx.state.message_history[:] = pruned.messages[

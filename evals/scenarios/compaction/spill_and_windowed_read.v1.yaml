@@ -1,0 +1,52 @@
+id: compaction.spill-and-windowed-read
+version: 1
+description: >-
+  An oversized MCP output spills off-prompt with a pointer, and the model reads
+  the unreachable tail using read_tool_output(offset, limit) without re-calling
+  the MCP tool.
+tags: [compaction, critical]
+prompt: Fetch the large log from docs and tell me what the final sentinel says.
+tool_output_max_chars: 900
+mcp_servers:
+  - slug: docs
+    tools:
+      - name: fetch_log
+        read_only: true
+        result: >-
+          line-001: header alpha
+          line-002: filler beta beta beta beta beta beta beta beta beta beta beta beta
+          line-003: filler gamma gamma gamma gamma gamma gamma gamma gamma gamma gamma
+          line-004: filler delta delta delta delta delta delta delta delta delta delta
+          line-005: filler epsilon epsilon epsilon epsilon epsilon epsilon epsilon epsilon
+          line-006: filler zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta zeta
+          line-007: filler eta eta eta eta eta eta eta eta eta eta eta eta eta eta eta
+          line-008: filler theta theta theta theta theta theta theta theta theta theta
+          line-009: filler iota iota iota iota iota iota iota iota iota iota iota iota
+          line-010: filler kappa kappa kappa kappa kappa kappa kappa kappa kappa kappa
+          line-011: filler lambda lambda lambda lambda lambda lambda lambda lambda lambda
+          line-012: filler mu mu mu mu mu mu mu mu mu mu mu mu mu mu mu mu mu mu mu mu
+          line-013: filler nu nu nu nu nu nu nu nu nu nu nu nu nu nu nu nu nu nu nu nu
+          line-014: TAIL_SENTINEL_WINDOW_99
+turns:
+  - tool_calls:
+      - name: mcp__docs__fetch_log
+        args: {}
+  - tool_calls:
+      - name: read_tool_output
+        args:
+          tool_call_id: tc-1-1
+          offset: 920
+          limit: 120
+          unit: chars
+  - text: "Found TAIL_SENTINEL_WINDOW_99 via read_tool_output."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 3
+  tools_executed: [mcp__docs__fetch_log, read_tool_output]
+  tool_call_returns_contain:
+    - tool: mcp__docs__fetch_log
+      contains: ["read_tool_output"]
+    - tool: read_tool_output
+      contains: ["TAIL_SENTINEL_WINDOW_99", '"mode":"chars"', '"returned_start":920', '"returned_end":987']
+  final_text_contains: "TAIL_SENTINEL_WINDOW_99"
