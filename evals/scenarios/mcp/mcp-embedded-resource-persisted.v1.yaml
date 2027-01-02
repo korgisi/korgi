@@ -1,0 +1,32 @@
+id: mcp.embedded-resource-persisted
+version: 1
+description: MCP tool returning an EmbeddedResource persists the blob with its URI filename and emits data-file events.
+tags: [mcp, attachments]
+prompt: Export the quarterly report as PDF.
+mcp_servers:
+  - slug: docs
+    tools:
+      - name: export_report
+        description: Export report resource
+        read_only: true
+        embedded_resource_result:
+          uri: "file:///tmp/q1-report.pdf"
+          mime_type: application/pdf
+          blob_base64: "JVBERi0xLjcKZmFrZS1wZGY="
+turns:
+  - tool_calls:
+      - name: mcp__docs__export_report
+        args: {}
+  - text: "Your PDF report is ready."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [mcp__docs__export_report]
+  tools_executed: [mcp__docs__export_report]
+  generated_files_count: 1
+  generated_files_media_types: [application/pdf]
+  file_event_statuses: [transferring, done]
+  tool_returns_contain: ["generated/", "q1-report.pdf", "application/pdf"]
+  tool_returns_exclude: ["JVBERi0xLjc"]
+  final_text_contains: "PDF report"

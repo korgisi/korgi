@@ -26,6 +26,8 @@ from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import BaseModel
+
 from src.core.download_filename import inline_disposition
 from src.core.mime import (
     DOCX_MIME,
@@ -108,6 +110,64 @@ class GeneratedFileRef:
             "filename": self.filename,
             "sizeBytes": self.size_bytes,
         }
+
+    def to_tool_output(self) -> dict[str, Any]:
+        """Compact tool/MCP return reference stored in model context instead of raw bytes."""
+        return {
+            "success": True,
+            "s3_path": self.s3_key,
+            "filename": self.filename,
+            "media_type": self.media_type,
+            "size_bytes": self.size_bytes,
+        }
+
+
+class GeneratedFileToolResult(BaseModel):
+    """Standard return contract for file-producing built-in tools and sidecars."""
+
+    success: bool = True
+    s3_path: str | None = None
+    filename: str | None = None
+    media_type: str | None = None
+    size_bytes: int | None = None
+    error: str | None = None
+
+    @classmethod
+    def from_ref(cls, ref: GeneratedFileRef) -> GeneratedFileToolResult:
+        return cls(
+            success=True,
+            s3_path=ref.s3_key,
+            filename=ref.filename,
+            media_type=ref.media_type,
+            size_bytes=ref.size_bytes,
+        )
+
+    @classmethod
+    def failure(
+        cls,
+        error: str,
+        *,
+        filename: str | None = None,
+        media_type: str | None = None,
+        size_bytes: int | None = None,
+    ) -> GeneratedFileToolResult:
+        return cls(
+            success=False,
+            error=error,
+            filename=filename,
+            media_type=media_type,
+            size_bytes=size_bytes,
+        )
+
+
+@dataclass(frozen=True)
+class GeneratedFileInput:
+    """Input descriptor for persisting a generated file (e.g. from a batch or sidecar)."""
+
+    data: bytes | bytearray | memoryview | AsyncIterable[bytes] | Iterable[bytes]
+    filename: str | None
+    media_type: str | None = None
+    file_id: str | None = None
 
 
 def configure_max_generated_file_bytes(limit: int) -> None:
@@ -398,3 +458,51 @@ async def persist_generated_file(
         )
 
     return ref
+
+
+async def persist_generated_file_for_run(
+    deps: Any,
+    *,
+    data: bytes | bytearray | memoryview | AsyncIterable[bytes] | Iterable[bytes],
+    filename: str | None,
+    media_type: str | None,
+    max_bytes: int | None = None,
+    file_id: str | None = None,
+) -> GeneratedFileRef:
+    """Persist a generated file using run-scoped context from `RunDeps` / `WorkflowDeps`."""
+    event_queue = getattr(deps, "stream_event_queue", None) or getattr(
+        deps, "event_queue", None
+    )
+    return await persist_generated_file(
+        data=data,
+        filename=filename,
+        media_type=media_type,
+        user_id=getattr(deps, "resource_id", None),
+        chat_id=getattr(deps, "thread_id", None),
+        run_id=getattr(deps, "run_id", None),
+        max_bytes=max_bytes,
+        event_queue=event_queue,
+        file_id=file_id,
+        collector=getattr(deps, "generated_files_collector", None),
+    )
+
+
+async def persist_generated_files_batch(
+    deps: Any,
+    files: Sequence[GeneratedFileInput],
+    *,
+    max_bytes: int | None = None,
+) -> list[GeneratedFileRef]:
+    """Persist multiple generated files sequentially through `persist_generated_file_for_run`."""
+    refs: list[GeneratedFileRef] = []
+    for item in files:
+        ref = await persist_generated_file_for_run(
+            deps,
+            data=item.data,
+            filename=item.filename,
+            media_type=item.media_type,
+            max_bytes=max_bytes,
+            file_id=item.file_id,
+        )
+        refs.append(ref)
+    return refs

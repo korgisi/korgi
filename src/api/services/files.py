@@ -8,6 +8,7 @@ from src.api.errors import ApiError, ApiErrorCode
 from src.api.schemas.files import MAX_UPLOAD_FILES, SignedUrl, UploadedFile
 from src.core.download_filename import attachment_disposition, inline_disposition
 from src.core.file_access import is_file_row_key
+from src.core.mime import OCTET_STREAM, resolve_mime_type
 from src.core.storage import get_storage
 from src.core.storage.keys import upload_key
 from src.core.uploads import ACCEPTED_FILE_TYPES, MAX_ATTACHMENT_BYTES
@@ -31,7 +32,12 @@ class FilesService:
         pending: list[tuple[str, str, bytes]] = []
         for file in files:
             name = file.filename or DEFAULT_FILENAME
-            content_type = (file.content_type or "").split(";")[0].strip().lower()
+            raw_content_type = (file.content_type or "").split(";")[0].strip().lower()
+            content_type = (
+                resolve_mime_type(name, raw_content_type)
+                if not raw_content_type or raw_content_type == OCTET_STREAM
+                else raw_content_type
+            )
             if content_type not in ACCEPTED_FILE_TYPES:
                 raise ApiError(
                     ApiErrorCode.BAD_REQUEST,

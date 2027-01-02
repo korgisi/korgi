@@ -1,29 +1,11 @@
-"""Attachment retrieval: hand a thread file to a cheap vision/document model
-and return its extracted text.
+"""Attachment retrieval: extract text locally or via a cheap vision/document model.
 
-Text files are the exception and never reach a model URL. Every pydantic_ai
-`*Url` wrapper passes the model provider a *URL*, which the provider then
-fetches server-side — so it only works when our S3 is publicly reachable
-and crawlable, and otherwise fails with an opaque provider error
-("Cannot fetch content from the provided URL ... URL_ERROR-ERROR_NOT_FOUND",
-surfacing as a 403). We can read text ourselves, so `_retrieve_text` does:
-it pulls the bytes from S3, decodes them (see `src/core/text.py` — uploaded
-`.txt` carries no charset and legacy Windows files are often cp1252), and returns
-short files **verbatim with no model call at all**. That is faster, free,
-and lossless, where an LLM round trip would silently paraphrase content the
-caller asked to read. Only text too long to return whole is condensed by
-the sub-agent, and then as inline text rather than a URL.
+Text and `.docx` files never reach a model URL: we pull bytes from S3, decode
+or extract them locally, and return short content verbatim with no model call
+at all. Only longer text is condensed inline by the retrieval sub-agent.
 
-Never raises. Like `send_email`, every failure mode returns a structured
-`AttachmentResult(success=False, ...)` — raising would exhaust pydantic_ai's
-per-tool retry budget and escalate to `UnexpectedModelBehavior`, aborting the
-whole graph run.
-
-Because nothing propagates, the logs here are the ONLY operator-visible
-signal that a retrieval failed. Exceptions are swallowed for the model but
-logged with a full traceback via `logger.exception`, and each stage
-(ACL -> read/presign -> sub-agent) logs separately so a repeated failure can
-be attributed to S3 or to the model rather than guessed at.
+Never raises: every failure returns `AttachmentResult(success=False, ...)` and
+logs details by stage (ACL -> read/presign -> extract -> sub-agent).
 """
 
 from __future__ import annotations
@@ -41,8 +23,10 @@ from src.core.chat_model import (
     resolve_reasoning_model_settings,
     retrieval_model,
 )
+from src.core.docx import DocxExtractionError, extract_docx_text
 from src.core.file_access import key_is_readable
 from src.core.mime import (
+    DOCX_MIME,
     OCTET_STREAM,
     is_text_mime,
     multimodal_wrapper_for,
@@ -53,6 +37,7 @@ from src.core.secret_scrub import scrub_exception
 from src.core.storage import get_storage
 from src.core.text import decode_text_bytes
 from src.core.untrusted import frame_untrusted_text
+from src.core.uploads import MAX_ATTACHMENT_BYTES
 from src.deps import RunDeps
 from src.workflow.payloads import build_agent_call_usage
 
@@ -176,51 +161,17 @@ def _failure(
     )
 
 
-async def _retrieve_text(
+async def _return_or_condense_text(
     ctx: RunContext[RunDeps],
     *,
+    text: str,
     s3_path: str,
     instruction: str,
     mime_type: str,
     thread_id: str | None,
     started: float,
+    stage: str,
 ) -> AttachmentResult:
-    """Read a text attachment from S3 and return it, or condense it.
-
-    Short files are returned verbatim and never reach a model: it is
-    faster, free, and — unlike an LLM round trip — lossless. Only files
-    too large to hand back whole are passed to the retrieval agent, and
-    then as inline text rather than a URL.
-    """
-    try:
-        raw = await get_storage().get(s3_path, max_bytes=_TEXT_MAX_BYTES)
-    except Exception as exc:
-        logger.exception(
-            "%s reading text failed thread_id=%s s3_path=%s mime_type=%s",
-            _LOG_PREFIX,
-            thread_id,
-            s3_path,
-            mime_type,
-        )
-        return _failure(
-            scrub_exception(exc),
-            s3_path,
-            mime_type,
-            detail=f"thread_id={thread_id} stage=read_text",
-        )
-
-    text = decode_text_bytes(raw)
-
-    logger.info(
-        "%s read text thread_id=%s s3_path=%s mime_type=%s bytes=%d chars=%d",
-        _LOG_PREFIX,
-        thread_id,
-        s3_path,
-        mime_type,
-        len(raw),
-        len(text),
-    )
-
     if len(text) <= _VERBATIM_TEXT_CHARS:
         return _succeed(
             text,
@@ -228,9 +179,8 @@ async def _retrieve_text(
             mime_type=mime_type,
             thread_id=thread_id,
             started=started,
-            stage="read_text",
+            stage=stage,
         )
-
     truncated = text[:_MODEL_TEXT_CHARS]
     if len(text) > _MODEL_TEXT_CHARS:
         truncated += f"\n\n[truncated: {len(text) - _MODEL_TEXT_CHARS} more characters]"
@@ -255,6 +205,99 @@ async def _retrieve_text(
         mime_type=mime_type,
         thread_id=thread_id,
         started=started,
+    )
+
+
+async def _retrieve_text(
+    ctx: RunContext[RunDeps],
+    *,
+    s3_path: str,
+    instruction: str,
+    mime_type: str,
+    thread_id: str | None,
+    started: float,
+) -> AttachmentResult:
+    """Read a text attachment from S3 and return it verbatim or condense it."""
+    try:
+        raw = await get_storage().get(s3_path, max_bytes=_TEXT_MAX_BYTES)
+    except Exception as exc:
+        logger.exception(
+            "%s reading text failed thread_id=%s s3_path=%s mime_type=%s",
+            _LOG_PREFIX,
+            thread_id,
+            s3_path,
+            mime_type,
+        )
+        return _failure(
+            scrub_exception(exc),
+            s3_path,
+            mime_type,
+            detail=f"thread_id={thread_id} stage=read_text",
+        )
+    text = decode_text_bytes(raw)
+    logger.info(
+        "%s read text thread_id=%s s3_path=%s mime_type=%s bytes=%d chars=%d",
+        _LOG_PREFIX,
+        thread_id,
+        s3_path,
+        mime_type,
+        len(raw),
+        len(text),
+    )
+    return await _return_or_condense_text(
+        ctx,
+        text=text,
+        s3_path=s3_path,
+        instruction=instruction,
+        mime_type=mime_type,
+        thread_id=thread_id,
+        started=started,
+        stage="read_text",
+    )
+
+
+async def _retrieve_docx(
+    ctx: RunContext[RunDeps],
+    *,
+    s3_path: str,
+    instruction: str,
+    mime_type: str,
+    thread_id: str | None,
+    started: float,
+) -> AttachmentResult:
+    """Extract text locally from a `.docx` archive (no presign / URL fetch)."""
+    try:
+        raw = await get_storage().get(s3_path, max_bytes=MAX_ATTACHMENT_BYTES)
+        text = extract_docx_text(raw)
+    except DocxExtractionError as exc:
+        return _failure(
+            str(exc),
+            s3_path,
+            mime_type,
+            detail=f"thread_id={thread_id} stage=extract_docx",
+        )
+    except Exception as exc:
+        logger.exception(
+            "%s reading docx failed thread_id=%s s3_path=%s",
+            _LOG_PREFIX,
+            thread_id,
+            s3_path,
+        )
+        return _failure(
+            scrub_exception(exc),
+            s3_path,
+            mime_type,
+            detail=f"thread_id={thread_id} stage=read_docx",
+        )
+    return await _return_or_condense_text(
+        ctx,
+        text=text,
+        s3_path=s3_path,
+        instruction=instruction,
+        mime_type=mime_type,
+        thread_id=thread_id,
+        started=started,
+        stage="extract_docx",
     )
 
 
@@ -334,17 +377,18 @@ async def retrieve_attachment(
             detail=f"thread_id={thread_id} no file row for key",
         )
 
-    # Text files never go near a presigned URL. Every pydantic_ai `*Url`
-    # wrapper hands the *URL* to the model provider, which then fetches it
-    # server-side — so it only works when our S3 is publicly reachable and
-    # crawlable, and fails with an opaque provider 403/400 when it isn't:
-    #
-    #   "Cannot fetch content from the provided URL ... Vertex AI respects
-    #    robots.txt rules ... URL_ERROR-ERROR_NOT_FOUND"
-    #
-    # We can read text ourselves, so we do.
+    # Text and DOCX files never go near a presigned URL; read locally above.
     if is_text_mime(effective_mime):
         return await _retrieve_text(
+            ctx,
+            s3_path=s3_path,
+            instruction=instruction,
+            mime_type=effective_mime,
+            thread_id=thread_id,
+            started=started,
+        )
+    if effective_mime == DOCX_MIME:
+        return await _retrieve_docx(
             ctx,
             s3_path=s3_path,
             instruction=instruction,
