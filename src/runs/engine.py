@@ -34,6 +34,7 @@ from sqlalchemy.exc import IntegrityError
 from src.background.queueing import try_defer_goal_segment
 from src.core.chat_model import chat_model_id, to_openrouter_model
 from src.core.observability import run_span
+from src.core.quotes import format_quoted_prompt
 from src.core.realtime import (
     publish_bot_updated,
     publish_chat_updated,
@@ -747,6 +748,12 @@ class RunEngine:
                 return StartResult("duplicate")
 
             prompt = await prepare_user_prompt(job.messages, job.chat_id, job.user_id)
+            if job.quote is not None:
+                prompt = format_quoted_prompt(
+                    prompt,
+                    job.quote.to_turn(),
+                    incognito=job.quote.chat_is_incognito or bool(job.is_incognito),
+                )
             user_parts = job.user_message.parts if job.user_message else None
             record = build_queued_message(
                 message_id=job.id,
@@ -923,6 +930,12 @@ class RunEngine:
             if job.from_queue and job.prompt is not None
             else await prepare_user_prompt(job.messages, job.chat_id, job.user_id)
         )
+        if not job.from_queue and job.quote is not None:
+            prompt = format_quoted_prompt(
+                prompt,
+                job.quote.to_turn(),
+                incognito=bool(chat.is_incognito) or bool(job.is_incognito),
+            )
         user_parts = job.user_message.parts if job.user_message else None
         user_msg = build_user_message(
             message_id=job.id,

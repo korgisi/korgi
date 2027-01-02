@@ -52,6 +52,14 @@ class SendMessageRequest(ApiModel):
             "configured Settings caps and streams its first segment."
         ),
     )
+    reply_to_message_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional id of a delivered user or assistant message in this chat "
+            "that this turn is replying to (quoting)."
+        ),
+    )
 
 
 class PendingRunRequest(ApiModel):

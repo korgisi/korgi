@@ -59,6 +59,7 @@ INCOGNITO_DISABLED_TOOLS = frozenset(
         "routine",
         "memory",
         "search_chats",
+        "get_chat_message",
         "todo_write",
         "todo_read",
         "goal_complete",

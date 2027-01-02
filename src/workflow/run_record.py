@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
 )
 
 from src.core.generated_files import GeneratedFileRef, merge_generated_files
+from src.core.quotes import QUOTE_PART_TYPE
 from src.domain.chat_run.models import (
     RUN_ABORTED,
     RUN_COMPLETED,
@@ -151,6 +152,17 @@ def build_user_message(
         files = [part for part in ui_parts if part.get("type") == "file"]
         if files:
             meta_dict["files"] = files
+        quote_data = next(
+            (
+                part.get("data")
+                for part in ui_parts
+                if part.get("type") == QUOTE_PART_TYPE
+                and isinstance(part.get("data"), dict)
+            ),
+            None,
+        )
+        if quote_data:
+            meta_dict["quote"] = quote_data
     if is_incognito:
         meta_dict["isIncognito"] = True
     metadata = meta_dict or None
@@ -182,9 +194,20 @@ def build_queued_message(
     """Build a queued `message` row tied to `run_id` so it survives restarts."""
     ui_parts = [part for part in parts or [] if isinstance(part, dict)]
     files = [part for part in ui_parts if part.get("type") == "file"]
+    quote_data = next(
+        (
+            part.get("data")
+            for part in ui_parts
+            if part.get("type") == QUOTE_PART_TYPE
+            and isinstance(part.get("data"), dict)
+        ),
+        None,
+    )
     metadata: dict[str, Any] = {}
     if files:
         metadata["files"] = files
+    if quote_data:
+        metadata["quote"] = quote_data
     queued_run: dict[str, Any] = {}
     if model_id is not None:
         queued_run["modelId"] = model_id

@@ -14,6 +14,7 @@ from src.core.messages import (
     extract_last_user_message,
     process_attachments,
 )
+from src.core.quotes import format_quoted_prompt
 from src.db.models import Bot
 from src.domain.bot.repository import BotRepository
 from src.domain.chat.repository import ChatRepository
@@ -214,8 +215,14 @@ async def admit_run(job: RunJob) -> Admitted | Rejected:
         )
         return Rejected("attachment_failed", ATTACHMENT_FAILED_TEXT)
 
+    prompt = extract_last_user_message(processed)
+    if job.quote is not None:
+        prompt = format_quoted_prompt(
+            prompt, job.quote.to_turn(), incognito=incognito
+        )
+
     return Admitted(
-        prompt=extract_last_user_message(processed),
+        prompt=prompt,
         chat_model=to_openrouter_model(resolved_model),
         incognito=incognito,
         bot_id=effective_bot_id,
