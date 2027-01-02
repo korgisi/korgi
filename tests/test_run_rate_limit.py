@@ -15,17 +15,14 @@ from storage_fakes import S3_SETTINGS
 
 from src.api.app import create_app
 from src.api.dependencies import CurrentUser, require_user
-from src.api.schemas.runs import SendMessageRequest
-from src.api.services import goals as goals_service_mod
 from src.api.services import runs as runs_service_mod
-from src.api.services.runs import RunsService
 from src.core.realtime import UserEventHub
 from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.runs import engine as engine_mod
 from src.runs.admission import Admitted
 from src.runs.engine import RunEngine
-from src.runs.models import RunJob
+from src.runs.models import StartResult
 
 USER = CurrentUser("u1")
 
@@ -175,12 +172,34 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("data: [DONE]", response.text)
 
-    async def test_concurrency_cap_blocks_extra_chat_and_goal_but_allows_reconnect(
+    async def test_concurrent_sends_admit_and_queue_with_status_transitions(
         self,
     ) -> None:
         gate = asyncio.Event()
-        app, engine = self._build_app(max_concurrent=1, hold_event=gate)
-        fake_chat = SimpleNamespace(id="c3", user_id=USER.id, bot_id=None)
+        active_now = 0
+        peak_active = 0
+        started_ids: list[str] = []
+
+        def source(**kwargs):
+            run_id = kwargs["stream_id"]
+
+            async def gen():
+                nonlocal active_now, peak_active
+                active_now += 1
+                peak_active = max(peak_active, active_now)
+                started_ids.append(run_id)
+                try:
+                    yield json.dumps({"type": "start", "messageId": f"a-{run_id}"})
+                    await gate.wait()
+                    yield json.dumps({"type": "finish", "finishReason": "stop"})
+                    yield "[DONE]"
+                finally:
+                    active_now -= 1
+
+            return gen()
+
+        app, engine = self._build_app(max_concurrent=1)
+        engine._source = source  # type: ignore[assignment]
         with (
             patch.object(
                 engine_mod,
@@ -188,6 +207,7 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=Admitted("hi", "openrouter:x", False)),
             ),
             patch.object(RunEngine, "_already_ran", AsyncMock(return_value=False)),
+            patch.object(engine_mod.ChatRunRepository, "start", AsyncMock()),
             patch.object(
                 engine_mod.ChatRunRepository,
                 "get_status",
@@ -203,59 +223,224 @@ class TestRunsSendLimits(unittest.IsolatedAsyncioTestCase):
                 "get_by_id",
                 AsyncMock(return_value=None),
             ),
-            patch.object(
-                goals_service_mod.GoalsService,
-                "_validate_chat_target",
-                AsyncMock(return_value=fake_chat),
-            ),
             patch.object(engine_mod, "push_reply_ready", AsyncMock()),
         ):
-            started = await engine.start(
-                RunJob(
-                    id="m1",
-                    chat_id="c1",
-                    user_id=USER.id,
-                    messages=[_send_body("m1")["message"]],
-                )
-            )
-            self.assertEqual(started.kind, "started")
-            await asyncio.sleep(0)
-
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://test"
             ) as client:
-                # A second chat hits the concurrency cap (429).
-                blocked = await client.post(
-                    "/api/v1/chats/c2/messages", json=_send_body("m2")
+                t1 = asyncio.create_task(
+                    client.post("/api/v1/chats/c1/messages", json=_send_body("m1"))
                 )
-                # Direct goal creation on another chat also enforces the cap.
-                blocked_goal = await client.post(
-                    "/api/v1/chats/c3/goals", json={"objective": "Do work"}
+                await asyncio.sleep(0.02)
+                t2 = asyncio.create_task(
+                    client.post("/api/v1/chats/c2/messages", json=_send_body("m2"))
                 )
+                t3 = asyncio.create_task(
+                    client.post("/api/v1/chats/c3/messages", json=_send_body("m3"))
+                )
+                await asyncio.sleep(0.05)
+                self.assertEqual(peak_active, 1)
+                self.assertEqual(started_ids, ["m1"])
+                self.assertEqual(engine.slots.waiting_count, 2)
 
-            self.assertEqual(blocked.status_code, 429)
-            self.assertEqual(blocked.json()["error"]["code"], "rate_limited")
-            self.assertEqual(
-                blocked.json()["error"]["details"], {"reason": "concurrency_limit"}
-            )
-            self.assertEqual(blocked_goal.status_code, 429)
-            self.assertEqual(
-                blocked_goal.json()["error"]["details"],
-                {"reason": "concurrency_limit"},
-            )
+                gate.set()
+                r1, r2, r3 = await asyncio.gather(t1, t2, t3)
+            await engine.shutdown()
 
-            # Reconnecting to the same active run id still succeeds even at the cap.
-            service = RunsService(
-                engine, app.state.settings, app.state.run_rate_limiter
-            )
-            reconnect = await service.send(
-                "c1",
-                USER.id,
-                SendMessageRequest.model_validate(_send_body("m1")),
-                None,
-            )
-            self.assertEqual(reconnect.run_id, "m1")
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(peak_active, 1)
+        self.assertEqual(set(started_ids), {"m1", "m2", "m3"})
+        self.assertIn("[DONE]", r1.text)
+        for resp in (r2, r3):
+            self.assertIn('"status": "queued"', resp.text)
+            self.assertIn('"status": "running"', resp.text)
+            self.assertIn("[DONE]", resp.text)
 
-            gate.set()
+    async def test_stop_while_queued_aborts_with_zero_source_calls(self) -> None:
+        gate = asyncio.Event()
+        source_calls: list[str] = []
+
+        def source(**kwargs):
+            run_id = kwargs["stream_id"]
+            source_calls.append(run_id)
+
+            async def gen():
+                yield json.dumps({"type": "start", "messageId": f"a-{run_id}"})
+                await gate.wait()
+                yield json.dumps({"type": "finish", "finishReason": "stop"})
+                yield "[DONE]"
+
+            return gen()
+
+        app, engine = self._build_app(max_concurrent=1)
+        engine._source = source  # type: ignore[assignment]
+        abort_unstarted_mock = AsyncMock(return_value=True)
+        with (
+            patch.object(
+                engine_mod,
+                "admit_run",
+                AsyncMock(return_value=Admitted("hi", "openrouter:x", False)),
+            ),
+            patch.object(RunEngine, "_already_ran", AsyncMock(return_value=False)),
+            patch.object(engine_mod.ChatRunRepository, "start", AsyncMock()),
+            patch.object(
+                engine_mod.ChatRunRepository,
+                "abort_unstarted",
+                abort_unstarted_mock,
+            ),
+            patch.object(
+                engine_mod.ChatRunRepository,
+                "get_status",
+                AsyncMock(return_value="aborted"),
+            ),
+            patch.object(
+                engine_mod.ChatRunRepository,
+                "get_waiting_for_chat",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(
+                runs_service_mod.MessageRepository,
+                "get_by_id",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(engine_mod, "push_reply_ready", AsyncMock()),
+        ):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                t1 = asyncio.create_task(
+                    client.post("/api/v1/chats/c1/messages", json=_send_body("m1"))
+                )
+                await asyncio.sleep(0.02)
+                t2 = asyncio.create_task(
+                    client.post("/api/v1/chats/c2/messages", json=_send_body("m2"))
+                )
+                await asyncio.sleep(0.05)
+                self.assertEqual(source_calls, ["m1"])
+                self.assertEqual(engine.slots.waiting_count, 1)
+
+                stop_resp = await client.post("/api/v1/runs/m2/stop")
+                self.assertEqual(stop_resp.status_code, 200)
+                self.assertTrue(stop_resp.json()["stopped"])
+
+                r2 = await t2
+                self.assertEqual(r2.status_code, 200)
+                body2 = r2.text
+                gate.set()
+                r1 = await t1
+                self.assertEqual(r1.status_code, 200)
+            await engine.shutdown()
+
+        self.assertEqual(source_calls, ["m1"])
+        abort_unstarted_mock.assert_awaited_once_with("m2")
+        self.assertIn('"status": "queued"', body2)
+        self.assertIn('"status": "aborted"', body2)
+        self.assertIn('"stopReason": "user_abort"', body2)
+        self.assertIn("[DONE]", body2)
+        self.assertIsNone(engine.active_for_chat("c2"))
+
+    async def test_steering_and_answering_do_not_consume_rate_limit_budget(
+        self,
+    ) -> None:
+        gate = asyncio.Event()
+        app, engine = self._build_app(rate_limit=1, hold_event=gate)
+        with (
+            patch.object(
+                engine_mod,
+                "admit_run",
+                AsyncMock(return_value=Admitted("hi", "openrouter:x", False)),
+            ),
+            patch.object(RunEngine, "_already_ran", AsyncMock(return_value=False)),
+            patch.object(
+                engine_mod.ChatRunRepository,
+                "get_status",
+                AsyncMock(return_value="completed"),
+            ),
+            patch.object(
+                runs_service_mod.MessageRepository,
+                "get_by_id",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(engine_mod, "push_reply_ready", AsyncMock()),
+        ):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                with patch.object(
+                    runs_service_mod.ChatRunRepository,
+                    "get_waiting_for_chat",
+                    AsyncMock(return_value=None),
+                ):
+                    t1 = asyncio.create_task(
+                        client.post("/api/v1/chats/c1/messages", json=_send_body("m1"))
+                    )
+                    await asyncio.sleep(0.02)
+
+                    # Rate budget (1/min) is now exhausted, but steering on c1 succeeds.
+                    with patch.object(
+                        engine,
+                        "_enqueue_for_run",
+                        AsyncMock(
+                            return_value=StartResult(
+                                "queued",
+                                engine.active_for_chat("c1"),
+                                queued_message_id="m-steer",
+                                queue_mode="steer",
+                            )
+                        ),
+                    ):
+                        steer_task = asyncio.create_task(
+                            client.post(
+                                "/api/v1/chats/c1/messages",
+                                json=_send_body("m-steer", "follow up"),
+                            )
+                        )
+                        await asyncio.sleep(0.02)
+                        gate.set()
+                        r1, steer_resp = await asyncio.gather(t1, steer_task)
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(steer_resp.status_code, 200)
+                    self.assertEqual(
+                        steer_resp.headers.get("x-queued-message-id"), "m-steer"
+                    )
+
+                # Answering a waiting_input run on c2 also bypasses the exhausted budget.
+                waiting_run = SimpleNamespace(id="w1", chat_id="c2", user_id=USER.id)
+                with (
+                    patch.object(
+                        runs_service_mod.ChatRunRepository,
+                        "get_waiting_for_chat",
+                        AsyncMock(return_value=waiting_run),
+                    ),
+                    patch.object(
+                        engine,
+                        "_handle_waiting_run",
+                        AsyncMock(
+                            return_value=StartResult(
+                                "answered", None, waiting_run_id="w1"
+                            )
+                        ),
+                    ),
+                ):
+                    answer_resp = await client.post(
+                        "/api/v1/chats/c2/messages",
+                        json=_send_body("m-answer", "yes"),
+                    )
+                self.assertEqual(answer_resp.status_code, 200)
+
+                # A fresh chat turn is still rate-limited.
+                with patch.object(
+                    runs_service_mod.ChatRunRepository,
+                    "get_waiting_for_chat",
+                    AsyncMock(return_value=None),
+                ):
+                    blocked_resp = await client.post(
+                        "/api/v1/chats/c3/messages", json=_send_body("m-fresh")
+                    )
+                self.assertEqual(blocked_resp.status_code, 429)
             await engine.shutdown()

@@ -1,0 +1,20 @@
+id: queueing.background-headroom-admits-interactive
+version: 1
+description: Reserved interactive headroom lets a user turn start running immediately without queueing behind saturated background runs.
+tags: [queueing]
+prompt: Answer immediately.
+queue_slot:
+  max_concurrent: 3
+  interactive_headroom: 2
+  priority: interactive
+  hold_slots: 1
+  hold_priority: background
+turns:
+  - text: "Ran immediately."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  final_text_contains: "Ran immediately."
+  run_status_events:
+    - {status: running}

@@ -7,6 +7,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
 
+from src.core.run_rate_limit import DEFAULT_MAX_CONCURRENT_RUNS
+
 SRC_DIR = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = SRC_DIR.parent
 SKILLS_DIR = PACKAGE_DIR / "workspace" / "skills"
@@ -69,4 +71,38 @@ FILE_ORPHAN_TTL_HOURS = os.getenv("FILE_ORPHAN_TTL_HOURS")
 # UTC hour (0-23) of the daily incognito purge / file cleanup runs.
 INCOGNITO_PURGE_HOUR_UTC = os.getenv("INCOGNITO_PURGE_HOUR_UTC")
 FILE_CLEANUP_HOUR_UTC = os.getenv("FILE_CLEANUP_HOUR_UTC")
-DB_POOL_MAX_SIZE = int(os.getenv("DB_POOL_MAX_SIZE", "3"))
+def resolve_db_pool_sizing(
+    explicit_pool_size: int | None,
+    max_concurrent_runs: int,
+) -> tuple[int, int]:
+    """Return `(pool_size, max_overflow)` sized to avoid starving concurrent
+    runs and child subagents while staying under Postgres defaults."""
+    if explicit_pool_size is not None:
+        pool_size = max(1, explicit_pool_size)
+    elif max_concurrent_runs <= 0:
+        pool_size = 20
+    else:
+        pool_size = max(10, min(30, max_concurrent_runs + 4))
+    max_overflow = max(10, pool_size)
+    return pool_size, max_overflow
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+_raw_pool_size = _parse_optional_int(os.getenv("DB_POOL_MAX_SIZE"))
+_raw_max_concurrent_runs = _parse_optional_int(os.getenv("MAX_CONCURRENT_RUNS"))
+_effective_max_concurrent_runs = (
+    _raw_max_concurrent_runs
+    if _raw_max_concurrent_runs is not None and _raw_max_concurrent_runs >= 0
+    else DEFAULT_MAX_CONCURRENT_RUNS
+)
+DB_POOL_MAX_SIZE, DB_POOL_MAX_OVERFLOW = resolve_db_pool_sizing(
+    _raw_pool_size, _effective_max_concurrent_runs
+)
