@@ -262,6 +262,10 @@ class Scenario:
     max_generated_file_bytes: int | None = None
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
+    input_modalities: tuple[str, ...] | None = None
+    output_modalities: tuple[str, ...] | None = None
+    supports_tools: bool | None = None
+    max_inline_media_bytes: int | None = None
     generated_file_faults: list[dict[str, Any]] = field(default_factory=list)
     queue_slot: dict[str, Any] | None = None
 
@@ -333,6 +337,8 @@ class ScenarioRun:
     retrieval_models_used: list[str] = field(default_factory=list)
     generated_files: list[dict[str, Any]] = field(default_factory=list)
     persisted_has_binary: bool = False
+    request_has_binary: bool = False
+    fallback_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
@@ -508,6 +514,26 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 retrieval_outputs=[
                     str(item) for item in raw.get("retrieval_outputs", [])
                 ],
+                input_modalities=(
+                    tuple(str(m) for m in raw["input_modalities"])
+                    if raw.get("input_modalities") is not None
+                    else None
+                ),
+                output_modalities=(
+                    tuple(str(m) for m in raw["output_modalities"])
+                    if raw.get("output_modalities") is not None
+                    else None
+                ),
+                supports_tools=(
+                    bool(raw["supports_tools"])
+                    if raw.get("supports_tools") is not None
+                    else None
+                ),
+                max_inline_media_bytes=(
+                    int(raw["max_inline_media_bytes"])
+                    if raw.get("max_inline_media_bytes") is not None
+                    else None
+                ),
                 generated_file_faults=[
                     dict(item) for item in raw.get("generated_file_faults", [])
                 ],
@@ -1328,6 +1354,10 @@ def _deps(
         bot_id=scenario.bot_id,
         bot_name=scenario.bot_name,
         retrieval_model=scenario.retrieval_model,
+        input_modalities=scenario.input_modalities,
+        output_modalities=scenario.output_modalities,
+        supports_tools=scenario.supports_tools,
+        max_inline_media_bytes=scenario.max_inline_media_bytes,
         persist_steps=persist_steps,
         limits=_limits(scenario.limits),
         child_limits=child_limits,
@@ -1899,6 +1929,15 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                     for part in message.parts:
                         if isinstance(part, UserPromptPart):
                             part_seq.append("user")
+                            if (
+                                not isinstance(part.content, str)
+                                and isinstance(part.content, Sequence)
+                                and any(
+                                    isinstance(item, BinaryContent)
+                                    for item in part.content
+                                )
+                            ):
+                                run.request_has_binary = True
                         elif isinstance(part, ToolReturnPart):
                             part_seq.append("tool")
                         elif isinstance(part, RetryPromptPart):
@@ -2444,6 +2483,24 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         stack.enter_context(
             patch(
                 "src.tools.retrieve_attachment.readable_file_metadata",
+                side_effect=_scenario_file_metadata,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.workflow.multimodal_inputs.get_storage",
+                return_value=_ScenarioAttachmentStorage(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.workflow.multimodal_inputs.key_is_readable",
+                side_effect=_scenario_key_readable,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "src.workflow.multimodal_inputs.readable_file_metadata",
                 side_effect=_scenario_file_metadata,
             )
         )
@@ -3095,6 +3152,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     run.bot_call_events = bot_call_events
     run.compaction_events = compaction_events
     run.retrieval_models_used = list(retrieval_models_used)
+    run.fallback_events = [
+        ev["data"]
+        for ev in run.data_parts
+        if isinstance(ev, dict) and ev.get("type") == "data-attachment-fallback"
+    ]
     run.final_todos = todo_store.snapshot("scenario-thread")
     run.final_artifacts = artifact_store.snapshot()
     run.final_text = "".join(final_text)
@@ -3392,6 +3454,12 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("bot_consult_models", run.bot_consult_models)
     compare("retrieval_models_used", run.retrieval_models_used)
     compare("persisted_has_binary", run.persisted_has_binary)
+    compare("request_has_binary", run.request_has_binary)
+    if "fallback_reasons" in expect:
+        compare(
+            "fallback_reasons",
+            [ev.get("reason") for ev in run.fallback_events],
+        )
     if "generated_file_media_types" in expect:
         compare(
             "generated_file_media_types",

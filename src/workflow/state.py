@@ -88,6 +88,14 @@ class WorkflowDeps:
     """OpenRouter model string for this turn's main chat agent. None → the default model."""
     retrieval_model: str | None = None
     """Optional OpenRouter model id override for `retrieve_attachment`."""
+    input_modalities: tuple[str, ...] | None = None
+    """Optional override for active model input modalities (tests/scenarios)."""
+    output_modalities: tuple[str, ...] | None = None
+    """Optional override for active model output modalities (tests/scenarios)."""
+    supports_tools: bool | None = None
+    """Optional override for active model tool-calling support (tests/scenarios)."""
+    max_inline_media_bytes: int | None = None
+    """Optional override for the inline native media byte cap (tests/scenarios)."""
     persist_steps: Callable[[list], Awaitable[None]] | None = None
     """Called at every step boundary of the chat agent with the new messages of
     the run so far (the prompt request first, ending with the latest completed

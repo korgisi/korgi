@@ -1,0 +1,32 @@
+id: attachments.unsupported-modality-fallback
+version: 1
+description: When the active model lacks video input modality, emit a data-attachment-fallback notice and fall back to retrieve_attachment.
+tags: [attachments, multimodal, critical]
+prompt: "Summarize [ATTACHMENT: uploads/scenario-thread/clip.mp4 (video/mp4)]."
+input_modalities: [text, image]
+output_modalities: [text]
+supports_tools: true
+attachments:
+  uploads/scenario-thread/clip.mp4:
+    filename: clip.mp4
+    media_type: video/mp4
+    base64: "AAAAIGZ0eXBtcDQy"
+retrieval_outputs:
+  - "A short product walkthrough clip."
+turns:
+  - tool_calls:
+      - name: retrieve_attachment
+        args:
+          s3_path: uploads/scenario-thread/clip.mp4
+          instruction: Summarize this video
+          mime_type: video/mp4
+  - text: "The clip shows a short product walkthrough."
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [retrieve_attachment]
+  request_has_binary: false
+  persisted_has_binary: false
+  fallback_reasons: [unsupported_modality]
+  final_text_contains: "product walkthrough"

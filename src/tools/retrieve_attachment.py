@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import logging
 import time
+from types import SimpleNamespace
 from typing import Annotated
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.messages import ToolReturn
 
 from src.core.chat_model import (
     openrouter_model,
@@ -295,45 +297,22 @@ async def _retrieve_docx(
     )
 
 
-async def retrieve_attachment(
-    ctx: RunContext[RunDeps],
-    s3_path: Annotated[
-        str,
-        Field(
-            description=(
-                "The S3 path from the attachment metadata "
-                "(the key in the [ATTACHMENT: ...] marker)."
-            )
-        ),
-    ],
-    instruction: Annotated[
-        str,
-        Field(
-            description=(
-                "What to do with the file — e.g. 'extract all text', "
-                "'summarize this document', 'describe this image', "
-                "'analyze this data'."
-            )
-        ),
-    ],
-    mime_type: Annotated[
-        str,
-        Field(description="The MIME type of the file, if known."),
-    ] = "application/octet-stream",
-) -> AttachmentResult:
-    """
-    Retrieve and process a file attachment. Use this tool when you see an
-    [ATTACHMENT] reference in the conversation. Accepts the S3 path from
-    the attachment metadata and an instruction describing what to do with
-    the file. Returns the file content as text — extracted, summarized, or
-    analyzed based on your instruction.
-    """
+async def _run_retrieval_text(
+    deps: RunDeps,
+    *,
+    s3_path: str,
+    instruction: str,
+    mime_type: str,
+    allow_native_media: bool,
+) -> AttachmentResult | ToolReturn:
+    """Shared attachment retrieval pipeline; returns a multimodal `ToolReturn`
+    when `allow_native_media=True` and the active model accepts the media."""
+    ctx = SimpleNamespace(deps=deps)  # type: ignore[assignment]
     effective_mime = resolve_mime_type(s3_path, mime_type or OCTET_STREAM)
     started = time.perf_counter()
-    thread_id = getattr(ctx.deps, "thread_id", None)
-
+    thread_id = getattr(deps, "thread_id", None)
     logger.info(
-        "%s called thread_id=%s s3_path=%s mime_type=%s (model-supplied %r)",
+        "%s called thread_id=%s s3_path=%s mime_type=%s (supplied %r)",
         _LOG_PREFIX,
         thread_id,
         s3_path,
@@ -347,21 +326,15 @@ async def retrieve_attachment(
         _preview(instruction),
     )
 
-    incognito = bool(getattr(ctx.deps, "incognito", False))
+    incognito = bool(getattr(deps, "incognito", False))
     try:
-        if incognito and not thread_id:
-            allowed = False
-        else:
-            allowed = await key_is_readable(
-                s3_path, chat_id=thread_id if incognito else None
-            )
-    except Exception:
-        logger.exception(
-            "%s access check failed thread_id=%s s3_path=%s",
-            _LOG_PREFIX,
-            thread_id,
-            s3_path,
+        allowed = (
+            False
+            if (incognito and not thread_id)
+            else await key_is_readable(s3_path, chat_id=thread_id if incognito else None)
         )
+    except Exception:
+        logger.exception("%s access check failed thread_id=%s s3_path=%s", _LOG_PREFIX, thread_id, s3_path)
         allowed = False
     if not allowed:
         return _failure(
@@ -380,57 +353,37 @@ async def retrieve_attachment(
             clean_mime = (stored_mime or "").split(";")[0].strip().lower()
             effective_mime = resolve_mime_type(stored_name or s3_path, clean_mime or OCTET_STREAM)
 
-    # Text and DOCX files never go near a presigned URL; read locally above.
     if is_text_mime(effective_mime):
-        return await _retrieve_text(
-            ctx,
-            s3_path=s3_path,
-            instruction=instruction,
-            mime_type=effective_mime,
-            thread_id=thread_id,
-            started=started,
-        )
+        return await _retrieve_text(ctx, s3_path=s3_path, instruction=instruction, mime_type=effective_mime, thread_id=thread_id, started=started)
     if effective_mime == DOCX_MIME:
-        return await _retrieve_docx(
-            ctx,
-            s3_path=s3_path,
-            instruction=instruction,
-            mime_type=effective_mime,
-            thread_id=thread_id,
-            started=started,
-        )
+        return await _retrieve_docx(ctx, s3_path=s3_path, instruction=instruction, mime_type=effective_mime, thread_id=thread_id, started=started)
 
-    # Presign and the sub-agent call are logged separately so a repeated
-    # failure points at the responsible stage (S3 vs. the model) instead of
-    # collapsing into one opaque error string.
+    if allow_native_media:
+        from src.workflow.multimodal_inputs import load_native_tool_media
+
+        native = await load_native_tool_media(deps, s3_path=s3_path, mime_type=effective_mime)
+        if native is not None:
+            modality, media = native
+            return ToolReturn(
+                return_value=AttachmentResult(
+                    success=True,
+                    content=f"Loaded native {modality} attachment ({s3_path}) directly.",
+                    s3_path=s3_path,
+                    mime_type=effective_mime,
+                ),
+                content=[media],
+            )
+
     try:
         presigned_url = await get_storage().sign(s3_path)
     except Exception as exc:
-        logger.exception(
-            "%s presign failed thread_id=%s s3_path=%s",
-            _LOG_PREFIX,
-            thread_id,
-            s3_path,
-        )
-        return _failure(
-            scrub_exception(exc),
-            s3_path,
-            effective_mime,
-            detail=f"thread_id={thread_id} stage=presign",
-        )
+        logger.exception("%s presign failed thread_id=%s s3_path=%s", _LOG_PREFIX, thread_id, s3_path)
+        return _failure(scrub_exception(exc), s3_path, effective_mime, detail=f"thread_id={thread_id} stage=presign")
 
     try:
         file_content = multimodal_wrapper_for(presigned_url, effective_mime)
     except Exception as exc:
-        # Never let wrapper construction escape: raising here would abort
-        # the whole graph run rather than just this tool call.
-        logger.exception(
-            "%s could not wrap file thread_id=%s s3_path=%s mime_type=%s",
-            _LOG_PREFIX,
-            thread_id,
-            s3_path,
-            effective_mime,
-        )
+        logger.exception("%s could not wrap file thread_id=%s s3_path=%s mime_type=%s", _LOG_PREFIX, thread_id, s3_path, effective_mime)
         return _failure(
             scrub_exception(exc, extra_secrets=(presigned_url,)),
             s3_path,
@@ -447,22 +400,14 @@ async def retrieve_attachment(
         model_name,
         type(file_content).__name__,
     )
-
-    # `DocumentUrl` raises `ValueError: Unknown document media type` for
-    # octet-stream, which surfaces from inside `agent.run` as an opaque
-    # retry. Flag the real cause: an unguessable extension or a missing
-    # `mime_type` from the model.
     if effective_mime == OCTET_STREAM:
         logger.warning(
-            "%s unresolved media type thread_id=%s s3_path=%s — the model "
-            "passed %r and the extension was not recognised; the document "
-            "wrapper will likely reject this file",
+            "%s unresolved media type thread_id=%s s3_path=%s — passed %r",
             _LOG_PREFIX,
             thread_id,
             s3_path,
             mime_type,
         )
-
     return await _extract_with_agent(
         ctx,
         file_content=file_content,
@@ -472,6 +417,42 @@ async def retrieve_attachment(
         thread_id=thread_id,
         started=started,
         extra_secrets=(presigned_url,),
+    )
+
+
+async def extract_attachment_text_for_deps(
+    deps: RunDeps,
+    *,
+    s3_path: str,
+    instruction: str,
+    mime_type: str = OCTET_STREAM,
+) -> AttachmentResult:
+    """Pre-extract attachment text via local readers or `retrieval_model`."""
+    result = await _run_retrieval_text(
+        deps, s3_path=s3_path, instruction=instruction, mime_type=mime_type, allow_native_media=False
+    )
+    assert isinstance(result, AttachmentResult)
+    return result
+
+
+async def retrieve_attachment(
+    ctx: RunContext[RunDeps],
+    s3_path: Annotated[
+        str,
+        Field(description="The S3 path from the attachment metadata (the key in the [ATTACHMENT: ...] marker)."),
+    ],
+    instruction: Annotated[
+        str,
+        Field(description="What to do with the file — e.g. 'extract all text', 'summarize this document', 'describe this image', 'analyze this data'."),
+    ],
+    mime_type: Annotated[
+        str,
+        Field(description="The MIME type of the file, if known."),
+    ] = "application/octet-stream",
+) -> AttachmentResult | ToolReturn:
+    """Retrieve and process a file attachment referenced by `[ATTACHMENT: ...]`."""
+    return await _run_retrieval_text(
+        ctx.deps, s3_path=s3_path, instruction=instruction, mime_type=mime_type, allow_native_media=True
     )
 
 

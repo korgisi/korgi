@@ -108,9 +108,9 @@ DEFERRED_TASK_RULES = """\
 
 ATTACHMENT_HANDLING = """\
 ## Attachment Handling
-- When you see an [ATTACHMENT: ...] marker in the conversation, the user has uploaded a file.
-- You CANNOT read attachments directly. You MUST use the `retrieve_attachment` tool to access file contents.
-- Pass the s3Path and mimeType from the attachment marker to the tool, along with an instruction describing what you need from the file.
+- When you see an [ATTACHMENT: ...] marker in the conversation, a file is attached or was generated.
+- Current-turn media (image, video, audio, or PDF) may already be provided natively inline with the user message — when you can see or hear it directly, answer directly without calling `retrieve_attachment`.
+- When you do NOT have the file contents directly (earlier turns, text/office documents, unsupported modalities, or oversized files), call `retrieve_attachment` with the s3Path and mimeType from the marker plus an instruction describing what you need.
 - Never ignore attachments. If the user uploaded a file, they expect you to process it.
 - You may call the retrieval tool multiple times with different instructions for the same file if needed.\
 """

@@ -49,6 +49,10 @@ class RunDeps:
     """OpenRouter model string used by the current turn (inherited by child runs)."""
     retrieval_model: str | None = None
     """Optional OpenRouter model id override for `retrieve_attachment`."""
+    input_modalities: tuple[str, ...] | None = None
+    """Optional override for active model input modalities (tests/scenarios)."""
+    max_inline_media_bytes: int | None = None
+    """Optional override for inline native media byte cap (tests/scenarios)."""
     abort_event: asyncio.Event | None = None
     """Parent run's abort signal, propagated to child sub-agent runs."""
     toolsets: list[Any] = field(default_factory=list)
