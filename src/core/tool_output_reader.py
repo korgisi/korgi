@@ -13,12 +13,11 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
+from src.core.regex_safety import validate_safe_regex
+
 DEFAULT_READ_LINES = 200
 DEFAULT_READ_CHARS = 20_000
 _GREP_TIMEOUT_SECONDS = 1.0
-_NESTED_QUANTIFIER_RE = re.compile(
-    r"\([^)]*[+*?][^)]*\)\s*(?:[+*?]|\{\d+,\d*\})"
-)
 _MAX_SCHEMA_KEYS = 50
 _MAX_HINT_KEYS = 30
 _PATH_TOKEN_RE = re.compile(
@@ -346,14 +345,9 @@ def grep_text(
     lines = text.splitlines()
     total_lines = len(lines)
     total_chars = len(text)
-    if _NESTED_QUANTIFIER_RE.search(pattern):
-        return _err(
-            "grep",
-            total_chars,
-            total_lines,
-            "invalid_regex",
-            f"Regex pattern {pattern!r} contains nested quantifiers; simplify it.",
-        )
+    regex_err = validate_safe_regex(pattern)
+    if regex_err is not None:
+        return _err("grep", total_chars, total_lines, "invalid_regex", regex_err)
     try:
         regex = re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
@@ -504,7 +498,7 @@ def query_tool_output(
     if json_path is not None:
         try:
             parsed = json.loads(text)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             return _err(
                 "json_path",
                 total_chars,

@@ -73,9 +73,24 @@ class TestToolOutputReader(unittest.TestCase):
         self.assertFalse(bad.ok)
         self.assertEqual(bad.error, "invalid_regex")
 
-        redos = query_tool_output("a" * 50, grep="(a+)+$", max_chars=500)
-        self.assertFalse(redos.ok)
-        self.assertEqual(redos.error, "invalid_regex")
+        for unsafe_pattern in (
+            "(a+)+$",
+            "((a)+)+$",
+            "(a|a)+$",
+            "(a{1,2})+$",
+            r"(a)\1",
+            "a.*b.*c.*d.*e.*f",
+            "x" * 300,
+        ):
+            rejected = query_tool_output("a" * 50, grep=unsafe_pattern, max_chars=500)
+            self.assertFalse(rejected.ok, unsafe_pattern)
+            self.assertEqual(rejected.error, "invalid_regex", unsafe_pattern)
+
+        safe_alt = query_tool_output(
+            "alpha\nbeta\ngamma", grep="alpha|gamma", context_lines=0, max_chars=500
+        )
+        self.assertTrue(safe_alt.ok)
+        self.assertEqual(safe_alt.match_count, 2)
 
     def test_grep_cursor_resumes_without_skipping_omitted_matches(self) -> None:
         text = "\n".join(f"match-row-{i}: {'x' * 30}" for i in range(10))
