@@ -359,11 +359,9 @@ async def run_bot_consult(
             persist_child_runs=parent_deps.persist_child_runs,
             is_child_run=True,
             resuming=resumed_state is not None,
-            existing_steps=(
-                list(resumed_state.existing_steps) if resumed_state is not None else []
-            ),
+            existing_steps=list(resumed_state.existing_steps) if resumed_state else [],
             deferred_tool_results=(
-                resumed_state.deferred_tool_results if resumed_state is not None else None
+                resumed_state.deferred_tool_results if resumed_state else None
             ),
             goal_id=parent_deps.goal_id,
             trigger=parent_deps.trigger,
@@ -375,6 +373,8 @@ async def run_bot_consult(
             mcp_registry=child_mcp_registry,
             trusted_mcp_server_ids=consult_trusted,
             data_parts_collector=parent_deps.data_parts_collector,
+            tool_output_buffer=parent_deps.tool_output_buffer,
+            tool_output_max_chars=parent_deps.tool_output_max_chars,
         )
 
         resolve_agent = agent_factory or bot_consult_agent
