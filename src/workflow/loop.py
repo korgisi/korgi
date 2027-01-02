@@ -367,17 +367,18 @@ async def run_step_loop(
             iter_kwargs["model_settings"] = merge_openrouter_model_settings(
                 iter_kwargs["model_settings"], reasoning_settings
             )
-        try:
-            async with asyncio.timeout(remaining_timeout()):
-                multimodal_settings = await resolve_multimodal_model_settings(
-                    usage_model_name
+        if not deps.is_child_run:
+            try:
+                async with asyncio.timeout(remaining_timeout()):
+                    multimodal_settings = await resolve_multimodal_model_settings(
+                        usage_model_name
+                    )
+            except TimeoutError:
+                multimodal_settings = None
+            if multimodal_settings is not None:
+                iter_kwargs["model_settings"] = merge_openrouter_model_settings(
+                    iter_kwargs["model_settings"], multimodal_settings
                 )
-        except TimeoutError:
-            multimodal_settings = None
-        if multimodal_settings is not None:
-            iter_kwargs["model_settings"] = merge_openrouter_model_settings(
-                iter_kwargs["model_settings"], multimodal_settings
-            )
     if deps.deferred_tool_results is not None:
         iter_kwargs["deferred_tool_results"] = deps.deferred_tool_results
     if deps.toolsets:
@@ -548,6 +549,13 @@ async def run_step_loop(
                     steps += 1
                     last_step_tokens = response_context_tokens(response)
                     compacted_since_last_step = False
+                    deps.usage_collector.append(
+                        build_step_call_usage(
+                            agent_name=usage_agent_name,
+                            model_name=usage_model_name,
+                            response=response,
+                        )
+                    )
                     if response_has_file_parts(response):
                         sanitized_response = await process_response_file_parts(
                             response, deps=deps
@@ -559,13 +567,6 @@ async def run_step_loop(
                                 break
                         response = sanitized_response
                     completed_steps.append(response)
-                    deps.usage_collector.append(
-                        build_step_call_usage(
-                            agent_name=usage_agent_name,
-                            model_name=usage_model_name,
-                            response=response,
-                        )
-                    )
                     await persist_now()
 
                 if Agent.is_call_tools_node(next_node):

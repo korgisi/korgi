@@ -373,6 +373,76 @@ class TestMultimodalProcessingAndReplay(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(response_is_non_image_file_only(image_only))
         self.assertFalse(response_is_non_image_file_only(text_and_audio))
 
+    async def test_child_run_skips_multimodal_model_settings(self) -> None:
+        called = {"count": 0}
+
+        async def fake_resolve(_model_id: str | None):
+            called["count"] += 1
+            return {"extra_body": {"modalities": ["image", "text"]}}
+
+        agent: Agent[RunDeps, str | BinaryImage | DeferredToolRequests] = Agent(
+            ScriptedModel([ScriptedTurn(text="ok")]),
+            deps_type=RunDeps,
+            output_type=[str, BinaryImage, DeferredToolRequests],
+        )
+        with patch(
+            "src.workflow.loop.resolve_multimodal_model_settings",
+            side_effect=fake_resolve,
+        ):
+            child_deps = self._make_deps()
+            child_deps.is_child_run = True
+            await run_step_loop(
+                child_deps,
+                agent_factory=lambda: agent,
+                prompt="Run subtask",
+                usage_agent_name="subagent",
+                usage_model_name="google/gemini-nano-banana-3",
+            )
+            self.assertEqual(called["count"], 0)
+
+            parent_deps = self._make_deps()
+            parent_deps.is_child_run = False
+            await run_step_loop(
+                parent_deps,
+                agent_factory=lambda: agent,
+                prompt="Generate image",
+                usage_agent_name="chat",
+                usage_model_name="google/gemini-nano-banana-3",
+            )
+            self.assertEqual(called["count"], 1)
+
+    async def test_usage_recorded_before_file_persistence_cancellation(self) -> None:
+        async def cancelled_persist(**_kwargs):
+            raise asyncio.CancelledError
+
+        deps = self._make_deps(persist_fn=cancelled_persist)
+        agent: Agent[RunDeps, str | BinaryImage | DeferredToolRequests] = Agent(
+            ScriptedModel(
+                [
+                    ScriptedTurn(
+                        files=[BinaryImage(data=PNG_BYTES, media_type="image/png")],
+                        input_tokens=42,
+                        output_tokens=17,
+                        cost_usd=0.05,
+                    )
+                ]
+            ),
+            deps_type=RunDeps,
+            output_type=[str, BinaryImage, DeferredToolRequests],
+        )
+        with self.assertRaises(asyncio.CancelledError):
+            await run_step_loop(
+                deps,
+                agent_factory=lambda: agent,
+                prompt="Draw a corgi",
+                usage_agent_name="chat",
+                usage_model_name="fake-model",
+            )
+        self.assertEqual(len(deps.usage_collector), 1)
+        self.assertEqual(deps.usage_collector[0]["tokens"]["input"], 42)
+        self.assertEqual(deps.usage_collector[0]["tokens"]["output"], 17)
+        self.assertEqual(deps.usage_collector[0]["costUsd"], 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

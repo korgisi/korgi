@@ -77,6 +77,7 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelR
 from pydantic_ai.messages import (
     BinaryContent,
     BinaryImage,
+    FilePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -259,6 +260,7 @@ class Scenario:
     retrieval_model: str | None = None
     retrieval_outputs: list[str] = field(default_factory=list)
     generated_file_faults: list[dict[str, Any]] = field(default_factory=list)
+    max_generated_file_bytes: int | None = None
     queue_slot: dict[str, Any] | None = None
 
     @property
@@ -499,6 +501,11 @@ def load_scenarios(root: Path = SCENARIOS_DIR) -> list[Scenario]:
                 generated_file_faults=[
                     dict(item) for item in raw.get("generated_file_faults", [])
                 ],
+                max_generated_file_bytes=(
+                    int(raw["max_generated_file_bytes"])
+                    if raw.get("max_generated_file_bytes") is not None
+                    else None
+                ),
                 queue_slot=(
                     dict(raw["queue_slot"])
                     if raw.get("queue_slot") is not None
@@ -2229,6 +2236,13 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 side_effect=_scenario_attach_file,
             )
         )
+        if scenario.max_generated_file_bytes is not None:
+            stack.enter_context(
+                patch(
+                    "src.core.generated_files._max_generated_file_bytes",
+                    scenario.max_generated_file_bytes,
+                )
+            )
         stack.enter_context(
             patch(
                 "src.tools.retrieve_attachment.key_is_readable",
@@ -2896,6 +2910,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         run.message_kinds = [message.kind for message in result.messages]
         run.tool_calls, run.retry_tools = _tool_names(result.messages)
         run.persisted_has_binary = any(
+            isinstance(part, FilePart)
+            for msg in result.messages
+            if isinstance(msg, ModelResponse)
+            for part in msg.parts
+        ) or any(
             part.get("part_kind") == "file"
             for msg in result.messages
             for part in dump_model_message(msg).get("parts", [])
