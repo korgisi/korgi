@@ -214,6 +214,9 @@ Rules:
   mechanics.
 - Preserve exact values, names, paths, and numbers rather than paraphrasing them
   away.
+- Preserve `tool_call_id` / `tool_output_id` pointers for spilled or pruned tool
+  outputs that may still be needed, so the assistant can inspect them verbatim
+  with `read_tool_output`.
 - Remove superseded or outdated details when newer information replaced them.
 - Write in the same language as the conversation.\
 """

@@ -36,6 +36,7 @@ from src.core.run_limits import (
     default_compaction_limits,
 )
 from src.core.toon import encode_toon
+from src.core.tool_output_spill import extract_spill_pointer_line
 from src.core.untrusted import unclosed_boundary_closers
 from src.workflow.agents import compaction_agent
 from src.workflow.payloads import build_agent_call_usage
@@ -480,14 +481,20 @@ def render_compaction_transcript(messages: Sequence[ModelMessage]) -> str:
                     if text:
                         blocks.append(f"User: {text}")
                 elif isinstance(part, ToolReturnPart):
-                    rendered = _clip(
-                        part.model_response_str().strip(),
-                        COMPACTION_TOOL_RESULT_MAX_CHARS,
+                    raw = part.model_response_str().strip()
+                    body, pointer = extract_spill_pointer_line(raw)
+                    budget = (
+                        max(1, COMPACTION_TOOL_RESULT_MAX_CHARS - len(pointer) - 1)
+                        if pointer
+                        else COMPACTION_TOOL_RESULT_MAX_CHARS
                     )
+                    rendered = _clip(body, budget)
+                    if pointer:
+                        rendered = f"{rendered}\n{pointer}" if rendered else pointer
                     if rendered:
-                        blocks.append(
-                            f"Tool ({part.tool_name or 'unknown'}) output:\n{rendered}"
-                        )
+                        name = part.tool_name or "unknown"
+                        label = f"{name}, tool_call_id={part.tool_call_id}" if part.tool_call_id else name
+                        blocks.append(f"Tool ({label}) output:\n{rendered}")
                 elif isinstance(part, RetryPromptPart):
                     rendered = _clip(
                         part.model_response().strip(),
@@ -508,8 +515,13 @@ def render_compaction_transcript(messages: Sequence[ModelMessage]) -> str:
                             args = json.loads(args)
                         except ValueError:
                             pass
+                    call_label = (
+                        f"{part.tool_name} [tool_call_id={part.tool_call_id}]"
+                        if part.tool_call_id
+                        else str(part.tool_name)
+                    )
                     blocks.append(
-                        f"Assistant called {part.tool_name}: {_clip(_to_toon(args), 1_000)}"
+                        f"Assistant called {call_label}: {_clip(_to_toon(args), 1_000)}"
                     )
     transcript = "\n\n".join(blocks).strip()
     if len(transcript) <= COMPACTION_TRANSCRIPT_MAX_CHARS:

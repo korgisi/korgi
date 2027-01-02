@@ -648,6 +648,25 @@ class TestContextThresholdAndLookup(unittest.IsolatedAsyncioTestCase):
             summary_msg.metadata["dataParts"][0]["type"], "data-compaction"
         )
 
+    def test_render_compaction_transcript_preserves_tool_call_id_and_spill_pointer(
+        self,
+    ) -> None:
+        pointer = (
+            "[full output saved: tool_output_id=oid-99, tool_call_id=tc-big, "
+            "120000 chars, 400 lines; inspect with read_tool_output("
+            'tool_call_id="tc-big", offset=..., limit=..., grep=..., json_path=...)]'
+        )
+        oversized = ("x" * 10_000) + f"\n{pointer}"
+        msgs: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content="Inspect dataset")]),
+            *_tool_step("tc-big", oversized),
+        ]
+        transcript = render_compaction_transcript(msgs)
+        self.assertIn("Assistant called fetch [tool_call_id=tc-big]", transcript)
+        self.assertIn("Tool (fetch, tool_call_id=tc-big) output:", transcript)
+        self.assertIn("tool_output_id=oid-99", transcript)
+        self.assertIn(pointer, transcript)
+
 
 class TestInLoopPruningAndCompaction(unittest.IsolatedAsyncioTestCase):
     def _deps(

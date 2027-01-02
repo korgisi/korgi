@@ -36,6 +36,9 @@ TOOL_OUTPUT_BUFFER_MAX_BYTES = 24 * 1024 * 1024
 
 SPILL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SPILL_POINTER_ID_RE = re.compile(r"tool_output_id=([A-Za-z0-9_-]+)")
+_TRAILING_SPILL_POINTER_RE = re.compile(
+    r"\n(\[(?:full output saved(?:\s+\([^)\n]+\))?|saved): [^\n]*\])$"
+)
 UNTRUSTED_TOOL_NAMES = frozenset(
     {
         "mcp_call_tool",
@@ -230,6 +233,14 @@ def _shape_hint(entry: SpilledToolOutput) -> str:
     if entry.json_array_len is not None:
         return f", json array len={entry.json_array_len}"
     return ", json"
+
+
+def extract_spill_pointer_line(text: str) -> tuple[str, str | None]:
+    """Split a trailing spill pointer line from `text`, returning `(body, pointer)`."""
+    match = _TRAILING_SPILL_POINTER_RE.search(text)
+    if match is None:
+        return text, None
+    return text[: match.start()], match.group(1)
 
 
 def format_spill_pointer(entry: SpilledToolOutput, *, compact: bool = False) -> str:
