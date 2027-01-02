@@ -88,6 +88,30 @@ class TestParseModel(unittest.TestCase):
         self.assertTrue(model.tools)
         self.assertTrue(model.images)
         self.assertTrue(model.reasoning)
+        self.assertEqual(model.output_modalities, ("text",))
+
+    def test_parses_and_normalizes_output_modalities(self) -> None:
+        model = parse_model(
+            {
+                "id": "google/gemini-image",
+                "name": "Gemini Image",
+                "architecture": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["Text", "image", "image", "", "AUDIO"],
+                },
+            }
+        )
+        assert model is not None
+        self.assertEqual(model.output_modalities, ("text", "image", "audio"))
+
+        fallback = parse_model(
+            {
+                "id": "google/text-only",
+                "architecture": {"output_modalities": []},
+            }
+        )
+        assert fallback is not None
+        self.assertEqual(fallback.output_modalities, ("text",))
 
     def test_router_models_have_no_price_and_no_capabilities(self) -> None:
         model = parse_model(ROUTER)
@@ -142,6 +166,49 @@ class TestListModels(unittest.IsolatedAsyncioTestCase):
             OPENROUTER_APP_CATEGORIES,
         )
         self.assertNotIn("x-openrouter-app-visibility", upstream.requests[0].headers)
+
+    async def test_output_modalities_for_strips_prefix_and_variant(self) -> None:
+        image_model = {
+            **GROK,
+            "id": "google/gemini-image",
+            "architecture": {
+                "input_modalities": ["text"],
+                "output_modalities": ["image", "text"],
+            },
+        }
+        client = make_client(Upstream(models_response(image_model)))
+        self.addAsyncCleanup(client.aclose)
+
+        self.assertEqual(
+            await client.output_modalities_for("openrouter:google/gemini-image"),
+            ("image", "text"),
+        )
+        self.assertEqual(
+            await client.output_modalities_for("google/gemini-image:free"),
+            ("image", "text"),
+        )
+        self.assertEqual(
+            await client.output_modalities_for("unknown/model"),
+            (),
+        )
+
+    def test_models_schema_serializes_output_modalities_camel_case(self) -> None:
+        from src.api.schemas.models import (
+            ModelCapabilities,
+            ModelOption,
+            ModelPricing,
+        )
+
+        option = ModelOption(
+            id="google/gemini-image",
+            name="Gemini Image",
+            context_length=128000,
+            pricing=ModelPricing(prompt=0.5, completion=2.0),
+            capabilities=ModelCapabilities(tools=False, images=True, reasoning=False),
+            output_modalities=["image", "text"],
+        )
+        dumped = option.model_dump(by_alias=True)
+        self.assertEqual(dumped["outputModalities"], ["image", "text"])
 
     async def test_serves_the_cache_until_the_ttl_ends(self) -> None:
         updated_grok = {**GROK, "name": "xAI: Grok v2"}

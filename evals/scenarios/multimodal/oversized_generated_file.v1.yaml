@@ -1,0 +1,24 @@
+id: multimodal_oversized_generated_file
+version: 1
+description: Generated model image exceeding the byte limit emits data-file error, preserves accompanying text, leaves the file collector empty, and keeps message history free of raw binary parts.
+tags:
+  - critical
+  - multimodal
+prompt: Generate a very large banner and summarize it.
+max_generated_file_bytes: 8
+turns:
+  - text: The banner shows a geometric sunrise over mountains.
+    files:
+      - media_type: image/png
+        data_base64: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  retry_tools: []
+  final_text_contains: geometric sunrise
+  generated_files_count: 0
+  file_event_statuses:
+    - transferring
+    - error
+  persisted_has_binary: false

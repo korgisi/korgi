@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from functools import cache
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai.messages import BinaryImage
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_skills import SkillsCapability
 
@@ -114,17 +115,17 @@ async def hide_incognito_tools(
 
 
 @cache
-def chat_agent() -> Agent[RunDeps, str | DeferredToolRequests]:
+def chat_agent() -> Agent[RunDeps, str | BinaryImage | DeferredToolRequests]:
     """Tool-capable chat agent — the single entry point for all user requests."""
     from src.tools import CHAT_TOOLS  # deferred
 
-    agent: Agent[RunDeps, str | DeferredToolRequests] = Agent(
+    agent: Agent[RunDeps, str | BinaryImage | DeferredToolRequests] = Agent(
         default_chat_model(),
         name="chat",
         retries=3,
         output_retries=3,
         deps_type=RunDeps,
-        output_type=[str, DeferredToolRequests],
+        output_type=[str, BinaryImage, DeferredToolRequests],
         tools=CHAT_TOOLS,
         prepare_tools=hide_incognito_tools,
         defer_model_check=True,

@@ -1,0 +1,24 @@
+id: multimodal_image_only_response
+version: 1
+description: Model returns an image-only response; completes in one call with zero retries, persists to generated/*, and emits data-file transferring -> done without storing binary bytes in message content.
+tags:
+  - critical
+  - multimodal
+prompt: Generate a watercolor illustration of a corgi in a raincoat.
+turns:
+  - files:
+      - media_type: image/png
+        data_base64: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 1
+  retry_tools: []
+  generated_files_count: 1
+  generated_file_media_types:
+    - image/png
+  generated_file_keys_prefix: generated/
+  file_event_statuses:
+    - transferring
+    - done
+  persisted_has_binary: false
