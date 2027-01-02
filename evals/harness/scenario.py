@@ -105,13 +105,17 @@ from src.domain.chat_run.models import (
     TRIGGER_SCHEDULED,
     TRIGGER_USER,
 )
-from src.domain.message.models import ChatSearchResult, ChatSearchSnippet
-from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
-from src.domain.user_memory.models import AddMemoryResult
+from src.domain.message.models import (
+    ChatSearchResult,
+    ChatSearchSnippet,
+    QuotableTurn,
+)
 from src.domain.run_request.models import (
     REQUEST_KIND_PERMISSION,
     REQUEST_KIND_QUESTION,
 )
+from src.domain.todo import TodoItemRecord, TodoRepository, assign_todo_ids
+from src.domain.user_memory.models import AddMemoryResult
 from src.mcp.discovery import (
     MCP_EAGER_TOOL_THRESHOLD,
     LazyMcpRegistry,
@@ -125,6 +129,7 @@ from src.tools.bots import AskBotResult, ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.get_chat_message import get_chat_message
 from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
@@ -158,7 +163,6 @@ from src.workflow.resume import (
 )
 from src.workflow.run_requests import (
     build_deferred_tool_results,
-    format_question_tool_result,
     normalize_permission_answer,
     normalize_question_answer,
 )
@@ -276,12 +280,14 @@ class ScenarioRun:
     tool_return_entries: list[dict[str, str]] = field(default_factory=list)
     pending_request_kinds: list[str] = field(default_factory=list)
     pending_request_tools: list[str] = field(default_factory=list)
+    all_pending_request_tools: list[str] = field(default_factory=list)
     child_runs_count: int = 0
     child_parent_run_ids_match: bool = True
     child_agent_types: list[str] = field(default_factory=list)
     child_statuses: list[str] = field(default_factory=list)
     child_stop_reasons: list[str | None] = field(default_factory=list)
     child_tools_executed: list[str] = field(default_factory=list)
+    child_tool_returns: list[str] = field(default_factory=list)
     child_retry_tools: list[str] = field(default_factory=list)
     child_questions_count: int = 0
     memories: list[str] = field(default_factory=list)
@@ -590,7 +596,11 @@ def _recording(
 
         @functools.wraps(tool)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _record_and_check_fault()
+            first_meta = (
+                getattr(args[0], "tool_call_metadata", None) if args else None
+            )
+            if not (isinstance(first_meta, dict) and "child_checkpoint" in first_meta):
+                _record_and_check_fault()
             return await tool(*args, **kwargs)
 
         return async_wrapper
@@ -812,6 +822,51 @@ def _scenario_search_chats(
         return results
 
     return search
+
+
+def _scenario_get_chat_message(
+    chats: list[dict[str, Any]],
+) -> Callable[..., Any]:
+    async def lookup(
+        user_id: str,
+        message_id: str,
+        *,
+        bot_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> QuotableTurn | None:
+        default_ts = datetime(2026, 11, 20, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+        for raw_chat in chats:
+            if raw_chat.get("incognito"):
+                continue
+            chat_id = str(raw_chat["chat_id"])
+            raw_bot_id = (
+                str(raw_chat["bot_id"]) if raw_chat.get("bot_id") is not None else None
+            )
+            if raw_bot_id != bot_id and (not thread_id or chat_id != thread_id):
+                continue
+            for idx, msg in enumerate(raw_chat.get("messages", []), start=1):
+                mid = str(msg.get("id", f"{chat_id}-m{idx}"))
+                if mid != message_id:
+                    continue
+                role = str(msg.get("role", "user"))
+                if role not in ("user", "assistant"):
+                    continue
+                base_text = str(msg.get("text", ""))
+                repeat_count = int(msg.get("repeat_count", 1))
+                full_text = base_text * max(1, repeat_count)
+                return QuotableTurn(
+                    chat_id=chat_id,
+                    message_id=mid,
+                    role="user" if role == "user" else "assistant",
+                    full_text=full_text,
+                    compacted=bool(msg.get("compacted", False)),
+                    created_at=default_ts,
+                    bot_id=raw_bot_id,
+                    bot_name=raw_chat.get("bot_name"),
+                )
+        return None
+
+    return lookup
 
 
 class _ScenarioTodoStore:
@@ -1158,6 +1213,7 @@ def _deps(
     enqueue_bot_handoff: Callable[..., Any] | None = None,
     goal_verifier: Callable[..., Any] | None = None,
     data_parts: list[dict[str, Any]] | None = None,
+    trusted_mcp_server_ids: frozenset[str] | None = None,
 ) -> WorkflowDeps:
     child_limits = (
         _limits({**DEFAULT_LIMITS, **scenario.child_limits})
@@ -1197,6 +1253,7 @@ def _deps(
         deferred_tool_results=deferred_tool_results,
         toolsets=list(toolsets or ()),
         mcp_registry=mcp_registry,
+        trusted_mcp_server_ids=trusted_mcp_server_ids,
         goal_id="scenario-goal" if goal_active else None,
         trigger=effective_trigger,
         goal_objective=scenario.goal_objective,
@@ -1300,7 +1357,11 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     child_counts: dict[str, int] = {}
     child_reports: list[ChildRunReport] = []
     child_turn_index = {"next": 0}
+    child_turns_by_call_id: dict[tuple[str, str], list[dict[str, Any]]] = {}
     bot_turn_index = {"next": 0}
+    bot_turns_by_call_id: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    seen_child_tool_returns: list[str] = []
+    chat_trusted_server_ids: set[str] = set()
     bot_model_calls = {"total": 0}
     bot_consult_instructions: list[str] = []
     queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -1341,12 +1402,45 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         prompt: str,
         agent_type: SubagentType,
     ) -> TaskResult:
-        idx = child_turn_index["next"]
-        child_turn_index["next"] += 1
-        raw_child_turns = (
-            scenario.child_turns[idx] if idx < len(scenario.child_turns) else []
+        meta = getattr(ctx, "tool_call_metadata", None)
+        checkpoint = (
+            meta.get("child_checkpoint")
+            if isinstance(meta, dict) and isinstance(meta.get("child_checkpoint"), dict)
+            else None
         )
-        child_model = ScriptedModel(_build_turns(raw_child_turns))
+        call_key = (ctx.deps.run_id or "", ctx.tool_call_id or "")
+        if checkpoint is not None and call_key in child_turns_by_call_id:
+            full_turns = child_turns_by_call_id[call_key]
+            prior_responses = sum(
+                1
+                for step in (checkpoint.get("steps") or ())
+                if isinstance(step, dict) and step.get("kind") == "response"
+            )
+            raw_child_turns = list(full_turns[prior_responses:])
+        else:
+            idx = child_turn_index["next"]
+            child_turn_index["next"] += 1
+            raw_child_turns = (
+                list(scenario.child_turns[idx])
+                if idx < len(scenario.child_turns)
+                else []
+            )
+            if call_key[1]:
+                child_turns_by_call_id[call_key] = list(raw_child_turns)
+
+        def _on_child_request(messages: list[ModelMessage]) -> None:
+            for msg in messages:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if isinstance(part, ToolReturnPart):
+                            rendered = part.model_response_str()
+                            if rendered not in seen_child_tool_returns:
+                                seen_child_tool_returns.append(rendered)
+
+        child_model = ScriptedModel(
+            _build_turns(raw_child_turns),
+            on_request=_on_child_request,
+        )
         return await run_subagent(
             ctx,
             description=description,
@@ -1387,14 +1481,42 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         idx_holder = {"consumed": False}
 
         def _make_bot_model() -> ScriptedModel:
-            idx = bot_turn_index["next"]
-            bot_turn_index["next"] += 1
-            idx_holder["consumed"] = True
-            raw_turns = (
-                scenario.bot_turns[idx] if idx < len(scenario.bot_turns) else []
+            meta = getattr(ctx, "tool_call_metadata", None)
+            checkpoint = (
+                meta.get("child_checkpoint")
+                if isinstance(meta, dict)
+                and isinstance(meta.get("child_checkpoint"), dict)
+                else None
             )
+            call_key = (ctx.deps.run_id or "", ctx.tool_call_id or "")
+            if checkpoint is not None and call_key in bot_turns_by_call_id:
+                full_turns = bot_turns_by_call_id[call_key]
+                prior_responses = sum(
+                    1
+                    for step in (checkpoint.get("steps") or ())
+                    if isinstance(step, dict) and step.get("kind") == "response"
+                )
+                raw_turns = list(full_turns[prior_responses:])
+            else:
+                idx = bot_turn_index["next"]
+                bot_turn_index["next"] += 1
+                idx_holder["consumed"] = True
+                raw_turns = (
+                    list(scenario.bot_turns[idx])
+                    if idx < len(scenario.bot_turns)
+                    else []
+                )
+                if call_key[1]:
+                    bot_turns_by_call_id[call_key] = list(raw_turns)
 
-            def _on_bot_request(_messages: list[ModelMessage]) -> None:
+            def _on_bot_request(messages: list[ModelMessage]) -> None:
+                for msg in messages:
+                    if isinstance(msg, ModelRequest):
+                        for part in msg.parts:
+                            if isinstance(part, ToolReturnPart):
+                                rendered = part.model_response_str()
+                                if rendered not in seen_child_tool_returns:
+                                    seen_child_tool_returns.append(rendered)
                 bot_model_calls["total"] += 1
                 if (
                     scenario.abort_after_bot_calls == bot_model_calls["total"]
@@ -1409,7 +1531,18 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             )
 
         # Peek whether target bot exists and guards pass before popping bot_turns.
-        target = await bot_store.get_by_name(ctx.deps.resource_id or "", bot_name)
+        from src.workflow.child_approvals import resumed_checkpoint_bot_id
+
+        resumed_bot_id = (
+            resumed_checkpoint_bot_id(getattr(ctx, "tool_call_metadata", None))
+            if getattr(ctx, "tool_call_approved", False)
+            else None
+        )
+        target = (
+            await bot_store.get_owned(resumed_bot_id, ctx.deps.resource_id or "")
+            if resumed_bot_id
+            else await bot_store.get_by_name(ctx.deps.resource_id or "", bot_name)
+        )
         from src.tools.bots import next_bot_call_chain
 
         will_run = False
@@ -1511,6 +1644,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             _recording(task, executed, scenario.tool_faults, counts),
             _recording(memory, executed, scenario.tool_faults, counts),
             _recording(search_chats, executed, scenario.tool_faults, counts),
+            _recording(get_chat_message, executed, scenario.tool_faults, counts),
             _recording(todo_write, executed, scenario.tool_faults, counts),
             _recording(todo_read, executed, scenario.tool_faults, counts),
             _recording(artifact_create, executed, scenario.tool_faults, counts),
@@ -1815,6 +1949,12 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
             )
         )
         stack.enter_context(
+            patch(
+                "src.tools.get_chat_message.MessageRepository.get_readable_message_for_tool",
+                side_effect=_scenario_get_chat_message(scenario.searchable_chats),
+            )
+        )
+        stack.enter_context(
             patch.object(TodoRepository, "list_for_chat", todo_store.list_for_chat)
         )
         stack.enter_context(
@@ -2097,162 +2237,253 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                 and result.status == RUN_WAITING_INPUT
                 and result.pending_requests
             ):
-                stored = list(snapshot["stored"])
-                run.pending_request_kinds = [
-                    req.kind for req in result.pending_requests
-                ]
-                run.pending_request_tools = [
-                    req.tool_name for req in result.pending_requests
-                ]
-                answered_records: list[Any] = []
-                invalid_error: str | None = None
                 remaining_answers = list(scenario.answers)
-                if (
-                    len(remaining_answers) == 1
-                    and isinstance(remaining_answers[0], dict)
-                    and remaining_answers[0].get("via") == "message"
-                    and all(
-                        req.kind == REQUEST_KIND_PERMISSION
-                        for req in result.pending_requests
-                    )
+                all_answered_records: list[Any] = []
+                while (
+                    remaining_answers
+                    and error is None
+                    and result is not None
+                    and result.status == RUN_WAITING_INPUT
+                    and result.pending_requests
                 ):
-                    msg_text = str(remaining_answers[0].get("text") or "").strip()
-                    remaining_answers = []
-                    if not msg_text:
-                        invalid_error = "Answer text must be a non-empty string"
-                    else:
-                        call_names: dict[str, str] = {}
-                        for msg in stored:
-                            if isinstance(msg, ModelResponse):
-                                for part in msg.parts:
-                                    if isinstance(part, ToolCallPart) and part.tool_call_id:
-                                        call_names[part.tool_call_id] = part.tool_name
-                        denial_parts = [
-                            ToolReturnPart(
-                                tool_name=call_names.get(req.tool_call_id, req.tool_name),
-                                content=(
-                                    f"The user denied permission to run {req.tool_name}: "
-                                    "User sent a new message instead"
-                                ),
-                                tool_call_id=req.tool_call_id,
-                            )
-                            for req in result.pending_requests
-                        ]
-                        stored.append(ModelRequest(parts=denial_parts))
-                        stored.append(
-                            ModelRequest(parts=[UserPromptPart(content=msg_text)])
-                        )
-                        snapshot["stored"] = list(stored)
-                for req, raw_answer in zip(
-                    result.pending_requests, remaining_answers, strict=False
-                ):
+                    stored = list(snapshot["stored"])
+                    run.pending_request_kinds = [
+                        req.kind for req in result.pending_requests
+                    ]
+                    run.pending_request_tools = [
+                        req.tool_name for req in result.pending_requests
+                    ]
+                    run.all_pending_request_tools.extend(run.pending_request_tools)
+                    round_records: list[Any] = []
+                    invalid_error: str | None = None
                     if (
-                        req.kind == REQUEST_KIND_QUESTION
-                        and isinstance(raw_answer, dict)
-                        and raw_answer.get("via") == "message"
+                        len(remaining_answers) == 1
+                        and isinstance(remaining_answers[0], dict)
+                        and remaining_answers[0].get("via") == "message"
+                        and all(
+                            req.kind == REQUEST_KIND_PERMISSION
+                            for req in result.pending_requests
+                        )
                     ):
-                        msg_text = str(raw_answer.get("text") or "").strip()
+                        msg_text = str(
+                            remaining_answers[0].get("text") or ""
+                        ).strip()
+                        remaining_answers = []
                         if not msg_text:
                             invalid_error = "Answer text must be a non-empty string"
-                            break
-                        stored.append(
-                            ModelRequest(
-                                parts=[
-                                    ToolReturnPart(
-                                        tool_name=req.tool_name,
-                                        content=f"The user replied instead: {msg_text}",
-                                        tool_call_id=req.tool_call_id,
-                                    )
-                                ]
-                            )
-                        )
-                        stored.append(
-                            ModelRequest(parts=[UserPromptPart(content=msg_text)])
-                        )
-                        snapshot["stored"] = list(stored)
-                        continue
-                    try:
-                        if req.kind == REQUEST_KIND_PERMISSION:
-                            normalized = normalize_permission_answer(raw_answer)
                         else:
-                            normalized = normalize_question_answer(
-                                req.payload, raw_answer
-                            )
-                    except ValueError as exc:
-                        invalid_error = str(exc)
-                        break
-                    answered_records.append(
-                        SimpleNamespace(
-                            kind=req.kind,
-                            tool_call_id=req.tool_call_id,
-                            payload=req.payload,
-                            answer=normalized,
-                        )
-                    )
-                    if (
-                        req.kind == REQUEST_KIND_PERMISSION
-                        and normalized.get("approved") is True
-                        and normalized.get("scope") in ("chat", "bot", "server")
-                    ):
-                        raw_sid = (
-                            req.payload.get("serverId")
-                            if isinstance(req.payload, dict)
-                            else None
-                        )
-                        if isinstance(raw_sid, str) and raw_sid:
-                            all_toolsets = list(mcp_toolsets)
-                            if mcp_registry is not None:
-                                for entry in mcp_registry.tools:
-                                    if entry.toolset is not None:
-                                        all_toolsets.append(entry.toolset)
-                            for ts in all_toolsets:
-                                if (
-                                    isinstance(ts, ResilientMcpToolset)
-                                    and ts.server_id == raw_sid
-                                ):
-                                    ts.trusted_server_ids = ts.trusted_server_ids | {
-                                        raw_sid
-                                    }
-                            answered_call_ids = {
-                                r.tool_call_id for r in answered_records
-                            }
-                            for sibling in result.pending_requests:
-                                if (
-                                    sibling.tool_call_id in answered_call_ids
-                                    or sibling.kind != REQUEST_KIND_PERMISSION
-                                ):
-                                    continue
-                                sib_payload = (
-                                    sibling.payload
-                                    if isinstance(sibling.payload, dict)
-                                    else {}
+                            call_names: dict[str, str] = {}
+                            for msg in stored:
+                                if isinstance(msg, ModelResponse):
+                                    for part in msg.parts:
+                                        if (
+                                            isinstance(part, ToolCallPart)
+                                            and part.tool_call_id
+                                        ):
+                                            call_names[part.tool_call_id] = (
+                                                part.tool_name
+                                            )
+                            denial_parts = [
+                                ToolReturnPart(
+                                    tool_name=call_names.get(
+                                        req.tool_call_id, req.tool_name
+                                    ),
+                                    content=(
+                                        f"The user denied permission to run {req.tool_name}: "
+                                        "User sent a new message instead"
+                                    ),
+                                    tool_call_id=req.tool_call_id,
                                 )
-                                if (
-                                    sib_payload.get("reason") == "mcp_tool_approval"
-                                    and sib_payload.get("serverId") == raw_sid
-                                ):
-                                    answered_records.append(
-                                        SimpleNamespace(
-                                            kind=sibling.kind,
-                                            tool_call_id=sibling.tool_call_id,
-                                            payload=sibling.payload,
-                                            answer=dict(normalized),
+                                for req in result.pending_requests
+                            ]
+                            stored.append(ModelRequest(parts=denial_parts))
+                            stored.append(
+                                ModelRequest(parts=[UserPromptPart(content=msg_text)])
+                            )
+                            snapshot["stored"] = list(stored)
+                    for req in result.pending_requests:
+                        if any(
+                            r.tool_call_id == req.tool_call_id
+                            for r in round_records
+                        ):
+                            continue
+                        if not remaining_answers:
+                            break
+                        raw_answer = remaining_answers.pop(0)
+                        if (
+                            req.kind == REQUEST_KIND_QUESTION
+                            and isinstance(raw_answer, dict)
+                            and raw_answer.get("via") == "message"
+                        ):
+                            msg_text = str(raw_answer.get("text") or "").strip()
+                            if not msg_text:
+                                invalid_error = (
+                                    "Answer text must be a non-empty string"
+                                )
+                                break
+                            stored.append(
+                                ModelRequest(
+                                    parts=[
+                                        ToolReturnPart(
+                                            tool_name=req.tool_name,
+                                            content=f"The user replied instead: {msg_text}",
+                                            tool_call_id=req.tool_call_id,
                                         )
+                                    ]
+                                )
+                            )
+                            stored.append(
+                                ModelRequest(parts=[UserPromptPart(content=msg_text)])
+                            )
+                            snapshot["stored"] = list(stored)
+                            continue
+                        try:
+                            if req.kind == REQUEST_KIND_PERMISSION:
+                                normalized = normalize_permission_answer(raw_answer)
+                            else:
+                                normalized = normalize_question_answer(
+                                    req.payload, raw_answer
+                                )
+                        except ValueError as exc:
+                            invalid_error = str(exc)
+                            break
+                        round_records.append(
+                            SimpleNamespace(
+                                kind=req.kind,
+                                tool_call_id=req.tool_call_id,
+                                payload=req.payload,
+                                checkpoint=getattr(req, "checkpoint", None),
+                                answer=normalized,
+                            )
+                        )
+                        if (
+                            req.kind == REQUEST_KIND_PERMISSION
+                            and normalized.get("approved") is True
+                            and normalized.get("scope") in ("chat", "bot", "server")
+                        ):
+                            raw_sid = (
+                                req.payload.get("serverId")
+                                if isinstance(req.payload, dict)
+                                else None
+                            )
+                            if isinstance(raw_sid, str) and raw_sid:
+                                scope_val = normalized.get("scope")
+                                payload_bot_id = (
+                                    req.payload.get("botId")
+                                    if isinstance(req.payload, dict)
+                                    and isinstance(req.payload.get("botId"), str)
+                                    else None
+                                )
+                                target_bot_id = payload_bot_id or scenario.bot_id
+                                if scope_val == "chat":
+                                    chat_trusted_server_ids.add(raw_sid)
+                                elif scope_val == "bot":
+                                    if target_bot_id and not scenario.incognito:
+                                        for b_row in bot_store.rows:
+                                            if (
+                                                b_row.id == target_bot_id
+                                                and raw_sid
+                                                not in b_row.approved_mcp_server_ids
+                                            ):
+                                                b_row.approved_mcp_server_ids.append(
+                                                    raw_sid
+                                                )
+                                    else:
+                                        chat_trusted_server_ids.add(raw_sid)
+                                trust_parent_toolset = scope_val in (
+                                    "chat",
+                                    "server",
+                                ) or (
+                                    scope_val == "bot"
+                                    and (
+                                        target_bot_id is None
+                                        or target_bot_id == scenario.bot_id
                                     )
-                if invalid_error is not None:
-                    run.answer_outcome = "invalid_answer"
-                    run.answer_error = invalid_error
-                else:
+                                )
+                                all_toolsets = list(mcp_toolsets)
+                                if mcp_registry is not None:
+                                    for entry in mcp_registry.tools:
+                                        if entry.toolset is not None:
+                                            all_toolsets.append(entry.toolset)
+                                for ts in all_toolsets:
+                                    if (
+                                        isinstance(ts, ResilientMcpToolset)
+                                        and ts.server_id == raw_sid
+                                    ):
+                                        if scope_val == "server" and not scenario.incognito:
+                                            ts.approval_policy = "allow"
+                                        if trust_parent_toolset:
+                                            ts.trusted_server_ids = (
+                                                ts.trusted_server_ids | {raw_sid}
+                                            )
+                                answered_call_ids = {
+                                    r.tool_call_id for r in round_records
+                                }
+                                for sibling in result.pending_requests:
+                                    if (
+                                        sibling.tool_call_id in answered_call_ids
+                                        or sibling.kind != REQUEST_KIND_PERMISSION
+                                    ):
+                                        continue
+                                    sib_payload = (
+                                        sibling.payload
+                                        if isinstance(sibling.payload, dict)
+                                        else {}
+                                    )
+                                    sib_bot_id = (
+                                        sib_payload.get("botId")
+                                        if isinstance(sib_payload.get("botId"), str)
+                                        else scenario.bot_id
+                                    )
+                                    same_scope_target = (
+                                        scope_val in ("chat", "server")
+                                        or (target_bot_id is None)
+                                        or sib_bot_id == target_bot_id
+                                    )
+                                    if (
+                                        sib_payload.get("reason")
+                                        == "mcp_tool_approval"
+                                        and sib_payload.get("serverId") == raw_sid
+                                        and same_scope_target
+                                    ):
+                                        round_records.append(
+                                            SimpleNamespace(
+                                                kind=sibling.kind,
+                                                tool_call_id=sibling.tool_call_id,
+                                                payload=sibling.payload,
+                                                checkpoint=getattr(
+                                                    sibling, "checkpoint", None
+                                                ),
+                                                answer=dict(normalized),
+                                            )
+                                        )
+                    if invalid_error is not None:
+                        run.answer_outcome = "invalid_answer"
+                        run.answer_error = invalid_error
+                        break
+                    all_answered_records.extend(round_records)
                     run.answer_outcome = "resumed"
                     responses = sum(
                         isinstance(message, ModelResponse) for message in stored
                     )
-                    # Answering a pending request has not consumed any continuation
-                    # turns, so preserve configured faults on remaining turns verbatim.
                     resumed_turns = list(turns[responses:])
+                    resolved_ids = {
+                        part.tool_call_id
+                        for msg in stored
+                        if isinstance(msg, ModelRequest)
+                        for part in msg.parts
+                        if isinstance(part, ToolReturnPart) and part.tool_call_id
+                    }
                     deferred_results = build_deferred_tool_results(
-                        answered_records, set()
+                        all_answered_records, resolved_ids
                     )
+                    effective_parent_trusted: set[str] = set(chat_trusted_server_ids)
+                    if scenario.bot_id is not None:
+                        for b_row in bot_store.rows:
+                            if b_row.id == scenario.bot_id:
+                                effective_parent_trusted.update(
+                                    b_row.approved_mcp_server_ids
+                                )
                     deps = _deps(
                         scenario,
                         run,
@@ -2267,11 +2498,17 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
                         resuming=True,
                         context_instructions=context_instructions,
                         deferred_tool_results=deferred_results,
-                        toolsets=mcp_toolsets, mcp_registry=mcp_registry,
+                        toolsets=mcp_toolsets,
+                        mcp_registry=mcp_registry,
                         subagent_runner=scenario_subagent_runner,
                         bot_consult_runner=scenario_bot_consult_runner,
                         enqueue_bot_handoff=handoff_store.enqueue_bot_handoff,
                         goal_verifier=scenario_goal_verifier,
+                        trusted_mcp_server_ids=(
+                            frozenset(effective_parent_trusted)
+                            if effective_parent_trusted
+                            else None
+                        ),
                     )
                     current["deps"] = deps
                     run.resumed = True
@@ -2405,6 +2642,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
     if result is not None:
         run.segment_made_progress = segment_made_progress(result.messages)
     run.child_tools_executed = child_executed
+    run.child_tool_returns = list(seen_child_tool_returns)
     child_retries: list[str] = []
     for report in child_reports:
         _, retries = _tool_names(list(report.messages))
@@ -2496,6 +2734,21 @@ def check_expectations(scenario: Scenario, run: ScenarioRun) -> list[str]:
     compare("interrupted_status", run.interrupted_status)
     compare("interrupted_stop_reason", run.interrupted_stop_reason)
     compare("interrupted_tool_returns", run.interrupted_tool_returns)
+    compare("all_pending_request_tools", run.all_pending_request_tools)
+    if "child_tool_returns_contain" in expect:
+        combined_child_returns = "\n".join(run.child_tool_returns)
+        for needle in expect["child_tool_returns_contain"]:
+            if str(needle) not in combined_child_returns:
+                failures.append(
+                    f"child_tool_returns_contain: expected {needle!r} in {run.child_tool_returns!r}"
+                )
+    if "child_tool_returns_exclude" in expect:
+        combined_child_returns = "\n".join(run.child_tool_returns)
+        for needle in expect["child_tool_returns_exclude"]:
+            if str(needle) in combined_child_returns:
+                failures.append(
+                    f"child_tool_returns_exclude: did not expect {needle!r} in {run.child_tool_returns!r}"
+                )
     if "tool_returns_contain" in expect:
         combined_returns = "\n".join(run.tool_returns)
         for needle in expect["tool_returns_contain"]:

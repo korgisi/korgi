@@ -15,7 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai import Agent, ApprovalRequired, DeferredToolRequests, RunContext
 
 from src.core.chat_model import default_chat_model
 from src.core.run_limits import default_child_run_limits
@@ -31,6 +31,10 @@ from src.domain.chat_run.models import (
     STOP_USER_ABORT,
 )
 from src.tools.task import SubagentType, TaskResult
+from src.workflow.child_approvals import (
+    build_bubbled_permission_approval,
+    extract_resumed_child_state,
+)
 from src.workflow.loop import run_step_loop
 from src.workflow.state import WorkflowDeps
 from src.workflow.step_decision import StepLoopResult
@@ -113,11 +117,24 @@ async def run_subagent(
     spec = SUBAGENT_SPECS[agent_type]
     parent_deps = ctx.deps
     parent_run_id = parent_deps.run_id
-    child_run_id = str(uuid.uuid4())
+    resumed_state = extract_resumed_child_state(
+        tool_call_approved=bool(getattr(ctx, "tool_call_approved", False)),
+        tool_call_metadata=getattr(ctx, "tool_call_metadata", None),
+        prompt=prompt,
+    )
+    child_run_id = (
+        resumed_state.child_run_id
+        if resumed_state is not None
+        else str(uuid.uuid4())
+    )
     abort_event = parent_deps.abort_event or asyncio.Event()
     limits = parent_deps.child_limits or default_child_run_limits()
     model_name = parent_deps.chat_model or default_chat_model()
-    started_at = datetime.now(UTC).replace(tzinfo=None)
+    started_at = (
+        resumed_state.started_at
+        if resumed_state is not None
+        else datetime.now(UTC).replace(tzinfo=None)
+    )
 
     if abort_event.is_set():
         return TaskResult(
@@ -130,7 +147,9 @@ async def run_subagent(
             error="Sub-agent run was aborted.",
         )
 
-    usage: list[dict[str, Any]] = []
+    usage: list[dict[str, Any]] = (
+        list(resumed_state.usage) if resumed_state is not None else []
+    )
     tool_calls: dict[str, dict[str, Any]] = {}
     final_text: list[str] = []
     lifecycle = ChildRunLifecycle(
@@ -146,6 +165,7 @@ async def run_subagent(
         event_queue=parent_deps.event_queue,
         usage=usage,
         on_child_finished=on_child_finished,
+        resuming_in_db=resumed_state is not None,
     )
 
     start_err = await lifecycle.start()
@@ -181,7 +201,11 @@ async def run_subagent(
             tool_calls_collector=tool_calls,
             usage_collector=usage,
             timezone=parent_deps.timezone,
-            message_history=[],
+            message_history=(
+                list(resumed_state.message_history)
+                if resumed_state is not None
+                else []
+            ),
             new_messages=[],
             incognito=parent_deps.incognito,
             run_id=child_run_id,
@@ -194,6 +218,17 @@ async def run_subagent(
             child_limits=limits,
             persist_child_runs=False,
             is_child_run=True,
+            resuming=resumed_state is not None,
+            existing_steps=(
+                list(resumed_state.existing_steps)
+                if resumed_state is not None
+                else []
+            ),
+            deferred_tool_results=(
+                resumed_state.deferred_tool_results
+                if resumed_state is not None
+                else None
+            ),
             goal_id=parent_deps.goal_id,
             trigger=parent_deps.trigger,
             toolsets=child_toolsets,
@@ -224,39 +259,28 @@ async def run_subagent(
             )
 
         if result.status == RUN_WAITING_INPUT:
+            bubbled_approval = build_bubbled_permission_approval(
+                parent_tool_call_id=getattr(ctx, "tool_call_id", None),
+                child_run_id=child_run_id,
+                prompt=prompt,
+                started_at=started_at,
+                usage=usage,
+                messages=result.messages,
+                pending_requests=result.pending_requests,
+                delegated_by="subagent",
+                bot_id=parent_deps.bot_id,
+                bot_name=parent_deps.bot_name,
+                subagent_type=agent_type,
+                subagent_description=description,
+            )
+            if bubbled_approval is not None:
+                if not await lifecycle.pause():
+                    return await _finalize_persist_failure(
+                        lifecycle, messages=result.messages, answer=None
+                    )
+                await lifecycle.emit_status("needs_input")
+                raise bubbled_approval
             questions = extract_questions(result.pending_requests)
-            permission_tools = [
-                req.tool_name
-                for req in result.pending_requests
-                if getattr(req, "kind", None) == "permission" and req.tool_name
-            ]
-            if permission_tools and not questions:
-                perm_msg = (
-                    "Sub-agent paused because tool approval is required at the "
-                    f"top level for: {', '.join(permission_tools)}."
-                )
-                await lifecycle.finish(
-                    status=RUN_FAILED,
-                    stop_reason=STOP_ERROR,
-                    error=perm_msg,
-                )
-                await lifecycle.emit_status("failed", STOP_ERROR, error=perm_msg)
-                lifecycle.report(
-                    status="failed",
-                    stop_reason=STOP_ERROR,
-                    messages=result.messages,
-                    error=perm_msg,
-                )
-                return TaskResult(
-                    success=False,
-                    run_id=child_run_id,
-                    agent_type=agent_type,
-                    description=description,
-                    status="failed",
-                    stop_reason=STOP_ERROR,
-                    error_code="permission_required",
-                    error=perm_msg,
-                )
             partial = collect_response_text(result.messages).strip() or None
             finalized = await lifecycle.finish(
                 status=RUN_COMPLETED,
@@ -328,6 +352,11 @@ async def run_subagent(
                 answer=answer_so_far or None,
             )
 
+        carried_qs = (
+            list(resumed_state.carried_questions)
+            if resumed_state is not None and resumed_state.carried_questions
+            else None
+        )
         await lifecycle.emit_status("completed", stop_reason)
         if stop_reason == STOP_END_TURN:
             answer = result.output.strip() or collect_response_text(result.messages).strip()
@@ -335,6 +364,7 @@ async def run_subagent(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 messages=result.messages,
+                questions=carried_qs or (),
             )
             return TaskResult(
                 success=True,
@@ -344,6 +374,7 @@ async def run_subagent(
                 status="completed",
                 stop_reason=STOP_END_TURN,
                 answer=answer,
+                questions=carried_qs,
             )
 
         partial = partial_answer_without_notice(result.messages)
@@ -384,6 +415,8 @@ async def run_subagent(
                 stop_reason=None,
                 error="Sub-agent run was interrupted",
             )
+        raise
+    except ApprovalRequired:
         raise
     except Exception as exc:
         error_text = f"{type(exc).__name__}: {exc}"[:1000]

@@ -186,6 +186,7 @@ class ScenarioArtifactStore:
         run_id: str | None = None,
         idempotency_key: str | None = None,
         incognito: bool | None = None,
+        decode_framed_delimiters: bool = False,
     ) -> ArtifactMutationRecord:
         validated_content, normalized_language = validate_artifact_content(
             kind, content, language
@@ -277,6 +278,7 @@ class ScenarioArtifactStore:
         run_id: str | None = None,
         idempotency_key: str | None = None,
         incognito: bool | None = None,
+        decode_framed_delimiters: bool = False,
     ) -> ArtifactMutationRecord:
         if idempotency_key and idempotency_key in self._by_idem:
             art, ver = self._by_idem[idempotency_key]
@@ -307,7 +309,11 @@ class ScenarioArtifactStore:
 
         latest = art.versions[-1]
         if edits is not None:
-            next_content = apply_artifact_edits(latest.content, edits)
+            next_content = apply_artifact_edits(
+                latest.content,
+                edits,
+                decode_framed_delimiters=decode_framed_delimiters,
+            )
         else:
             next_content = content if content is not None else ""
         validated_content, _ = validate_artifact_content(

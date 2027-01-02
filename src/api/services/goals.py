@@ -17,6 +17,7 @@ from src.api.schemas.goals import (
 from src.api.services.settings import UserSettingsService
 from src.background.queueing import defer_goal_segment, try_defer_goal_segment
 from src.core.realtime import publish_chat_updated, publish_goal_updated
+from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.db.models import Goal
 from src.domain.bot.repository import BotRepository
@@ -48,10 +49,16 @@ INCOGNITO_NOT_SUPPORTED = "Goal mode is not supported in incognito chats"
 
 
 class GoalsService:
-    def __init__(self, engine: RunEngine, settings: Settings) -> None:
+    def __init__(
+        self,
+        engine: RunEngine,
+        settings: Settings,
+        rate_limiter: RunRateLimiter | None = None,
+    ) -> None:
         self._engine = engine
         self._settings = settings
         self._settings_service = UserSettingsService(settings)
+        self._rate_limiter = rate_limiter
 
     async def create(
         self,
@@ -67,18 +74,37 @@ class GoalsService:
                 ApiErrorCode.CONFLICT,
                 "Message id has already been used",
             )
-        chat = await self._ensure_chat(
+        existing_chat = await self._validate_chat_target(
             chat_id=chat_id,
             user_id=user_id,
-            model_id=body.model_id,
             bot_id=body.bot_id,
-            is_incognito=False,
         )
-        with self._engine.enter_chat_mutation(chat.id) as allowed:
+        with self._engine.enter_chat_mutation(chat_id) as allowed:
             if not allowed:
                 raise ApiError(
                     ApiErrorCode.CONFLICT,
                     "This conversation is currently resetting or being deleted; please try again",
+                )
+            if self._rate_limiter is not None:
+                retry_after = self._rate_limiter.check_and_record(user_id)
+                if retry_after > 0:
+                    raise ApiError(
+                        ApiErrorCode.RATE_LIMITED,
+                        "Too many messages sent; please wait before trying again",
+                        details={
+                            "reason": "rate_limit",
+                            "retryAfterSeconds": retry_after,
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+            if existing_chat is not None:
+                chat = existing_chat
+            else:
+                chat, _ = await self._create_missing_chat(
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    model_id=body.model_id,
+                    is_incognito=False,
                 )
             caps = await self._settings_service.resolve_goal_caps(user_id)
             goal_id = str(uuid4())
@@ -96,9 +122,6 @@ class GoalsService:
                     ApiErrorCode.CONFLICT,
                     "This chat already has an active goal",
                 ) from exc
-
-            publish_goal_updated(user_id, serialize_goal(goal))
-            publish_chat_updated(user_id, chat.id)
 
             run_id = body.message_id or f"goal:{goal.id}:seg:1:{uuid4().hex[:8]}"
             user_parts = [{"type": "text", "text": goal.objective}]
@@ -118,6 +141,8 @@ class GoalsService:
                     limits=compute_segment_limits(goal),
                 )
             )
+            publish_goal_updated(user_id, serialize_goal(goal))
+            publish_chat_updated(user_id, chat.id)
             if started.kind in ("busy", "duplicate"):
                 await try_defer_goal_segment(goal.id)
         return goal_to_detail(goal)
@@ -331,14 +356,12 @@ class GoalsService:
                 incognito=False,
             )
 
-    async def _ensure_chat(
+    async def _validate_chat_target(
         self,
         *,
         chat_id: str,
         user_id: str,
-        model_id: str | None,
         bot_id: str | None,
-        is_incognito: bool,
     ):
         existing = await ChatRepository.get_chat(chat_id)
         if existing is not None:
@@ -357,7 +380,17 @@ class GoalsService:
             if bot is None:
                 raise ApiError(ApiErrorCode.NOT_FOUND, "Bot not found")
             raise ApiError(ApiErrorCode.BAD_REQUEST, BOT_SINGLE_CHAT_TEXT)
-        chat, _ = await ChatRepository.create_if_missing(
+        return None
+
+    async def _create_missing_chat(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        model_id: str | None,
+        is_incognito: bool,
+    ):
+        chat, created = await ChatRepository.create_if_missing(
             chat_id=chat_id,
             user_id=user_id,
             title=NEW_CHAT_TITLE,
@@ -369,4 +402,28 @@ class GoalsService:
             raise ApiError(ApiErrorCode.NOT_FOUND, "Chat not found")
         if chat.is_incognito:
             raise ApiError(ApiErrorCode.BAD_REQUEST, INCOGNITO_NOT_SUPPORTED)
+        return chat, created
+
+    async def _ensure_chat(
+        self,
+        *,
+        chat_id: str,
+        user_id: str,
+        model_id: str | None,
+        bot_id: str | None,
+        is_incognito: bool,
+    ):
+        existing = await self._validate_chat_target(
+            chat_id=chat_id,
+            user_id=user_id,
+            bot_id=bot_id,
+        )
+        if existing is not None:
+            return existing
+        chat, _ = await self._create_missing_chat(
+            chat_id=chat_id,
+            user_id=user_id,
+            model_id=model_id,
+            is_incognito=is_incognito,
+        )
         return chat

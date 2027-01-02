@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from src.runs.models import BotHandoffEnqueueResult
@@ -17,6 +17,7 @@ class ScenarioBotRow:
     avatar: str | None = None
     persona: str | None = None
     default_model_id: str | None = None
+    approved_mcp_server_ids: list[str] = field(default_factory=list)
 
 
 class ScenarioBotStore:
@@ -58,6 +59,11 @@ class ScenarioBotStore:
                         if item.get("default_model_id") is not None
                         else None
                     ),
+                    approved_mcp_server_ids=[
+                        str(sid)
+                        for sid in (item.get("approved_mcp_server_ids") or ())
+                        if sid
+                    ],
                 )
             )
 

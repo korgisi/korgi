@@ -1,0 +1,36 @@
+id: quoting.truncated-tool-fetch
+version: 1
+description: When a quoted message was truncated (for example a long compacted checklist), the agent calls get_chat_message with the referenced id to read the full verbatim text and answer accurately.
+tags: [quoting, critical]
+prompt: |
+  <quoted_message id="msg-long-checklist" author="assistant">
+  Deployment checklist:
+  1. Freeze schema changes…
+  </quoted_message>
+  [Quoted message truncated (9500 chars total, message_id="msg-long-checklist"). Call get_chat_message(message_id="msg-long-checklist") if you need the full verbatim text.]
+
+  What is step 9 on that checklist?
+searchable_chats:
+  - chat_id: scenario-thread
+    title: Release Checklist
+    messages:
+      - id: msg-long-checklist
+        role: assistant
+        compacted: true
+        text: "Deployment checklist:\n1. Freeze schema changes\n9. Rotate signing key and verify push relay."
+turns:
+  - tool_calls:
+      - name: get_chat_message
+        args:
+          message_id: msg-long-checklist
+  - text: Step 9 is to rotate the signing key and verify the push relay.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [get_chat_message]
+  tools_executed: [get_chat_message]
+  retry_tools: []
+  tool_returns_contain:
+    - Rotate signing key and verify push relay
+  final_text_contains: signing key

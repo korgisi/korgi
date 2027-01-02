@@ -1,0 +1,35 @@
+id: quoting.get-chat-message-not-found
+version: 1
+description: When get_chat_message is called with a missing or inaccessible message_id, it returns a structured error without crashing and the agent recovers cleanly.
+tags: [quoting]
+prompt: |
+  <quoted_message id="msg-deleted" author="assistant">
+  Old note…
+  </quoted_message>
+  [Quoted message truncated (4000 chars total, message_id="msg-deleted"). Call get_chat_message(message_id="msg-deleted") if you need the full verbatim text.]
+
+  Read the full message for me.
+searchable_chats:
+  - chat_id: chat-incognito
+    incognito: true
+    title: Incognito
+    messages:
+      - id: msg-deleted
+        role: assistant
+        text: Secret incognito message.
+turns:
+  - tool_calls:
+      - name: get_chat_message
+        args:
+          message_id: msg-deleted
+  - text: I could not retrieve the full message because it is no longer accessible.
+expect:
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tool_calls: [get_chat_message]
+  tools_executed: [get_chat_message]
+  retry_tools: []
+  tool_returns_contain:
+    - message_not_found
+  final_text_contains: no longer accessible

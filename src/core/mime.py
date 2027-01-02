@@ -21,6 +21,37 @@ OCTET_STREAM = "application/octet-stream"
 DOCX_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
+XLSX_MIME = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+)
+PPTX_MIME = (
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+)
+
+# Binary / document / archive extensions that slim Linux containers may lack in
+# `/etc/mime.types`. Checked after `mimetypes.guess_type` as a portable fallback.
+_EXTRA_BINARY_EXTENSIONS = {
+    ".docx": DOCX_MIME,
+    ".xlsx": XLSX_MIME,
+    ".pptx": PPTX_MIME,
+    ".pdf": "application/pdf",
+    ".zip": "application/zip",
+    ".rtf": "application/rtf",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+}
 
 # Extensions Python's `mimetypes` doesn't know but that are plainly text.
 # Without these they resolve to `application/octet-stream`, which
@@ -156,9 +187,9 @@ def resolve_mime_type(path_or_url: str, llm_mime: str) -> str:
     for extension, mime_type in _EXTRA_TEXT_EXTENSIONS.items():
         if path.endswith(extension):
             return mime_type
-    # Not every OS mime table (e.g. slim Linux images) knows Office formats.
-    if path.endswith(".docx"):
-        return DOCX_MIME
+    for extension, mime_type in _EXTRA_BINARY_EXTENSIONS.items():
+        if path.endswith(extension):
+            return mime_type
     return OCTET_STREAM
 
 

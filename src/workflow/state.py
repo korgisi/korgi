@@ -16,6 +16,7 @@ from typing import Any
 from pydantic_ai import DeferredToolResults
 from pydantic_ai.messages import ModelRequest
 
+from src.core.generated_files import GeneratedFileRef
 from src.core.run_limits import RunLimits
 from src.workflow.faults import NO_FAULTS, FaultInjector
 
@@ -169,3 +170,6 @@ class WorkflowDeps:
     data_parts_collector: list[dict[str, Any]] = field(default_factory=list)
     """Custom UI `data-*` parts (e.g. `data-artifact`) collected during the turn
     and stored in the assistant turn's `metadata.dataParts`."""
+    generated_files_collector: list[GeneratedFileRef] = field(default_factory=list)
+    """Agent-generated files persisted during the turn and stored in the
+    assistant turn's `metadata.files`."""
