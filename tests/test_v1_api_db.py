@@ -736,6 +736,7 @@ class TestModels(V1ApiCase):
                 tools=True,
                 images=True,
                 reasoning=False,
+                output_modalities=("text", "image"),
             ),
             ModelInfo(
                 id="openrouter/auto",
@@ -765,6 +766,7 @@ class TestModels(V1ApiCase):
                             "images": True,
                             "reasoning": False,
                         },
+                        "outputModalities": ["text", "image"],
                     },
                     {
                         "id": "openrouter/auto",
@@ -776,6 +778,7 @@ class TestModels(V1ApiCase):
                             "images": False,
                             "reasoning": False,
                         },
+                        "outputModalities": ["text"],
                     },
                 ],
             },
