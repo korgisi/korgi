@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.core.generated_files import GeneratedFileRef
 from src.core.run_limits import RunLimits
 
 
@@ -94,6 +95,10 @@ class RunDeps:
     """Custom UI `data-*` parts (e.g. `data-artifact`) produced during the turn,
     persisted into the assistant message's `metadata.dataParts` so reloaded chats
     and bookmarks keep inline cards tied to the exact version created in that turn."""
+    generated_files_collector: list[GeneratedFileRef] = field(default_factory=list)
+    """Agent-generated files persisted during the turn (from native multimodal
+    model outputs, built-in tools, MCP tools, or execution sidecars), merged
+    into the assistant message's `metadata.files` and linked to `file.message_id`."""
     tool_output_buffer: Any | None = None
     """Per-run `ToolOutputSpillBuffer` holding spilled/pruned tool outputs in
     memory (the sole store for incognito chats, fast cache for normal chats)."""

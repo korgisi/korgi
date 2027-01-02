@@ -264,7 +264,9 @@ class _FakeInnerToolset:
 
 
 class TestResilientToolsetAndSchedulingGuards(unittest.IsolatedAsyncioTestCase):
-    async def test_child_run_receives_structured_error_instead_of_pausing(self) -> None:
+    async def test_child_run_raises_approval_required_unless_non_interactive(
+        self,
+    ) -> None:
         toolset = ResilientMcpToolset(
             wrapped=_FakeInnerToolset(),  # type: ignore[arg-type]
             server_id="srv-1",
@@ -289,23 +291,33 @@ class TestResilientToolsetAndSchedulingGuards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["rawToolName"], "create_issue")
             self.assertEqual(payload["reason"], "mcp_tool_approval")
 
-            child_res = await toolset.call_tool(
+            with self.assertRaises(ApprovalRequired) as child_exc:
+                await toolset.call_tool(
+                    "mcp__linear__create_issue", {"title": "Hi"}, _run_ctx(is_child_run=True), tool
+                )
+            self.assertEqual(child_exc.exception.metadata["payload"]["reason"], "mcp_tool_approval")
+            goal_res = await toolset.call_tool(
+                "mcp__linear__create_issue", {"title": "Hi"}, _run_ctx(trigger=TRIGGER_GOAL), tool
+            )
+            self.assertIn("ok", str(goal_res))
+
+        non_interactive = ResilientMcpToolset(
+            wrapped=_FakeInnerToolset(),  # type: ignore[arg-type]
+            server_id="srv-1",
+            server_name="Linear",
+            slug="linear",
+            approval_policy="auto",
+            allow_approval_requests=False,
+        )
+        async with non_interactive:
+            ni_res = await non_interactive.call_tool(
                 "mcp__linear__create_issue",
                 {"title": "Hi"},
                 _run_ctx(is_child_run=True),
                 tool,
             )
-            self.assertTrue(child_res["error"])
-            self.assertTrue(child_res["approval_required"])
-
-            # Goal run executes immediately without ApprovalRequired.
-            goal_res = await toolset.call_tool(
-                "mcp__linear__create_issue",
-                {"title": "Hi"},
-                _run_ctx(trigger=TRIGGER_GOAL),
-                tool,
-            )
-            self.assertIn("ok", str(goal_res))
+            self.assertTrue(ni_res["error"])
+            self.assertTrue(ni_res["approval_required"])
 
     async def test_schedule_follow_up_blocks_incognito_and_scheduled_runs(self) -> None:
         incognito_res = await schedule_follow_up(
@@ -374,14 +386,13 @@ class TestResilientToolsetAndSchedulingGuards(unittest.IsolatedAsyncioTestCase):
                 description="Create issue",
                 read_only=False,
             )
-            untrusted_consult = await toolset.call_tool(
-                "mcp__linear__create_issue",
-                {"title": "Hi"},
-                _run_ctx(is_child_run=True, trusted_mcp_server_ids=frozenset()),
-                tool,
-            )
-            self.assertTrue(untrusted_consult["error"])
-            self.assertTrue(untrusted_consult["approval_required"])
+            with self.assertRaises(ApprovalRequired):
+                await toolset.call_tool(
+                    "mcp__linear__create_issue",
+                    {"title": "Hi"},
+                    _run_ctx(is_child_run=True, trusted_mcp_server_ids=frozenset()),
+                    tool,
+                )
 
         untrusted_parent_toolset = ResilientMcpToolset(
             wrapped=_FakeInnerToolset(),

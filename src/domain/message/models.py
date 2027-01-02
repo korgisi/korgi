@@ -70,3 +70,18 @@ class ChatSearchResult:
     title: str
     updated_at: datetime
     matches: tuple[ChatSearchSnippet, ...]
+
+
+@dataclass(frozen=True)
+class QuotableTurn:
+    """Resolved user or assistant turn for quote-reply or full-message lookup."""
+
+    chat_id: str
+    message_id: str
+    role: Literal["user", "assistant"]
+    full_text: str
+    compacted: bool
+    created_at: datetime
+    bot_id: str | None = None
+    bot_name: str | None = None
+    chat_is_incognito: bool = False

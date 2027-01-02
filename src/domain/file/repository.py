@@ -1,3 +1,4 @@
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
@@ -26,17 +27,41 @@ class FileRepository:
         filename: str,
         media_type: str | None = None,
         size_bytes: int | None = None,
-    ) -> None:
+        message_id: str | None = None,
+    ) -> uuid.UUID:
         async with session_scope() as session:
-            session.add(
-                File(
-                    s3_key=s3_key,
-                    user_id=user_id,
-                    chat_id=chat_id,
-                    filename=filename,
-                    media_type=media_type,
-                    size_bytes=size_bytes,
-                )
+            row = File(
+                s3_key=s3_key,
+                user_id=user_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                filename=filename,
+                media_type=media_type,
+                size_bytes=size_bytes,
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+    @staticmethod
+    async def attach(
+        file_id: uuid.UUID,
+        *,
+        chat_id: str | None = None,
+        message_id: str | None = None,
+    ) -> None:
+        """Attach an unattached `file` row to a chat and/or message after its
+        object upload succeeds."""
+        values: dict[str, object] = {}
+        if chat_id is not None:
+            values["chat_id"] = chat_id
+        if message_id is not None:
+            values["message_id"] = message_id
+        if not values:
+            return
+        async with session_scope() as session:
+            await session.execute(
+                update(File).where(File.id == file_id).values(**values)
             )
 
     @staticmethod

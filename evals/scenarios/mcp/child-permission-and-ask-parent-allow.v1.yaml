@@ -1,0 +1,54 @@
+id: mcp.child-permission-and-ask-parent-allow
+version: 1
+description: When a child emits an MCP permission call and ask_parent in the same response, allowing the permission resumes the child cleanly without UserError and preserves the question for the parent.
+tags: [mcp, subagents, critical, human-in-the-loop]
+prompt: Delegate creating a ticket and asking any needed clarifying question.
+mcp_servers:
+  - id: srv-linear
+    slug: linear
+    name: Linear
+    tools:
+      - name: create_issue
+        description: Create a Linear issue
+        read_only: false
+        result: "Created LIN-202"
+turns:
+  - tool_calls:
+      - name: task
+        args:
+          description: File ticket and clarify priority
+          prompt: Create the ticket and ask the parent which priority to assign.
+          agent_type: general
+  - text: "Ticket LIN-202 was created and the priority question was passed back."
+child_turns:
+  - - tool_calls:
+        - name: mcp__linear__create_issue
+          args:
+            title: Follow-up issue
+        - name: ask_parent
+          args:
+            questions:
+              - question: "Which priority should LIN-202 have?"
+                options:
+                  - label: High
+                  - label: Medium
+    - text: "Created LIN-202; still awaiting priority choice from parent."
+answers:
+  - decision: allow
+    approved: true
+    scope: once
+expect:
+  interrupted_status: waiting_input
+  answer_outcome: resumed
+  resumed: true
+  status: completed
+  stop_reason: end_turn
+  model_calls: 2
+  tools_executed: [task, mcp__linear__create_issue]
+  child_runs_count: 1
+  child_statuses: [completed]
+  child_stop_reasons: [end_turn]
+  child_questions_count: 1
+  tool_returns_contain:
+    - "Which priority should LIN-202 have?"
+  final_text_contains: LIN-202

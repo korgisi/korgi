@@ -87,6 +87,7 @@ class ArtifactRepository:
         run_id: str | None = None,
         idempotency_key: str | None = None,
         incognito: bool | None = None,
+        decode_framed_delimiters: bool = False,
     ) -> ArtifactMutationRecord:
         """Create a new artifact and its initial `v1` version in one transaction.
 
@@ -221,6 +222,7 @@ class ArtifactRepository:
         run_id: str | None = None,
         idempotency_key: str | None = None,
         incognito: bool | None = None,
+        decode_framed_delimiters: bool = False,
     ) -> ArtifactMutationRecord:
         """Create `v(N+1)` on an owned artifact via exact `edits` or full `content`.
 
@@ -280,7 +282,11 @@ class ArtifactRepository:
                     )
 
                 if edits is not None:
-                    next_content = apply_artifact_edits(latest.content, edits)
+                    next_content = apply_artifact_edits(
+                        latest.content,
+                        edits,
+                        decode_framed_delimiters=decode_framed_delimiters,
+                    )
                 else:
                     next_content = content if content is not None else ""
 

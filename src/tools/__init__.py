@@ -3,6 +3,7 @@ from src.tools.bots import ask_bot, hand_off_to_bot, list_bots
 from src.tools.calculator import calculate
 from src.tools.clock import get_current_datetime
 from src.tools.generic_http_fetch import generic_http_fetch
+from src.tools.get_chat_message import get_chat_message
 from src.tools.goal_complete import goal_complete
 from src.tools.mcp import mcp_call_tool, mcp_search_tools
 from src.tools.memory import memory
@@ -26,6 +27,7 @@ CHAT_TOOLS = [
     routine,
     schedule_follow_up,
     search_chats,
+    get_chat_message,
     read_tool_output,
     retrieve_attachment,
     task,

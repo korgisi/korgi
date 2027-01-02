@@ -227,6 +227,45 @@ class TestRunScheduledJob(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["kind"], "scheduled_follow_up_failed")
         self.assertIsNone(kwargs["body"])
 
+    async def test_waiting_input_run_does_not_emit_premature_failure_and_settles_later(
+        self,
+    ) -> None:
+        self.reply = ("waiting_input", [])
+        self.assertEqual(await self.run_job(), {"status": "waiting_input"})
+        self.create_notification.assert_not_awaited()
+        self.delete_job.assert_not_awaited()
+        self.publish_chat.assert_called_once_with("u1", "c1")
+
+        # Once the user answers and the resumed run completes, settle_scheduled_run
+        # writes the completion notification and pushes it.
+        self.reply = (
+            "completed",
+            [
+                {
+                    "kind": "response",
+                    "parts": [{"part_kind": "text", "content": "Approved follow-up done"}],
+                }
+            ],
+        )
+        with patch.object(
+            scheduled_run.ScheduledJobRepository,
+            "get_pending",
+            AsyncMock(return_value=pending("j1")),
+        ):
+            settled = await scheduled_run.settle_scheduled_run(
+                "scheduled-trigger:j1", incognito=False
+            )
+        self.assertTrue(settled)
+        self.create_notification.assert_awaited_once()
+        self.assertEqual(
+            self.create_notification.await_args.kwargs["kind"],
+            "scheduled_follow_up_completed",
+        )
+        self.assertEqual(
+            self.create_notification.await_args.kwargs["body"],
+            "Approved follow-up done",
+        )
+
 
 def pending(job_id: str = "j1", **overrides) -> PendingScheduledJob:
     data = {

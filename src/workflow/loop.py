@@ -426,6 +426,7 @@ async def run_step_loop(
             else None,
             client_capabilities=tuple(getattr(deps, "client_capabilities", ()) or ()),
             data_parts_collector=deps.data_parts_collector,
+            generated_files_collector=deps.generated_files_collector,
             tool_output_buffer=spill_buffer,
             tool_output_max_chars=deps.tool_output_max_chars,
         ),

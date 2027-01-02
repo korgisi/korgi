@@ -196,6 +196,15 @@ def extract_generated_files(tool_calls: list[dict]) -> list[dict]:
             or "application/octet-stream"
         )
         fname = out.get("filename") or "file"
-        entry = {"url": out["s3_path"], "mediaType": media, "filename": fname}
+        entry: dict[str, Any] = {
+            "url": out["s3_path"],
+            "mediaType": media,
+            "filename": fname,
+        }
+        raw_size = out.get("sizeBytes")
+        if raw_size is None:
+            raw_size = out.get("size_bytes")
+        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+            entry["sizeBytes"] = raw_size
         files.append(entry)
     return files

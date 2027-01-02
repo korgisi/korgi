@@ -197,8 +197,14 @@ class TestSearchChatsToolUnit(unittest.IsolatedAsyncioTestCase):
             "user-1", "budget", bot_id=None, exclude_chat_id="chat-current", limit=3
         )
         self.assertEqual(len(result.results), 1)
+        framed_snippet = result.results[0].matches[0].snippet
+        self.assertIn('source="chat_search" label="chat-old/m-1"', framed_snippet)
+        self.assertNotIn("[ATTACHMENT:", framed_snippet)
+        from src.core.untrusted import unwrap_untrusted_for_ui
+
         self.assertEqual(
-            result.results[0].matches[0].snippet, "Review the **budget** numbers"
+            unwrap_untrusted_for_ui(framed_snippet),
+            "Review the **budget** numbers",
         )
         self.assertTrue(result.results[0].updated_at.endswith("Z"))
 

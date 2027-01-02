@@ -15,6 +15,12 @@ from src.api.schemas.runs import (
 from src.api.services.goals import GoalsService
 from src.core.messages import AttachmentNotAllowed
 from src.core.openui import parse_client_capabilities
+from src.core.quotes import (
+    QUOTE_PART_TYPE,
+    build_quote_metadata,
+    extract_quote_message_id_from_parts,
+    make_quote_ui_part,
+)
 from src.core.run_rate_limit import RunRateLimiter
 from src.core.settings import Settings
 from src.core.ui_messages import to_queued_messages
@@ -32,7 +38,7 @@ from src.runs.admission import (
 )
 from src.runs.chunks import data_frames, finished_frames
 from src.runs.engine import RunEngine
-from src.runs.models import ActiveRun, RunJob, UserMessage
+from src.runs.models import ActiveRun, QuoteContext, RunJob, UserMessage
 from src.workflow.chat_title import message_text
 from src.workflow.goal_progress import compute_segment_limits
 from src.workflow.subagents import is_child_run_active
@@ -80,7 +86,7 @@ class RunsService:
         is returned; if a pending question is open it answers and resumes that
         run; a message id that already ran gets an empty stream."""
         message = body.message
-        # Idempotent reconnect to the same active run bypasses rate/spend/concurrency caps.
+        # Idempotent reconnect to the same active run bypasses rate/concurrency caps.
         active_same = self._engine.active_for_chat(chat_id, message.id)
         if active_same is not None:
             if active_same.user_id != user_id:
@@ -92,7 +98,7 @@ class RunsService:
             )
 
         # Idempotent retry of a completed message returns an empty stream
-        # without consuming rate-limit budget or tripping spend/concurrency caps.
+        # without consuming rate-limit budget or tripping concurrency caps.
         existing_msg = await MessageRepository.get_by_id(message.id)
         if existing_msg is not None and existing_msg.queue_status not in (
             QUEUE_STATUS_QUEUED,
@@ -106,19 +112,11 @@ class RunsService:
                 raise ApiError(
                     ApiErrorCode.RATE_LIMITED,
                     "Too many messages sent; please wait before trying again",
+                    details={
+                        "reason": "rate_limit",
+                        "retryAfterSeconds": retry_after,
+                    },
                     headers={"Retry-After": str(retry_after)},
-                )
-
-        if (
-            self._settings is not None
-            and self._settings.daily_spend_limit_usd > 0
-        ):
-            spent_today = await ChatRunRepository.daily_spend_usd(user_id)
-            if spent_today >= self._settings.daily_spend_limit_usd:
-                raise ApiError(
-                    ApiErrorCode.RATE_LIMITED,
-                    f"Daily spend limit of ${self._settings.daily_spend_limit_usd:.2f} reached; "
-                    "try again tomorrow or raise DAILY_SPEND_LIMIT_USD",
                 )
 
         max_concurrent = (
@@ -126,6 +124,37 @@ class RunsService:
             if self._settings is not None and self._settings.max_concurrent_runs > 0
             else None
         )
+
+        reply_to_id = body.reply_to_message_id or extract_quote_message_id_from_parts(
+            message.parts
+        )
+        quote_context: QuoteContext | None = None
+        sanitized_parts = [
+            part
+            for part in message.parts
+            if not (isinstance(part, dict) and part.get("type") == QUOTE_PART_TYPE)
+        ]
+        if reply_to_id is not None:
+            quote_turn = await MessageRepository.get_quotable_turn(
+                chat_id, user_id, reply_to_id
+            )
+            if quote_turn is None:
+                raise ApiError(
+                    ApiErrorCode.BAD_REQUEST,
+                    "Quoted message not found in this chat",
+                )
+            quote_context = QuoteContext(
+                chat_id=quote_turn.chat_id,
+                message_id=quote_turn.message_id,
+                role=quote_turn.role,
+                full_text=quote_turn.full_text,
+                compacted=quote_turn.compacted,
+                created_at=quote_turn.created_at,
+                bot_id=quote_turn.bot_id,
+                bot_name=quote_turn.bot_name,
+                chat_is_incognito=quote_turn.chat_is_incognito,
+            )
+            sanitized_parts.append(make_quote_ui_part(build_quote_metadata(quote_turn)))
 
         goal_id: str | None = None
         goal_limits = None
@@ -147,6 +176,7 @@ class RunsService:
                 raise ApiError(
                     ApiErrorCode.RATE_LIMITED,
                     "Too many concurrent runs in progress; wait for an active run to finish",
+                    details={"reason": "concurrency_limit"},
                 )
             if await ChatRunRepository.get_waiting_for_chat(chat_id, user_id) is not None:
                 raise ApiError(
@@ -176,7 +206,7 @@ class RunsService:
                     chat_id=chat_id,
                     user_id=user_id,
                     messages=[message.model_dump()],
-                    user_message=UserMessage(parts=message.parts),
+                    user_message=UserMessage(parts=sanitized_parts),
                     kind="goal" if goal_id is not None else "chat",
                     goal_id=goal_id,
                     model_id=body.model_id,
@@ -185,6 +215,7 @@ class RunsService:
                     is_incognito=body.is_incognito,
                     limits=goal_limits,
                     mode=body.mode,
+                    quote=quote_context,
                     client_capabilities=parse_client_capabilities(
                         capabilities_header
                     ),
@@ -210,6 +241,7 @@ class RunsService:
             raise ApiError(
                 ApiErrorCode.RATE_LIMITED,
                 "Too many concurrent runs in progress; wait for an active run to finish",
+                details={"reason": "concurrency_limit"},
             )
         if result.kind == "busy" and result.run is None:
             if goal_id is not None:
